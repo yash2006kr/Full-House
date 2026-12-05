@@ -1,0 +1,13 @@
+services:
+  fullhouse:
+    build: .
+    ports:
+      - "4000:4000"
+    env_file:
+      - .env
+    volumes:
+      - fullhouse_data:/app/server/data
+    restart: unless-stopped
+
+volumes:
+  fullhouse_data:
