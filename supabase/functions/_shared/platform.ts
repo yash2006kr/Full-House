@@ -432,30 +432,46 @@ export async function ensureDefaultEvent(sb: SupabaseClient): Promise<any> {
 
   const { data: created, error } = await sb
     .from('events')
-    .insert({
-      slug: 'full-house-live',
-      name: 'FULL HOUSE',
-      status: 'DRAFT',
-      is_demo: false,
-    })
+    .upsert(
+      {
+        slug: 'full-house-live',
+        name: 'FULL HOUSE',
+        status: 'DRAFT',
+        is_demo: false,
+      },
+      { onConflict: 'slug', ignoreDuplicates: true }
+    )
     .select('*')
-    .single();
-  if (error || !created) throw error || new Error('Failed to create default event');
+    .maybeSingle();
 
-  await sb.from('event_settings').upsert({
-    event_id: created.id,
-    branding_json: DEFAULT_BRANDING,
-    timers_json: DEFAULT_TIMERS,
-    gameplay_json: DEFAULT_GAMEPLAY,
-    feedback_json: DEFAULT_FEEDBACK,
-    scoring_mode: 'OFFICIAL_SRS',
-    scoring_rules_json: DEFAULT_SCORING_RULES,
-    tech_warz_enabled: false,
-    tech_warz_config_json: DEFAULT_TECH_WARZ,
-    leaderboard_visible: true,
-  });
+  let eventRow = created;
+  if (!eventRow) {
+    const { data: fallback, error: fbErr } = await sb
+      .from('events')
+      .select('*')
+      .eq('slug', 'full-house-live')
+      .maybeSingle();
+    if (fbErr || !fallback) throw error || fbErr || new Error('Failed to create default event');
+    eventRow = fallback;
+  }
 
-  return created;
+  await sb.from('event_settings').upsert(
+    {
+      event_id: eventRow.id,
+      branding_json: DEFAULT_BRANDING,
+      timers_json: DEFAULT_TIMERS,
+      gameplay_json: DEFAULT_GAMEPLAY,
+      feedback_json: DEFAULT_FEEDBACK,
+      scoring_mode: 'OFFICIAL_SRS',
+      scoring_rules_json: DEFAULT_SCORING_RULES,
+      tech_warz_enabled: false,
+      tech_warz_config_json: DEFAULT_TECH_WARZ,
+      leaderboard_visible: true,
+    },
+    { onConflict: 'event_id', ignoreDuplicates: true }
+  );
+
+  return eventRow;
 }
 
 export async function getEventSettings(sb: SupabaseClient, eventId: string) {
