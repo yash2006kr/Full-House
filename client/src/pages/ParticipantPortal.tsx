@@ -1,40 +1,72 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
-  ArrowRight,
+  Award,
+  BarChart3,
+  Calendar,
+  CheckCircle2,
   Clock,
+  Grid,
   KeyRound,
-  Lock,
   LogOut,
-  PauseCircle,
-  Shield,
+  MapPin,
+  Puzzle,
+  ShieldAlert,
+  Sparkles,
   Trophy,
+  Users,
   X,
 } from 'lucide-react';
-import type { BrandingConfig, EventStatus, TeamFullState } from '../types';
-import { apiRequest, ApiError, getStoredToken, setStoredToken } from '../lib/api';
+import type { BrandingConfig, PenaltyPolicyConfig, TeamFullState } from '../types';
+import {
+  ApiError,
+  apiRequest,
+  clearEntitySessionToken,
+  getStoredToken,
+  newIdempotencyKey,
+  prepareApiFetch,
+  setEntitySessionToken,
+} from '../lib/api';
+import { computeAuthoritativeClock, formatCountdownBreakdown, formatDurationMs } from '../lib/time';
 import { useRealtime } from '../lib/useRealtime';
-import { formatDurationMs, formatLocalTime } from '../lib/time';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
 import { StatusBadge } from '../components/ui/StatusBadge';
-import { SkeletonCard } from '../components/ui/Skeleton';
 import { useToast } from '../components/ui/ToastProvider';
 import { Round1Unlock } from '../components/participant/Round1Unlock';
 import { Round2Bingo } from '../components/participant/Round2Bingo';
 import { Round3Reveal } from '../components/participant/Round3Reveal';
+import {
+  CandyCaneStripe,
+  GoldRibbonBanner,
+  GoldStarAccent,
+  HeroSnowfall,
+  InstitutionalLogos,
+  PuzzleTileCluster,
+  ReindeerSilhouette,
+  SnowflakeIcon,
+  TreeSilhouette,
+  WinterBoundaryScene,
+} from '../components/FestiveArt';
 
-interface PublicEventInfo {
+interface PublicInfo {
   serverTime: string;
   event: {
     id: string;
     name: string;
-    status: EventStatus;
-    checkpointStatus: 'OPEN' | 'FINALIZED';
+    status: string;
+    displayStatus?: string;
+    countdownToStartMs?: number;
+    checkpointStatus: string;
+    checkpoint2Status: string;
     startedAt: string | null;
+    pausedAt?: string | null;
+    totalPausedMs?: number;
+    elapsedMs?: number;
     remainingMs: number;
     winnerTeamId: string | null;
     teamCount: number;
+    penalties?: PenaltyPolicyConfig;
     branding: BrandingConfig;
     timers: {
       totalDurationMinutes: number;
@@ -44,639 +76,1197 @@ interface PublicEventInfo {
       round3LabelDurationMin: number;
       scheduledStartAt: string | null;
     };
-    techWarzEnabled: boolean;
-    leaderboardVisible: boolean;
   };
 }
-
-type ActiveTab = 'landing' | 'round1' | 'round2' | 'round3';
 
 export function ParticipantPortal() {
   const { pushToast } = useToast();
   const [teamToken, setTeamToken] = useState<string | null>(() => getStoredToken('team'));
-  const [publicInfo, setPublicInfo] = useState<PublicEventInfo | null>(null);
+  const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
   const [teamState, setTeamState] = useState<TeamFullState | null>(null);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('landing');
   const [loading, setLoading] = useState(true);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
 
-  // Sign-In Modal
-  const [showJoinModal, setShowJoinModal] = useState(false);
-  const [loginCode, setLoginCode] = useState('');
-  const [loginPin, setLoginPin] = useState('');
+  // Team login modal state (Team Leader Email + Common 4-Digit Team Access Code)
+  const [showLoginModal, setShowLoginModal] = useState(false);
+  const [leaderEmail, setLeaderEmail] = useState('');
+  const [accessCode, setAccessCode] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [liveRemainingMs, setLiveRemainingMs] = useState<number>(0);
 
-  const fetchPublicInfo = useCallback(async () => {
+  // Anti-cheating warning modal & debounce ref
+  const [tabWarningModal, setTabWarningModal] = useState<{
+    warningNumber: number;
+    maxWarnings: number;
+    eliminated: boolean;
+    penaltyApplied: number;
+    previousScore: number;
+    newScore: number;
+  } | null>(null);
+  const lastWarnPostRef = useRef(0);
+
+  // Active workspace & readiness toggle
+  const [viewTab, setViewTab] = useState<'ROUND1' | 'ROUND2' | 'ROUND3'>('ROUND1');
+  const [readyBusy, setReadyBusy] = useState(false);
+
+  // Feedback form modal state
+  const [showFeedbackModal, setShowFeedbackModal] = useState(false);
+  const [feedbackAnswers, setFeedbackAnswers] = useState<Record<string, string | number>>({});
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+
+  const loadPublic = useCallback(async () => {
     try {
-      const info = await apiRequest<PublicEventInfo>('/api/event/public-info');
+      const info = await apiRequest<PublicInfo>('/api/event/public-info');
       setPublicInfo(info);
-      if (!getStoredToken('team')) {
-        setLiveRemainingMs(info.event.remainingMs);
+      if (info.serverTime) {
+        setServerOffsetMs(Date.now() - new Date(info.serverTime).getTime());
       }
     } catch {
-      // ignore transient error
+      // ignore initial offline error
+    }
+  }, []);
+
+  const loadTeamState = useCallback(async () => {
+    if (!getStoredToken('team')) {
+      setTeamState(null);
+      setLoading(false);
+      return;
+    }
+    try {
+      const data = await apiRequest<TeamFullState>('/api/team/state', { authKind: 'team' });
+      setTeamState(data);
+      if (data.serverTime) {
+        setServerOffsetMs(Date.now() - new Date(data.serverTime).getTime());
+      }
+      if (data.team.state === 'UNLOCK_ACTIVE' || data.team.state === 'REGISTERED') setViewTab('ROUND1');
+      else if (data.team.state === 'REVEAL_ACTIVE' || data.team.state === 'FINISHED') setViewTab('ROUND3');
+      else setViewTab('ROUND2');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearEntitySessionToken('team');
+        setTeamToken(null);
+        setTeamState(null);
+      }
     } finally {
       setLoading(false);
     }
   }, []);
 
-  const fetchTeamState = useCallback(async () => {
-    const tok = getStoredToken('team');
-    if (!tok) return;
-    try {
-      const st = await apiRequest<TeamFullState>('/api/team/state', { authKind: 'team' });
-      setTeamState(st);
-      setLiveRemainingMs(st.event.remainingMs);
-      setActiveTab((prev) => {
-        if (prev !== 'landing') return prev;
-        if (st.team.state === 'REVEAL_ACTIVE' || st.team.state === 'FINISHED') return 'round3';
-        if (['BINGO_SEQUENTIAL', 'CHECKPOINT_WAIT', 'BINGO_OPEN'].includes(st.team.state)) return 'round2';
-        if (st.team.state === 'UNLOCK_ACTIVE') return 'round1';
-        return 'landing';
-      });
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setStoredToken('team', null);
-        setTeamToken(null);
-        setTeamState(null);
-        pushToast('error', err.message);
-      }
-    }
-  }, [pushToast]);
+  useEffect(() => {
+    void loadPublic();
+    void loadTeamState();
+  }, [loadPublic, loadTeamState]);
 
   useEffect(() => {
-    void fetchPublicInfo();
-    if (teamToken) void fetchTeamState();
-  }, [teamToken, fetchPublicInfo, fetchTeamState]);
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const connState = useRealtime(
     teamToken,
-    useCallback(
-      (type, payload) => {
-        if (type === 'team:state') {
-          const st = payload as TeamFullState;
-          setTeamState(st);
-          setLiveRemainingMs(st.event.remainingMs);
-        } else if (type === 'session:revoked') {
-          setStoredToken('team', null);
-          setTeamToken(null);
-          setTeamState(null);
-          setActiveTab('landing');
-          pushToast('error', (payload as { reason?: string })?.reason || 'Session signed out by administrator.');
-        } else if (type === 'winner:declared' || type === 'leaderboard:update') {
-          void fetchPublicInfo();
-          if (getStoredToken('team')) void fetchTeamState();
+    (type, payload) => {
+      if (type === 'team:state' && payload) {
+        const next = payload as TeamFullState;
+        if (teamState?.team.id && next.team.id !== teamState.team.id) {
+          return;
         }
-      },
-      [fetchPublicInfo, fetchTeamState, pushToast]
-    ),
-    useCallback(() => {
-      void fetchPublicInfo();
-      if (getStoredToken('team')) void fetchTeamState();
-    }, [fetchPublicInfo, fetchTeamState])
+        setTeamState(next);
+        if (next.serverTime) {
+          setServerOffsetMs(Date.now() - new Date(next.serverTime).getTime());
+        }
+        if (next.team.state === 'UNLOCK_ACTIVE' || next.team.state === 'REGISTERED') setViewTab('ROUND1');
+        else if (next.team.state === 'REVEAL_ACTIVE' || next.team.state === 'FINISHED') setViewTab('ROUND3');
+        else setViewTab('ROUND2');
+      } else if (type === 'session:revoked') {
+        clearEntitySessionToken('team');
+        setTeamToken(null);
+        setTeamState(null);
+        pushToast('info', 'This team session was signed out.');
+      } else if (type === 'leaderboard:update' || type === 'event:status' || type === 'winner:declared') {
+        void loadPublic();
+        if (teamToken) void loadTeamState();
+      }
+    },
+    () => {
+      void loadPublic();
+      if (teamToken) void loadTeamState();
+    }
   );
 
-  useEffect(() => {
-    const status = teamState?.event.status || publicInfo?.event.status;
-    if (status !== 'RUNNING') return;
-    const id = window.setInterval(() => {
-      setLiveRemainingMs((prev) => Math.max(0, prev - 1000));
-    }, 1000);
-    return () => clearInterval(id);
-  }, [teamState?.event.status, publicInfo?.event.status]);
-
-  function navigateRound(target: ActiveTab) {
-    if (target === 'landing') {
-      setActiveTab('landing');
-      return;
+  async function handleToggleReadiness(ready: boolean) {
+    setReadyBusy(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; ready: boolean; state: TeamFullState }>('/api/team/readiness', {
+        method: 'POST',
+        authKind: 'team',
+        body: { ready },
+      });
+      setTeamState(res.state);
+      pushToast('success', ready ? 'Marked READY FOR ROUND 1!' : 'Readiness status reverted to Not Ready.');
+    } catch (err) {
+      pushToast('error', err instanceof ApiError ? err.message : 'Unable to update readiness status');
+    } finally {
+      setReadyBusy(false);
     }
-    if (!teamState) {
-      setShowJoinModal(true);
-      return;
-    }
-    if (target === 'round2' && !teamState.round2.unlocked) {
-      pushToast('info', 'Round 2 unlocks after solving all 5 Round 1 dossiers and entering the 5-character code.');
-      return;
-    }
-    if (target === 'round3' && !teamState.round3.unlocked) {
-      pushToast('info', 'Round 3 unlocks after your team completes all 25 Bingo Mayhem tasks.');
-      return;
-    }
-    setActiveTab(target);
   }
+
+  // Single authoritative Tab-Switch Anti-Cheating Monitor (active ONLY during RUNNING competitive play)
+  useEffect(() => {
+    if (!teamToken || !teamState) return;
+    const evStatus = teamState.event.status;
+    const tState = teamState.team.state;
+    const monitoringOn = teamState.event.gameplay.penalties?.tabMonitoringEnabled !== false;
+    const activePlayStates = new Set(['UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'BINGO_OPEN', 'REVEAL_ACTIVE']);
+    if (evStatus !== 'RUNNING' || !monitoringOn || !activePlayStates.has(tState)) {
+      return;
+    }
+
+    const activeRoundLabel =
+      tState === 'UNLOCK_ACTIVE'
+        ? 'Round 1: Unlock'
+        : tState === 'REVEAL_ACTIVE'
+          ? 'Round 3: Reveal'
+          : 'Round 2: Bingo';
+
+    let isUnloading = false;
+    let pendingWarnTimer: number | null = null;
+
+    const clearPendingWarn = () => {
+      isUnloading = true;
+      if (pendingWarnTimer !== null) {
+        window.clearTimeout(pendingWarnTimer);
+        pendingWarnTimer = null;
+      }
+    };
+    const onPageShow = () => {
+      isUnloading = false;
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden' || isUnloading) {
+        if (document.visibilityState === 'visible' && pendingWarnTimer !== null) {
+          window.clearTimeout(pendingWarnTimer);
+          pendingWarnTimer = null;
+        }
+        return;
+      }
+      if (pendingWarnTimer !== null) return;
+
+      // Delay briefly (120ms) so browser reload/navigation teardown (pagehide/beforeunload) cancels cleanly without false positives
+      pendingWarnTimer = window.setTimeout(() => {
+        pendingWarnTimer = null;
+        if (isUnloading || document.visibilityState !== 'hidden') return;
+        const now = Date.now();
+        if (now - lastWarnPostRef.current < 1600) return;
+        lastWarnPostRef.current = now;
+
+        const key = newIdempotencyKey();
+        const reqInit = prepareApiFetch('/api/team/tab-warning', {
+          authKind: 'team',
+          tokenOverride: teamToken,
+          headers: { 'Content-Type': 'application/json' },
+        });
+        fetch(reqInit.url, {
+          method: 'POST',
+          headers: reqInit.headers,
+          body: JSON.stringify({
+            relevantRound: activeRoundLabel,
+            idempotencyKey: key,
+          }),
+          keepalive: true,
+        })
+          .then(async (res) => {
+            if (!res.ok) return null;
+            return (await res.json()) as {
+              recorded?: boolean;
+              warningNumber?: number;
+              maxWarnings?: number;
+              eliminated?: boolean;
+              penaltyApplied?: number;
+              previousScore?: number;
+              newScore?: number;
+              state?: TeamFullState;
+            };
+          })
+          .then((data) => {
+            if (!data) return;
+            if (data.state) {
+              setTeamState(data.state);
+            }
+            if (data.recorded && data.warningNumber) {
+              setTabWarningModal({
+                warningNumber: data.warningNumber,
+                maxWarnings: data.maxWarnings || 3,
+                eliminated: Boolean(data.eliminated),
+                penaltyApplied: data.penaltyApplied || 0,
+                previousScore: data.previousScore ?? 0,
+                newScore: data.newScore ?? 0,
+              });
+            }
+          })
+          .catch(() => {});
+      }, 120);
+    };
+
+    window.addEventListener('beforeunload', clearPendingWarn);
+    window.addEventListener('pagehide', clearPendingWarn);
+    window.addEventListener('pageshow', onPageShow);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      if (pendingWarnTimer !== null) window.clearTimeout(pendingWarnTimer);
+      window.removeEventListener('beforeunload', clearPendingWarn);
+      window.removeEventListener('pagehide', clearPendingWarn);
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [teamToken, teamState?.event.status, teamState?.event.gameplay.penalties?.tabMonitoringEnabled, teamState?.team.state]);
+
+  // Heartbeat every 25s
+  useEffect(() => {
+    if (!teamToken) return;
+    const id = window.setInterval(() => {
+      apiRequest('/api/auth/team/heartbeat', { method: 'POST', authKind: 'team' }).catch(() => {});
+    }, 25_000);
+    return () => clearInterval(id);
+  }, [teamToken]);
 
   async function handleTeamLogin(e: React.FormEvent) {
     e.preventDefault();
-    setLoginBusy(true);
     setLoginError(null);
+    const cleanedEmail = leaderEmail.trim().toLowerCase();
+    const cleanedCode = accessCode.trim();
+    if (!cleanedEmail || !/^\d{4}$/.test(cleanedCode)) {
+      setLoginError('Enter your registered Team Leader Email and the 4-digit Common Event Access Code.');
+      return;
+    }
+
+    setLoginBusy(true);
     try {
-      const res = await apiRequest<{ token: string }>('/api/auth/team', {
+      const res = await apiRequest<{ token: string; team: { id: string; name: string } }>('/api/auth/team', {
         method: 'POST',
-        body: { teamCode: loginCode.trim().toUpperCase(), pin: loginPin.trim(), deviceInfo: navigator.userAgent.slice(0, 80) },
+        body: {
+          leaderEmail: cleanedEmail,
+          accessCode: cleanedCode,
+          deviceInfo: navigator.userAgent.slice(0, 100),
+        },
       });
-      setStoredToken('team', res.token);
+      setEntitySessionToken('team', res.team.id, res.token);
       setTeamToken(res.token);
-      setShowJoinModal(false);
-      setLoginPin('');
-      const st = await apiRequest<TeamFullState>('/api/team/state', { authKind: 'team' });
-      setTeamState(st);
-      setLiveRemainingMs(st.event.remainingMs);
-      pushToast('success', `Signed in as ${st.team.name}`);
-      if (st.team.state === 'REVEAL_ACTIVE' || st.team.state === 'FINISHED') setActiveTab('round3');
-      else if (['BINGO_SEQUENTIAL', 'CHECKPOINT_WAIT', 'BINGO_OPEN'].includes(st.team.state)) setActiveTab('round2');
-      else if (st.team.state === 'UNLOCK_ACTIVE') setActiveTab('round1');
+      setShowLoginModal(false);
+      setAccessCode('');
+      pushToast('success', `Welcome, ${res.team.name}!`);
+      await loadTeamState();
     } catch (err) {
-      setLoginError(err instanceof ApiError ? err.message : 'Unable to reach server. Please retry.');
+      setLoginError(err instanceof ApiError ? err.message : 'Unable to sign in');
     } finally {
       setLoginBusy(false);
     }
   }
 
   async function handleLogout() {
-    try {
-      await apiRequest('/api/auth/logout', { method: 'POST', authKind: 'team' });
-    } catch {}
-    setStoredToken('team', null);
+    const tokenToRevoke = teamToken;
+    clearEntitySessionToken('team');
     setTeamToken(null);
     setTeamState(null);
-    setActiveTab('landing');
-    pushToast('info', 'Signed out of team session.');
+    setLeaderEmail('');
+    setAccessCode('');
+    setShowFeedbackModal(false);
+    setViewTab('ROUND1');
+    if (tokenToRevoke) {
+      apiRequest('/api/auth/logout', { method: 'POST', tokenOverride: tokenToRevoke, authKind: 'team' }).catch(() => {});
+    }
+    pushToast('info', 'Signed out of team portal');
   }
 
-  const branding = teamState?.event.branding || publicInfo?.event.branding;
-  const eventStatus = teamState?.event.status || publicInfo?.event.status || 'READY';
-  const timers = teamState?.event.timers || publicInfo?.event.timers;
+  async function handleSubmitFeedback(e: React.FormEvent) {
+    e.preventDefault();
+    setFeedbackBusy(true);
+    try {
+      await apiRequest('/api/feedback', {
+        method: 'POST',
+        authKind: 'team',
+        body: { responses: feedbackAnswers },
+      });
+      pushToast('success', 'Thank you! Event feedback recorded.');
+      setShowFeedbackModal(false);
+      await loadTeamState();
+    } catch (err) {
+      pushToast('error', err instanceof ApiError ? err.message : 'Failed to submit feedback');
+    } finally {
+      setFeedbackBusy(false);
+    }
+  }
+
+  // Authoritative competition clock & informational Landing Page countdown (10:00 AM IST scheduled only)
+  const evMeta = teamState?.event ?? publicInfo?.event;
+  const authClock = useMemo(() => {
+    if (!evMeta) return { hasStarted: false, elapsedMs: 0, remainingMs: 0 };
+    return computeAuthoritativeClock({
+      status: evMeta.status,
+      startedAt: evMeta.startedAt,
+      pausedAt: evMeta.pausedAt,
+      totalPausedMs: evMeta.totalPausedMs,
+      totalDurationMinutes: evMeta.timers?.totalDurationMinutes,
+      elapsedMsFallback: evMeta.elapsedMs,
+      remainingMsFallback: evMeta.remainingMs,
+      serverOffsetMs,
+    });
+  }, [evMeta, nowTick, serverOffsetMs]);
+
+  const liveRemainingMs = authClock.remainingMs;
+
+  const scheduledCountdownMs = useMemo(() => {
+    const sched = evMeta?.timers?.scheduledStartAt || '2026-12-10T04:30:00.000Z';
+    const adjustedNow = nowTick - serverOffsetMs;
+    return Math.max(0, new Date(sched).getTime() - adjustedNow);
+  }, [evMeta, nowTick, serverOffsetMs]);
+
+  const scheduledParts = formatCountdownBreakdown(scheduledCountdownMs);
+
+  const b = teamState?.event.branding ?? publicInfo?.event.branding;
+  const eventStatus = teamState?.event.status ?? publicInfo?.event.status ?? 'READY';
+  const eventDisplayStatus =
+    teamState?.event.displayStatus ??
+    publicInfo?.event.displayStatus ??
+    (eventStatus === 'RUNNING'
+      ? 'RUNNING'
+      : eventStatus === 'PAUSED'
+        ? 'PAUSED'
+        : eventStatus === 'ENDED'
+          ? 'COMPLETED'
+          : scheduledCountdownMs > 0
+            ? 'UPCOMING'
+            : 'READY TO START');
+
+  // ==================== PUBLIC MOBILE-FIRST LANDING PAGE ====================
+  if (!teamToken || !teamState) {
+    const schedule = b?.schedule?.length
+      ? b.schedule
+      : [
+          { time: '9:30 AM – 9:45 AM', activity: 'Welcome & Game Rules Briefing', notes: 'Opening welcome inside Seminar Hall A-001' },
+          { time: '9:45 AM – 10:15 AM', activity: 'Round 1: UNLOCK — Puzzle Entry', notes: '5 sequential clues revealing the 5-character master code' },
+          { time: '10:15 AM – 12:30 PM', activity: 'Round 2: BINGO MAYHEM (Grid + Stations)', notes: 'T01–T10 sequential, Checkpoint 1 elimination, remaining 15 grid challenges' },
+          { time: '12:30 PM – 1:15 PM', activity: 'Round 3: REVEAL (4×4 Mystery Poster)', notes: '16 fragments unlocked — drag & drop reconstruction to shout BINGO!' },
+          { time: '1:15 PM – 2:00 PM', activity: 'Results & Prize Distribution', notes: 'Final winners announced & closing celebration' },
+        ];
+
+    return (
+      <div className="min-h-screen bg-[#FFF4DF] text-[#17364C] flex flex-col">
+        {/* Clean Public Top Bar — ZERO FH monogram and ZERO admin/volunteer links */}
+        <header className="sticky top-0 z-30 bg-[#003A48]/95 backdrop-blur-md border-b border-[#D9AE39]/35">
+          <div className="max-w-5xl mx-auto px-4 py-2 min-h-14 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-sm sm:text-base font-extrabold tracking-[0.08em] uppercase text-[#FFF4DF] truncate leading-tight">
+                {b?.title || 'FULL HOUSE'}
+              </div>
+              <div className="text-[10px] sm:text-[11px] text-[#D9AE39] font-extrabold tracking-[0.12em] uppercase truncate">
+                {b?.tagline || 'FILL EVERY BOX TO CLAIM THE HOUSE!'}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <Link
+                to="/leaderboard"
+                className="px-3 py-1.5 rounded-lg border border-[#FFF4DF]/25 bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" />
+                <span className="hidden xs:inline">Leaderboard</span>
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginError(null);
+                  setShowLoginModal(true);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold uppercase tracking-wide cursor-pointer transition-colors"
+              >
+                Team Login
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Festive Deep Teal Mobile-First Hero */}
+        <section className="fh-teal-hero relative overflow-hidden text-[#FFF4DF]">
+          {/* Slow Natural Falling Snow Layer (Strictly behind hero content) */}
+          <HeroSnowfall />
+
+          {/* Proportioned Translucent Reindeer Illustration & Subtle Gold Star Flourishes */}
+          <ReindeerSilhouette className="w-40 h-28 sm:w-64 sm:h-44 md:w-72 md:h-52 text-[#7AC0CE]/20 absolute bottom-20 sm:bottom-24 right-2 sm:right-8 pointer-events-none z-0" />
+          <GoldStarAccent className="w-4 h-4 text-[#D9AE39]/45 absolute top-8 right-12 pointer-events-none z-0 hidden sm:block animate-fh-snow" />
+          <GoldStarAccent className="w-3.5 h-3.5 text-[#D9AE39]/35 absolute top-24 left-8 pointer-events-none z-0 hidden md:block" />
+
+          <div className="max-w-5xl mx-auto px-4 pt-7 pb-6 sm:pt-11 sm:pb-8 relative z-10 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <InstitutionalLogos variant="light" />
+              <GoldRibbonBanner>FILL EVERY BOX TO CLAIM THE HOUSE!</GoldRibbonBanner>
+            </div>
+
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 pt-1">
+              <div className="space-y-3 max-w-2xl">
+                <p className="text-[11px] sm:text-xs font-bold uppercase tracking-[0.16em] text-[#D9AE39]">
+                  {b?.institution || 'Don Bosco Institute of Technology'} &bull;{' '}
+                  {b?.department || 'Department of Computer Science and Engineering'}
+                </p>
+                <h1 className="text-4xl sm:text-5xl md:text-6xl font-extrabold tracking-tight text-white leading-none">
+                  {b?.title || 'FULL HOUSE'}
+                </h1>
+                <p className="text-sm sm:text-base font-extrabold tracking-[0.12em] uppercase text-[#D9AE39]">
+                  {b?.tagline || 'FILL EVERY BOX TO CLAIM THE HOUSE!'}
+                </p>
+                <p className="text-sm sm:text-base font-medium text-[#FFF4DF]/90">
+                  {b?.supportingTagline || 'Three rounds. One mystery poster.'}
+                </p>
+
+                {/* Primary Above-the-Fold Mobile CTA */}
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginError(null);
+                      setShowLoginModal(true);
+                    }}
+                    className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-sm sm:text-base font-extrabold uppercase tracking-wider shadow-lg inline-flex items-center justify-center gap-2 cursor-pointer transition-transform active:scale-[0.99]"
+                  >
+                    <KeyRound className="w-4 h-4" /> Team Login
+                  </button>
+                  <Link
+                    to="/leaderboard"
+                    className="w-full sm:w-auto px-5 py-3.5 rounded-xl bg-[#004B59]/90 hover:bg-[#005969] border border-[#FFF4DF]/30 text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Trophy className="w-4 h-4 text-[#D9AE39]" /> Live Leaderboard
+                  </Link>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-4 self-start md:self-center">
+                <div
+                  data-testid="landing-scheduled-countdown"
+                  className="rounded-2xl bg-[#002D38]/90 border border-[#D9AE39]/55 p-4 space-y-2.5 backdrop-blur-xs min-w-[260px]"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold uppercase tracking-wider text-[#D9AE39]">Scheduled Event Kickoff</span>
+                    <StatusBadge
+                      value={scheduledCountdownMs > 0 ? 'UPCOMING' : eventDisplayStatus}
+                      tone={scheduledCountdownMs > 0 ? 'warning' : undefined}
+                    />
+                  </div>
+                  {scheduledCountdownMs > 0 ? (
+                    <div className="grid grid-cols-4 gap-1.5 text-center font-mono">
+                      {[
+                        [scheduledParts.padDays, 'Days'],
+                        [scheduledParts.padHours, 'Hrs'],
+                        [scheduledParts.padMinutes, 'Min'],
+                        [scheduledParts.padSeconds, 'Sec'],
+                      ].map(([num, lbl]) => (
+                        <div key={lbl} className="rounded-lg bg-[#004B59]/75 border border-[#D9AE39]/35 py-1.5 px-1">
+                          <div className="text-lg sm:text-xl font-extrabold text-white tabular-nums leading-tight">{num}</div>
+                          <div className="text-[9px] uppercase tracking-wider text-[#D9AE39] font-bold">{lbl}</div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="py-1.5 px-2.5 rounded-lg bg-[#004B59]/75 border border-[#D9AE39]/40 text-center font-mono text-xs sm:text-sm font-extrabold uppercase tracking-wider text-[#D9AE39]">
+                      {eventStatus === 'ENDED'
+                        ? 'EVENT CONCLUDED'
+                        : eventStatus === 'RUNNING' || eventStatus === 'PAUSED'
+                          ? 'EVENT IN PROGRESS — LOG IN TO JOIN'
+                          : 'AWAITING ORGANIZER START'}
+                    </div>
+                  )}
+                  <div className="text-[11px] text-[#FFF4DF]/80">
+                    10 December 2026 &bull; 10:00 AM IST &bull; Informational only
+                  </div>
+                </div>
+                <PuzzleTileCluster className="hidden lg:grid animate-fh-float" />
+              </div>
+            </div>
+
+            {/* Key Event Metadata Pills */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
+              <div className="rounded-xl bg-[#002D38]/75 border border-[#FFF4DF]/15 px-3.5 py-2.5 flex items-center gap-2.5 text-xs">
+                <Calendar className="w-4 h-4 text-[#D9AE39] shrink-0" />
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#FFF4DF]/65 font-semibold">Date &amp; Time</div>
+                  <div className="font-bold text-white">
+                    {b?.eventDate || 'Thursday, 10 December 2026'} &bull; {b?.scheduleSummary || '9:30 AM – 2:00 PM'}
+                  </div>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#002D38]/75 border border-[#FFF4DF]/15 px-3.5 py-2.5 flex items-center gap-2.5 text-xs">
+                <MapPin className="w-4 h-4 text-[#D9AE39] shrink-0" />
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#FFF4DF]/65 font-semibold">Venue</div>
+                  <div className="font-bold text-white">{b?.venue || 'Seminar Hall A-001'}</div>
+                </div>
+              </div>
+              <div className="rounded-xl bg-[#002D38]/75 border border-[#FFF4DF]/15 px-3.5 py-2.5 flex items-center gap-2.5 text-xs">
+                <Users className="w-4 h-4 text-[#D9AE39] shrink-0" />
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#FFF4DF]/65 font-semibold">Hosted By</div>
+                  <div className="font-bold text-white">{b?.association || 'AWS Student Builder Group'}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Snowy Winter Boundary with Snowman & Evergreen Scene on the Right */}
+          <WinterBoundaryScene />
+        </section>
+
+        {/* Main Content Sections */}
+        <main className="max-w-5xl mx-auto px-4 py-7 sm:py-10 space-y-8 flex-1 w-full">
+          {/* Three Rounds Cards */}
+          <section className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-lg sm:text-xl font-extrabold text-[#17364C] tracking-tight">
+                  How FULL HOUSE Works
+                </h2>
+                <p className="text-xs sm:text-sm text-[#4E6272]">
+                  {b?.supportingTagline || 'Three rounds. One mystery poster.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2.5 shrink-0 hidden sm:flex">
+                <SnowflakeIcon className="w-5 h-5 text-[#004B59]/45" />
+                <TreeSilhouette className="w-7 h-9 text-[#2E6F5E]" />
+                <GoldStarAccent className="w-4 h-4 text-[#D9AE39]" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="fh-cream-card p-5 space-y-2.5 relative overflow-hidden">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#004B59] text-[#FFF4DF] text-[11px] font-bold uppercase tracking-wider">
+                    Round 1
+                  </span>
+                  <KeyRound className="w-5 h-5 text-[#D9AE39]" />
+                </div>
+                <h3 className="text-base font-extrabold text-[#17364C]">UNLOCK</h3>
+                <p className="text-xs sm:text-sm text-[#4E6272] leading-relaxed">
+                  Solve 5 sequential questions one at a time. Each solved clue reveals 1 character of your 5-character master entry code.
+                </p>
+              </div>
+
+              <div className="fh-cream-card p-5 space-y-2.5 relative overflow-hidden">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#004B59] text-[#FFF4DF] text-[11px] font-bold uppercase tracking-wider">
+                    Round 2
+                  </span>
+                  <Grid className="w-5 h-5 text-[#D9AE39]" />
+                </div>
+                <h3 className="text-base font-extrabold text-[#17364C]">BINGO MAYHEM</h3>
+                <p className="text-xs sm:text-sm text-[#4E6272] leading-relaxed">
+                  Complete 10 sequential tech boxes to pass Checkpoint 1, then tackle the remaining 15 tech &amp; QR-verified fun boxes to collect all 16 fragments!
+                </p>
+              </div>
+
+              <div className="fh-cream-card p-5 space-y-2.5 relative overflow-hidden">
+                <div className="flex items-center justify-between">
+                  <span className="px-2.5 py-0.5 rounded-full bg-[#004B59] text-[#FFF4DF] text-[11px] font-bold uppercase tracking-wider">
+                    Round 3
+                  </span>
+                  <Puzzle className="w-5 h-5 text-[#D9AE39]" />
+                </div>
+                <h3 className="text-base font-extrabold text-[#17364C]">THE REVEAL</h3>
+                <p className="text-xs sm:text-sm text-[#4E6272] leading-relaxed">
+                  Drag and drop all 16 unlocked fragments onto the 4×4 board to reconstruct the mystery poster and shout BINGO!
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <CandyCaneStripe className="h-1 w-full opacity-75" />
+
+          {/* Official Schedule & Rules */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-7 fh-card p-5 bg-white space-y-3">
+              <div className="flex items-center justify-between border-b border-[#EFE7D6] pb-2.5">
+                <h2 className="text-base font-extrabold text-[#17364C] inline-flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-[#004B59]" /> Official Event Schedule
+                </h2>
+                <span className="text-xs font-bold text-[#8F6510]">{b?.scheduleSummary || '9:30 AM – 2:00 PM'}</span>
+              </div>
+              <div className="divide-y divide-[#F4EFE4]">
+                {schedule.map((slot, idx) => (
+                  <div key={idx} className="py-2.5 flex flex-col sm:flex-row sm:items-baseline gap-1 sm:gap-4">
+                    <span className="font-mono text-xs font-bold text-[#004B59] sm:w-40 shrink-0">{slot.time}</span>
+                    <div>
+                      <div className="text-sm font-bold text-[#17364C]">{slot.activity}</div>
+                      {slot.notes && <div className="text-xs text-[#5A6E7E]">{slot.notes}</div>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 fh-card p-5 bg-white space-y-3">
+              <h2 className="text-base font-extrabold text-[#17364C] border-b border-[#EFE7D6] pb-2.5">
+                Competition Rules
+              </h2>
+              <ul className="space-y-2 text-xs sm:text-sm text-[#344B5E]">
+                {(b?.rulesSummary?.length
+                  ? b.rulesSummary
+                  : [
+                      'Sign in using your registered Team Leader Email and the Common Team Access Code.',
+                      'Round 1 unlocks 5 questions one at a time.',
+                      'Pass Checkpoint 1 after T01–T10; bottom teams are eliminated.',
+                      'Physical challenges require a live team QR code scanned by a volunteer.',
+                      'Reconstruct all 16 pieces in Round 3 and shout BINGO!',
+                    ]
+                ).map((rule, idx) => (
+                  <li key={idx} className="flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-[#2E6F5E] shrink-0 mt-0.5" />
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ul>
+              {b?.workingVenueNote && (
+                <div className="rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] p-3 text-[11px] text-[#5A6E7E]">
+                  <strong className="text-[#17364C]">Venue Note:</strong> {b.workingVenueNote}
+                </div>
+              )}
+            </div>
+          </div>
+        </main>
+
+        {/* Minimal Institutional Footer — STRICTLY ZERO admin or volunteer links */}
+        <footer className="bg-[#003A48] text-[#FFF4DF]/80 border-t border-[#D9AE39]/30 py-6">
+          <div className="max-w-5xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+            <div>
+              <strong className="text-white">{b?.title || 'FULL HOUSE'}</strong> &bull;{' '}
+              {b?.institution || 'Don Bosco Institute of Technology'} &bull;{' '}
+              {b?.association || 'AWS Student Builder Group'}
+            </div>
+            <Link to="/leaderboard" className="text-[#D9AE39] hover:underline font-semibold">
+              Open Public Live Leaderboard
+            </Link>
+          </div>
+        </footer>
+
+        {/* TEAM LOGIN MODAL (Team Leader Email + Common Team Access Code ONLY) */}
+        {showLoginModal && (
+          <div className="fixed inset-0 z-50 bg-[#002D38]/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border-2 border-[#D9AE39]/60 shadow-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3 border-b border-[#EFE7D6] pb-3">
+                <div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#8F6510]">
+                    Participant Portal Sign-In
+                  </span>
+                  <h2 className="text-lg font-extrabold text-[#17364C]">Team Login — FULL HOUSE</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowLoginModal(false)}
+                  className="text-[#5A6E7E] hover:text-[#17364C] p-1 cursor-pointer"
+                  aria-label="Close login modal"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {loginError && (
+                <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/30 p-3 text-xs font-semibold text-[#B4232C] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{loginError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleTeamLogin} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="fh-leader-email" className="block text-xs font-bold text-[#17364C]">
+                    Team Leader Email
+                  </label>
+                  <input
+                    id="fh-leader-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={leaderEmail}
+                    onChange={(e) => setLeaderEmail(e.target.value)}
+                    placeholder="leader@dbit.edu"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="fh-team-pin" className="block text-xs font-bold text-[#17364C]">
+                    4-Digit Common Event Access Code
+                  </label>
+                  <input
+                    id="fh-team-pin"
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    pattern="\d{4}"
+                    autoComplete="off"
+                    required
+                    value={accessCode}
+                    onChange={(e) => setAccessCode(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="Enter 4-digit access code"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-base font-extrabold tracking-[0.28em] text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                  />
+                  <p className="text-[11px] text-[#5A6E7E]">
+                    Enter your registered leader email and the single 4-digit event access code announced by organizers.
+                  </p>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loginBusy}
+                  className="w-full py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-extrabold uppercase tracking-wider cursor-pointer disabled:opacity-50 transition-colors"
+                >
+                  {loginBusy ? 'Signing In...' : 'Enter Competition Portal'}
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // ==================== AUTHENTICATED PARTICIPANT PORTAL ====================
+  const t = teamState.team;
+  const ev = teamState.event;
+  const showPoints = ev.scoringMode === 'POINTS_BASED';
+  const warnCount = t.tabWarningCount || 0;
+  const maxWarns = t.maxTabWarnings || 3;
+  const penaltiesDeducted = t.penaltiesDeducted || 0;
+  const penaltyCfg = ev.gameplay.penalties;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F7F8FA] text-[#172033]">
-      {/* Clean Sticky Header */}
-      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-[#E5E9F0]">
-        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
-          <button
-            onClick={() => setActiveTab('landing')}
-            className="flex items-center gap-2.5 text-left cursor-pointer min-w-0"
-          >
-            <div className="w-8 h-8 rounded-lg bg-[#4263EB] text-white flex items-center justify-center font-bold text-xs shrink-0">
-              FH
+    <div className="min-h-screen bg-[#FFF4DF] text-[#17364C] flex flex-col">
+      {/* Sticky Competition Header — ZERO FH monogram */}
+      <header className="sticky top-0 z-30 bg-[#003A48] text-[#FFF4DF] border-b-2 border-[#D9AE39]">
+        <div className="max-w-6xl mx-auto px-3 sm:px-4 py-2 min-h-14 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs sm:text-sm font-extrabold text-white truncate flex items-center gap-2">
+              <span>{t.name}</span>
             </div>
-            <div className="min-w-0">
-              <div className="text-sm font-bold text-[#172033] truncate">
-                {branding?.title || 'Full House'}
-              </div>
-              <div className="text-[11px] text-[#687386] truncate hidden sm:block">
-                {teamState ? `${teamState.team.name} (${teamState.team.teamCode})` : branding?.department || 'Event Portal'}
-              </div>
+            <div className="text-[10px] font-mono text-[#D9AE39] truncate">
+              FULL HOUSE &bull; {t.teamCode}
             </div>
-          </button>
+          </div>
 
-          {/* Desktop Round Tabs */}
-          <nav className="hidden md:flex items-center gap-1 bg-[#F7F8FA] p-1 rounded-lg border border-[#E5E9F0]" aria-label="Competition Rounds">
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              data-testid="participant-tab-warnings-pill"
+              className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-extrabold tabular-nums ${
+                warnCount >= 3
+                  ? 'bg-[#B4232C] border-[#FEECEC] text-white'
+                  : warnCount >= 1
+                    ? 'bg-[#FFF6DB] border-[#D9AE39] text-[#8F6510]'
+                    : 'bg-[#002D38] border-[#D9AE39]/35 text-[#FFF4DF]'
+              }`}
+            >
+              TAB WARNINGS: {warnCount} / {maxWarns}
+            </div>
+            <div className="px-2.5 py-1 rounded-lg bg-[#002D38] border border-[#D9AE39]/40 font-mono text-xs sm:text-sm font-extrabold text-[#FFF4DF] tabular-nums">
+              {authClock.hasStarted ? formatDurationMs(liveRemainingMs) : 'LOBBY'}
+            </div>
+            <ConnectivityBadge state={connState} />
+            <Link
+              to="/leaderboard"
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#004B59] hover:bg-[#005969] border border-[#FFF4DF]/20 text-xs font-semibold text-[#FFF4DF]"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> Board
+            </Link>
             <button
-              onClick={() => navigateRound('round1')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                activeTab === 'round1' ? 'bg-white text-[#4263EB] shadow-xs' : 'text-[#687386] hover:text-[#172033]'
+              type="button"
+              onClick={handleLogout}
+              title="Sign out"
+              aria-label="Sign out"
+              className="p-1.5 rounded-lg bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-3 sm:px-4 py-5 space-y-5 flex-1 w-full">
+        {/* Status Bar + Stage Switcher */}
+        <div className="fh-card p-3.5 sm:p-4 bg-white flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge value={ev.status} />
+            <StatusBadge value={t.state} />
+            <StatusBadge
+              value={`TAB WARNINGS: ${warnCount} / ${maxWarns}`}
+              tone={warnCount >= 3 ? 'error' : warnCount >= 1 ? 'warning' : 'success'}
+            />
+            {(showPoints || penaltiesDeducted > 0) && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-[#FFF6DB] border border-[#D9AE39]/45 text-xs font-bold text-[#8F6510] tabular-nums">
+                <Award className="w-3.5 h-3.5" /> {t.points} pts
+                {penaltiesDeducted > 0 && (
+                  <span className="text-[#B4232C] font-mono">(-{penaltiesDeducted} penalty)</span>
+                )}
+              </span>
+            )}
+            <span className="text-xs font-semibold text-[#4E6272]">
+              Tasks: <strong className="text-[#004B59]">{t.completedTasksCount}/25</strong> &bull; Pieces:{' '}
+              <strong className="text-[#8F6510]">{t.fragmentsCount}/16</strong>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 bg-[#FFF9EE] p-1 rounded-xl border border-[#E8DCC0] self-start md:self-auto">
+            <button
+              type="button"
+              onClick={() => setViewTab('ROUND1')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                viewTab === 'ROUND1' ? 'bg-[#004B59] text-[#FFF4DF]' : 'text-[#4E6272] hover:text-[#17364C]'
               }`}
             >
               1. Unlock
             </button>
             <button
-              onClick={() => navigateRound('round2')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 ${
-                activeTab === 'round2'
-                  ? 'bg-white text-[#4263EB] shadow-xs'
-                  : !teamState?.round2.unlocked
-                    ? 'text-[#9AA5B8]'
-                    : 'text-[#687386] hover:text-[#172033]'
+              type="button"
+              disabled={!teamState.round2.unlocked}
+              onClick={() => setViewTab('ROUND2')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                viewTab === 'ROUND2'
+                  ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
+                  : teamState.round2.unlocked
+                    ? 'text-[#4E6272] hover:text-[#17364C] cursor-pointer'
+                    : 'text-[#A0ACB6] cursor-not-allowed'
               }`}
             >
-              {!teamState?.round2.unlocked && <Lock className="w-3 h-3" />}
               2. Bingo
             </button>
             <button
-              onClick={() => navigateRound('round3')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 ${
-                activeTab === 'round3'
-                  ? 'bg-white text-[#4263EB] shadow-xs'
-                  : !teamState?.round3.unlocked
-                    ? 'text-[#9AA5B8]'
-                    : 'text-[#687386] hover:text-[#172033]'
+              type="button"
+              disabled={!teamState.round3.unlocked}
+              onClick={() => setViewTab('ROUND3')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                viewTab === 'ROUND3'
+                  ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
+                  : teamState.round3.unlocked
+                    ? 'text-[#4E6272] hover:text-[#17364C] cursor-pointer'
+                    : 'text-[#A0ACB6] cursor-not-allowed'
               }`}
             >
-              {!teamState?.round3.unlocked && <Lock className="w-3 h-3" />}
               3. Reveal
             </button>
-          </nav>
-
-          {/* Right Utilities */}
-          <div className="flex items-center gap-2 shrink-0">
-            {(eventStatus === 'RUNNING' || eventStatus === 'PAUSED') && (
-              <div className="px-2.5 py-1 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] text-xs font-semibold text-[#172033] tabular-nums inline-flex items-center gap-1">
-                <Clock className="w-3.5 h-3.5 text-[#4263EB]" />
-                <span>{formatDurationMs(liveRemainingMs)}</span>
-              </div>
-            )}
-            <ConnectivityBadge state={connState} />
-            {teamState ? (
-              <button
-                onClick={() => void handleLogout()}
-                className="p-2 rounded-lg border border-[#E5E9F0] bg-white text-[#687386] hover:text-[#D94B55] hover:bg-[#FEF2F2] cursor-pointer"
-                title="Sign out"
-                aria-label="Sign out"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            ) : (
-              <button
-                onClick={() => setShowJoinModal(true)}
-                className="px-3 py-1.5 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-xs font-semibold cursor-pointer"
-              >
-                Sign In
-              </button>
-            )}
           </div>
         </div>
 
-        {/* Mobile Round Bar + Active Team Info */}
-        {teamState && (
-          <div className="md:hidden border-t border-[#E5E9F0] px-3 py-2 bg-[#F7F8FA] flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold text-[#172033] truncate">{teamState.team.name}</div>
-            <div className="flex items-center gap-1 shrink-0">
-              {(['round1', 'round2', 'round3'] as const).map((tab, idx) => {
-                const locked = (tab === 'round2' && !teamState.round2.unlocked) || (tab === 'round3' && !teamState.round3.unlocked);
-                return (
-                  <button
-                    key={tab}
-                    onClick={() => navigateRound(tab)}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer ${
-                      activeTab === tab
-                        ? 'bg-[#4263EB] text-white'
-                        : locked
-                          ? 'bg-white text-[#9AA5B8] border border-[#E5E9F0]'
-                          : 'bg-white text-[#172033] border border-[#E5E9F0]'
-                    }`}
-                  >
-                    {locked && <Lock className="w-2.5 h-2.5" />}
-                    R{idx + 1}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </header>
-
-      {/* Main Content */}
-      <main className="flex-grow max-w-6xl w-full mx-auto px-3 sm:px-6 py-6 space-y-5">
-        {/* Status Banners */}
-        {teamState && eventStatus === 'PAUSED' && (
-          <div className="p-4 rounded-xl bg-[#FFFBEB] border border-[#D99124]/30 flex items-center gap-3 text-sm font-medium text-[#B47214]">
-            <PauseCircle className="w-5 h-5 shrink-0" />
-            <span>The event is currently paused by the organizers. Your progress is safely saved.</span>
+        {/* Offline / Reconnecting Alert (preserves confirmed state, prevents unsafe claims) */}
+        {connState !== 'CONNECTED' && (
+          <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/35 p-3.5 flex items-center gap-2.5 text-xs font-semibold text-[#B4232C]">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {connState === 'OFFLINE'
+                ? 'Connection lost — confirmed progress is preserved safely. Reconnect to submit answers or update readiness.'
+                : 'Reconnecting to live event server — synchronizing authoritative state...'}
+            </span>
           </div>
         )}
 
-        {teamState && teamState.event.winner && (
-          <div className="saas-card p-4 sm:p-5 border-[#15966B]/40 bg-[#ECFDF5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#15966B] text-white flex items-center justify-center shrink-0">
-                <Trophy className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="text-sm font-bold text-[#172033]">
-                  {teamState.event.winner.teamId === teamState.team.id
-                    ? 'Congratulations! Your team won Full House!'
-                    : `Official Winner: ${teamState.event.winner.teamName}`}
-                </div>
-                <div className="text-xs text-[#15966B]">
-                  Confirmed at {formatLocalTime(teamState.event.winner.wonAt, teamState.event.branding.timezone)}
-                </div>
-              </div>
+        {/* Event Pause / Winner / Eliminated Notices */}
+        {ev.status === 'PAUSED' && (
+          <div className="rounded-xl bg-[#FFF6DB] border border-[#D9AE39] p-3.5 flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-[#8F6510]">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>The competition is temporarily paused by organizers. All submissions resume once restarted.</span>
+          </div>
+        )}
+
+        {ev.winner && ev.winner.teamId !== t.id && (
+          <div className="rounded-xl bg-[#004B59] border border-[#D9AE39] p-4 text-[#FFF4DF] flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm">
+              <Trophy className="w-5 h-5 text-[#D9AE39] shrink-0" />
+              <span>
+                <strong className="text-white">{ev.winner.teamName}</strong> reconstructed the mystery poster and claimed{' '}
+                <strong className="text-[#D9AE39]">FULL HOUSE!</strong>
+              </span>
             </div>
+          </div>
+        )}
+
+        {t.state === 'ELIMINATED' && (
+          <div
+            data-testid="participant-eliminated-screen"
+            className="rounded-2xl bg-[#FEECEC] border-2 border-[#B4232C]/50 p-6 text-center space-y-3"
+          >
+            <ShieldAlert className="w-11 h-11 text-[#B4232C] mx-auto" />
+            <h2 className="text-xl font-extrabold text-[#B4232C]">
+              {t.eliminationReason === 'TAB_SWITCH_LIMIT_REACHED'
+                ? 'WARNING 3 OF 3 — TEAM ELIMINATED (TAB-SWITCH LIMIT REACHED)'
+                : 'Team Eliminated at Checkpoint'}
+            </h2>
+            <p className="text-sm text-[#4E6272] max-w-lg mx-auto">
+              {t.eliminationReason === 'TAB_SWITCH_LIMIT_REACHED'
+                ? `Your team exceeded the maximum 3 allowed tab/window switches during active competition (Warnings: ${warnCount}/${maxWarns}, Total Penalty: -${penaltiesDeducted} pts). Further submissions are blocked unless reinstated by the Event Administrator.`
+                : 'Thank you for competing in FULL HOUSE! Watch the live auditorium leaderboard to see the remaining finalists battle for the Mystery Poster.'}
+            </p>
             <Link
               to="/leaderboard"
-              className="px-4 py-2 rounded-lg bg-white border border-[#15966B]/30 text-xs font-semibold text-[#15966B] hover:bg-[#F7F8FA] text-center"
+              className="inline-flex items-center gap-1.5 mt-2 px-4 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
             >
-              View Live Standings
+              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
             </Link>
           </div>
         )}
 
-        {loading ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <SkeletonCard rows={4} />
-            <SkeletonCard rows={4} />
-            <SkeletonCard rows={4} />
-          </div>
-        ) : teamState && teamState.team.state === 'ELIMINATED' && activeTab !== 'landing' ? (
-          <div className="saas-card p-8 sm:p-10 text-center max-w-xl mx-auto space-y-4">
-            <div className="w-12 h-12 rounded-xl bg-[#FEF2F2] text-[#D94B55] flex items-center justify-center mx-auto">
-              <AlertTriangle className="w-6 h-6" />
-            </div>
-            <StatusBadge value="ELIMINATED" />
-            <h2 className="text-2xl font-bold text-[#172033]">Eliminated at Checkpoint 1</h2>
-            <p className="text-sm text-[#687386]">
-              Thank you for participating, <strong>{teamState.team.name}</strong>. Your team placed{' '}
-              <strong>#{teamState.team.checkpointRank ?? '—'}</strong> at Checkpoint 1.
-            </p>
-            <div className="grid grid-cols-3 gap-3 pt-2">
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">Tech Tasks</div>
-                <div className="text-lg font-bold text-[#172033] tabular-nums">{teamState.team.completedTechCount}/13</div>
-              </div>
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">CP Rank</div>
-                <div className="text-lg font-bold text-[#D94B55] tabular-nums">#{teamState.team.checkpointRank ?? '—'}</div>
-              </div>
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">Points</div>
-                <div className="text-lg font-bold text-[#4263EB] tabular-nums">{teamState.team.points}</div>
-              </div>
-            </div>
-            <Link
-              to="/leaderboard"
-              className="inline-block px-5 py-2.5 rounded-lg bg-[#4263EB] text-white text-sm font-semibold"
-            >
-              Watch Live Leaderboard
-            </Link>
-          </div>
-        ) : teamState && (teamState.team.state === 'EXPIRED' || eventStatus === 'ENDED') && teamState.team.state !== 'FINISHED' && activeTab !== 'landing' ? (
-          <div className="saas-card p-8 sm:p-10 text-center max-w-xl mx-auto space-y-4">
-            <Clock className="w-10 h-10 text-[#D99124] mx-auto" />
-            <h2 className="text-2xl font-bold text-[#172033]">Event Time Ended</h2>
-            <p className="text-sm text-[#687386]">
-              The competition has concluded. Your verified submissions and standings are preserved below.
-            </p>
-            <div className="grid grid-cols-3 gap-3">
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">Tasks</div>
-                <div className="text-lg font-bold tabular-nums">{teamState.team.completedTasksCount}/25</div>
-              </div>
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">Fragments</div>
-                <div className="text-lg font-bold tabular-nums">{teamState.team.fragmentsCount}/16</div>
-              </div>
-              <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
-                <div className="text-[11px] text-[#687386]">Points</div>
-                <div className="text-lg font-bold text-[#4263EB] tabular-nums">{teamState.team.points}</div>
-              </div>
-            </div>
-            <Link to="/leaderboard" className="inline-block px-5 py-2.5 rounded-lg bg-[#4263EB] text-white text-sm font-semibold">
-              View Final Results
-            </Link>
-          </div>
-        ) : teamState && eventStatus === 'READY' && activeTab !== 'landing' ? (
-          <div className="saas-card p-8 sm:p-10 text-center max-w-lg mx-auto space-y-3">
-            <StatusBadge value="READY" tone="accent" />
-            <h2 className="text-xl font-bold text-[#172033]">Waiting for Event Start</h2>
-            <p className="text-sm text-[#687386]">
-              Your team <strong>{teamState.team.name}</strong> ({teamState.team.teamCode}) is signed in and ready. Round 1 opens automatically when the organizer starts the clock.
-            </p>
-          </div>
-        ) : activeTab === 'round1' && teamState ? (
-          <Round1Unlock data={teamState} onStateUpdate={setTeamState} onGoRound2={() => setActiveTab('round2')} />
-        ) : activeTab === 'round2' && teamState ? (
-          <Round2Bingo data={teamState} onStateUpdate={setTeamState} onGoRound3={() => setActiveTab('round3')} />
-        ) : activeTab === 'round3' && teamState ? (
-          <Round3Reveal data={teamState} onStateUpdate={setTeamState} />
-        ) : (
-          /* CLEAN SAAS LANDING PAGE */
-          <div className="space-y-8 py-2 sm:py-6">
-            <div className="saas-card p-6 sm:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-              <div className="space-y-4 max-w-2xl">
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusBadge value={eventStatus} />
-                  <span className="text-xs font-medium text-[#687386]">
-                    {publicInfo?.event.teamCount ?? 0} teams registered &bull; {timers?.totalDurationMinutes ?? 60} min total clock
-                  </span>
-                </div>
-
-                <h1 className="text-3xl sm:text-4xl font-bold tracking-tight text-[#172033]">
-                  {branding?.title || 'Full House'}
-                  <span className="block text-lg sm:text-xl font-medium text-[#687386] mt-1">
-                    {branding?.subtitle || 'Three-Round Team Competition'}
-                  </span>
-                </h1>
-
-                <p className="text-sm sm:text-base text-[#687386] leading-relaxed">
-                  {branding?.incidentBriefing}
+        {t.state === 'REGISTERED' && (
+          <div className="fh-card bg-white p-5 sm:p-8 space-y-6 border-2 border-[#D9AE39]/60">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#EFE7D6] pb-5">
+              <div className="space-y-1.5">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF6DB] border border-[#D9AE39]/45 text-[11px] font-extrabold uppercase tracking-wider text-[#8F6510]">
+                  <Sparkles className="w-3.5 h-3.5" /> Event Waiting Lobby
+                </span>
+                <h2 className="text-2xl sm:text-3xl font-extrabold text-[#17364C] tracking-tight">
+                  WELCOME TO FULL HOUSE!
+                </h2>
+                <p className="text-sm sm:text-base font-semibold text-[#004B59]">
+                  Your team is registered. Get ready to begin!
                 </p>
-
-                <div className="flex flex-wrap gap-2.5 pt-1">
-                  {teamState ? (
-                    <button
-                      onClick={() =>
-                        navigateRound(
-                          teamState.round3.unlocked ? 'round3' : teamState.round2.unlocked ? 'round2' : 'round1'
-                        )
-                      }
-                      className="w-full sm:w-auto px-5 py-3 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-sm font-semibold cursor-pointer inline-flex items-center justify-center gap-2"
-                    >
-                      Resume Mission ({teamState.team.name}) <ArrowRight className="w-4 h-4" />
-                    </button>
-                  ) : (
-                    <button
-                      onClick={() => setShowJoinModal(true)}
-                      className="w-full sm:w-auto px-5 py-3 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-sm font-semibold cursor-pointer inline-flex items-center justify-center gap-2"
-                    >
-                      <KeyRound className="w-4 h-4" /> Sign In with Team PIN
-                    </button>
-                  )}
-
-                  <Link
-                    to="/leaderboard"
-                    className="w-full sm:w-auto px-5 py-3 rounded-lg bg-white border border-[#E5E9F0] hover:bg-[#F7F8FA] text-sm font-semibold text-[#172033] text-center"
-                  >
-                    Live Leaderboard
-                  </Link>
-
-                  <Link
-                    to="/admin"
-                    className="w-full sm:w-auto px-4 py-3 rounded-lg bg-white border border-[#E5E9F0] hover:bg-[#F7F8FA] text-sm font-medium text-[#687386] inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Shield className="w-4 h-4" /> Staff &amp; Admin
-                  </Link>
-                </div>
               </div>
 
-              {/* Event Metadata Summary Card */}
-              <div className="lg:w-80 bg-[#F7F8FA] border border-[#E5E9F0] rounded-xl p-5 space-y-3 shrink-0">
-                <div className="text-xs font-semibold uppercase tracking-wider text-[#687386]">Event Overview</div>
-                <div className="space-y-2 text-sm">
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#687386]">Organizer</span>
-                    <span className="font-medium text-[#172033] text-right">{branding?.department || 'DBIT CSE'}</span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#687386]">Partner</span>
-                    <span className="font-medium text-[#4263EB] text-right">{branding?.association || 'AWS Academy'}</span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#687386]">Checkpoint Cutoff</span>
-                    <span className="font-medium text-[#172033] tabular-nums">{timers?.checkpointDeadlineMinutes} min</span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#687386]">Date</span>
-                    <span className="font-medium text-[#172033] tabular-nums">{branding?.eventDate}</span>
-                  </div>
+              <div className="rounded-2xl bg-[#003A48] text-[#FFF4DF] p-4 min-w-[235px] space-y-1.5 border border-[#D9AE39]/45">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold uppercase text-[#D9AE39]">Event Status</span>
+                  <StatusBadge value={scheduledCountdownMs > 0 ? 'UPCOMING' : eventDisplayStatus} />
+                </div>
+                <div className="font-mono text-lg sm:text-xl font-extrabold text-white tabular-nums">
+                  {scheduledCountdownMs > 0
+                    ? `${scheduledParts.padDays}d ${scheduledParts.padHours}h ${scheduledParts.padMinutes}m ${scheduledParts.padSeconds}s`
+                    : 'AWAITING ORGANIZER START'}
+                </div>
+                <div className="text-[11px] text-[#FFF4DF]/75">
+                  {scheduledCountdownMs > 0 ? 'Scheduled 10:00 AM IST Kickoff' : 'Competition starts when host launches'}
                 </div>
               </div>
             </div>
 
-            {/* 3 Round Stage Cards */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <button
-                onClick={() => navigateRound('round1')}
-                className="saas-card-interactive p-5 text-left flex flex-col justify-between gap-4 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#4263EB]">Round 01</span>
-                    <span className="text-xs text-[#687386]">5 Dossiers</span>
-                  </div>
-                  <h2 className="text-lg font-bold text-[#172033]">The Unlock</h2>
-                  <p className="text-sm text-[#687386]">
-                    Solve 5 investigative prompts to assemble your 5-character unlock code.
-                  </p>
-                </div>
-                <span className="text-xs font-semibold text-[#4263EB] inline-flex items-center gap-1">
-                  Open Round 1 <ArrowRight className="w-3.5 h-3.5" />
-                </span>
-              </button>
-
-              <button
-                onClick={() => navigateRound('round2')}
-                className="saas-card-interactive p-5 text-left flex flex-col justify-between gap-4 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#4263EB]">Round 02</span>
-                    <span className="text-xs text-[#687386]">5×5 Grid (25 Tasks)</span>
-                  </div>
-                  <h2 className="text-lg font-bold text-[#172033]">Bingo Mayhem</h2>
-                  <p className="text-sm text-[#687386]">
-                    Solve T01–T10 sequentially, pass Checkpoint 1, then complete all remaining tasks &amp; collect fragments.
-                  </p>
-                </div>
-                <span className="text-xs font-semibold text-[#687386] inline-flex items-center gap-1">
-                  {teamState?.round2.unlocked ? (
-                    <span className="text-[#4263EB] inline-flex items-center gap-1">Open Bingo Grid <ArrowRight className="w-3.5 h-3.5" /></span>
-                  ) : (
+            {/* Prominent WE ARE READY! Confirmation Panel */}
+            <div
+              className={`rounded-2xl p-5 border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                t.round1Ready
+                  ? 'bg-[#E8F5EF] border-[#2E6F5E]'
+                  : 'bg-[#FFF9EE] border-[#D9AE39]'
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="text-xs font-extrabold uppercase tracking-wider text-[#17364C] flex items-center gap-2">
+                  {t.round1Ready ? (
                     <>
-                      <Lock className="w-3.5 h-3.5" /> Locked until Round 1 complete
+                      <CheckCircle2 className="w-4 h-4 text-[#2E6F5E]" />
+                      <span className="text-[#1D5B4B]">READY FOR ROUND 1</span>
                     </>
-                  )}
-                </span>
-              </button>
-
-              <button
-                onClick={() => navigateRound('round3')}
-                className="saas-card-interactive p-5 text-left flex flex-col justify-between gap-4 cursor-pointer"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#4263EB]">Round 03</span>
-                    <span className="text-xs text-[#687386]">16 Fragments (4×4)</span>
-                  </div>
-                  <h2 className="text-lg font-bold text-[#172033]">The Reveal</h2>
-                  <p className="text-sm text-[#687386]">
-                    Unseal Fragment #16 after completing all 25 tasks, reconstruct the poster, and call BINGO first.
-                  </p>
-                </div>
-                <span className="text-xs font-semibold text-[#687386] inline-flex items-center gap-1">
-                  {teamState?.round3.unlocked ? (
-                    <span className="text-[#4263EB] inline-flex items-center gap-1">Open Puzzle Board <ArrowRight className="w-3.5 h-3.5" /></span>
                   ) : (
-                    <>
-                      <Lock className="w-3.5 h-3.5" /> Locked until 25/25 complete
-                    </>
+                    <span>Round 1 Readiness Check-In</span>
                   )}
-                </span>
-              </button>
-            </div>
+                </div>
+                <p className="text-xs sm:text-sm text-[#344B5E]">
+                  {t.round1Ready
+                    ? `Confirmed for ${t.name}! Stay connected — Round 1 will open automatically when the administrator launches the event.`
+                    : `When your team members are seated inside ${ev.branding.venue} and ready, press the button below so organizers know you are set.`}
+                </p>
+              </div>
 
-            {/* Official Rules Card */}
-            <div className="saas-card p-5 sm:p-6 space-y-3">
-              <h2 className="text-sm font-semibold text-[#172033]">Competition Rules</h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {(branding?.rulesSummary || []).map((rule, idx) => (
-                  <div key={idx} className="flex items-start gap-2.5 text-sm text-[#687386]">
-                    <span className="w-5 h-5 rounded-full bg-[#EEF2FF] text-[#4263EB] text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5">
-                      {idx + 1}
-                    </span>
-                    <span>{rule}</span>
-                  </div>
-                ))}
+              <div className="shrink-0">
+                {t.round1Ready ? (
+                  <button
+                    type="button"
+                    disabled={readyBusy || connState === 'OFFLINE'}
+                    onClick={() => void handleToggleReadiness(false)}
+                    className="w-full sm:w-auto px-4 py-2.5 rounded-xl bg-white hover:bg-[#FFF9EE] border border-[#2E6F5E]/40 text-[#1D5B4B] text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {readyBusy ? 'Updating...' : 'Not Ready Yet (Cancel)'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={readyBusy || connState === 'OFFLINE'}
+                    onClick={() => void handleToggleReadiness(true)}
+                    className="w-full sm:w-auto px-7 py-3.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-extrabold uppercase tracking-wider shadow-md cursor-pointer disabled:opacity-50 transition-colors"
+                  >
+                    {readyBusy ? 'Confirming...' : 'WE ARE READY!'}
+                  </button>
+                )}
               </div>
             </div>
+
+            {/* Instructions, Penalty Rules & Official Schedule */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] p-4 space-y-2">
+                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Lobby Instructions</div>
+                <ul className="space-y-1.5 text-[#344B5E]">
+                  <li>&bull; Team: <strong className="text-[#004B59]">{t.name}</strong> ({t.teamCode}) &bull; Riddle Set #{t.unlockSetNumber || 1}</li>
+                  <li>&bull; Connection: <strong>{connState}</strong></li>
+                  <li>&bull; Venue: <strong>{ev.branding.venue}</strong></li>
+                </ul>
+              </div>
+              <div className="rounded-xl bg-[#FFF6DB]/75 border border-[#D9AE39]/60 p-4 space-y-2">
+                <div className="font-extrabold text-[#8F6510] uppercase tracking-wider flex items-center gap-1.5">
+                  <ShieldAlert className="w-3.5 h-3.5" /> Anti-Cheating &amp; Penalty Policy
+                </div>
+                <ul className="space-y-1.5 text-[#344B5E]">
+                  <li>
+                    &bull; Leaving/switching tabs during live play: <strong>-{penaltyCfg?.tabSwitchPenaltyPoints ?? 2} pts</strong> per switch
+                  </li>
+                  <li>
+                    &bull; <strong>3 Tab-Switch Warnings = Automatic Elimination</strong>
+                  </li>
+                  <li>
+                    &bull; 1st wrong answer is <strong>0 penalty</strong>; retries deduct{' '}
+                    <strong>-{penaltyCfg?.questionRetryPenaltyPoints ?? 1} pt</strong> each
+                  </li>
+                </ul>
+              </div>
+              <div className="rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] p-4 space-y-2">
+                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Official Schedule ({ev.branding.scheduleSummary})</div>
+                <div className="space-y-1 max-h-32 overflow-y-auto text-[#344B5E]">
+                  {(ev.branding.schedule || []).slice(0, 5).map((slot, i) => (
+                    <div key={i} className="flex justify-between gap-2">
+                      <span className="font-mono font-bold text-[#004B59] shrink-0">{slot.time}</span>
+                      <span className="truncate">{slot.activity}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Active Round View */}
+        {loading ? (
+          <div className="fh-card p-10 text-center text-sm text-[#5A6E7E]">Loading team workspace...</div>
+        ) : (
+          t.state !== 'REGISTERED' &&
+          t.state !== 'ELIMINATED' && (
+            <>
+              {viewTab === 'ROUND1' && <Round1Unlock state={teamState} onRefresh={loadTeamState} />}
+              {viewTab === 'ROUND2' && teamState.round2.unlocked && (
+                <Round2Bingo state={teamState} onRefresh={loadTeamState} onEnterReveal={() => setViewTab('ROUND3')} />
+              )}
+              {viewTab === 'ROUND3' && teamState.round3.unlocked && (
+                <Round3Reveal state={teamState} onRefresh={loadTeamState} />
+              )}
+            </>
+          )
+        )}
+
+        {/* Feedback CTA when finished */}
+        {ev.feedbackConfig.enabled && t.state === 'FINISHED' && !t.feedbackSubmitted && (
+          <div className="fh-card p-4 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-[#D9AE39]">
+            <div>
+              <h3 className="text-sm font-bold text-[#17364C]">{ev.feedbackConfig.title}</h3>
+              <p className="text-xs text-[#5A6E7E]">Share quick event feedback with the AWS Student Builder Group team.</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowFeedbackModal(true)}
+              className="px-4 py-2 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold cursor-pointer shrink-0"
+            >
+              Submit Feedback
+            </button>
           </div>
         )}
       </main>
 
-      <footer className="border-t border-[#E5E9F0] bg-white py-5 text-center text-xs text-[#687386]">
-        <div className="max-w-6xl mx-auto px-4">
-          {branding?.department || 'Department of CSE, DBIT'} &bull; {branding?.association || 'AWS Academy'}
-          {branding?.coordinator ? ` • Coordinated by ${branding.coordinator}` : ''}
-        </div>
-      </footer>
+      {/* Tab-Switch Warning / Elimination Modal */}
+      {tabWarningModal && (
+        <div
+          data-testid="tab-warning-modal"
+          className="fixed inset-0 z-50 bg-[#002D38]/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="bg-white w-full max-w-md rounded-2xl border-2 border-[#B4232C] p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-[#FEECEC] border border-[#B4232C]/30 flex items-center justify-center text-[#B4232C] shrink-0">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#B4232C]">
+                  Anti-Cheating System Alert
+                </div>
+                <h3 className="text-lg font-extrabold text-[#17364C]">
+                  {tabWarningModal.eliminated
+                    ? `WARNING ${tabWarningModal.warningNumber} OF ${tabWarningModal.maxWarnings} — TEAM ELIMINATED`
+                    : tabWarningModal.warningNumber === 2
+                      ? `WARNING 2 OF ${tabWarningModal.maxWarnings} — FINAL WARNING`
+                      : `WARNING ${tabWarningModal.warningNumber} OF ${tabWarningModal.maxWarnings}`}
+                </h3>
+              </div>
+            </div>
 
-      {/* TEAM SIGN-IN MODAL / BOTTOM SHEET */}
-      {showJoinModal && (
-        <div className="fixed inset-0 z-50 bg-[#172033]/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-xl border border-[#E5E9F0] shadow-2xl p-6 space-y-5 relative"
-          >
-            <button
-              onClick={() => setShowJoinModal(false)}
-              className="absolute top-4 right-4 p-1.5 text-[#687386] hover:text-[#172033] cursor-pointer"
-              aria-label="Close sign-in dialog"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="space-y-1">
-              <div className="text-xs font-semibold text-[#4263EB]">Team Authentication</div>
-              <h2 className="text-xl font-bold text-[#172033]">Sign In to Your Team</h2>
-              <p className="text-xs text-[#687386]">
-                Enter the Team ID and private PIN provided by the event organizers.
+            <div className="rounded-xl bg-[#FFF9EE] border border-[#E3DCCB] p-3.5 text-xs text-[#344B5E] space-y-1.5">
+              <p>
+                {tabWarningModal.eliminated
+                  ? 'Your browser tab/window left the competition view for the 3rd time. Your team has been automatically eliminated from FULL HOUSE.'
+                  : tabWarningModal.warningNumber === 2
+                    ? 'You switched away from the competition tab again. One more tab switch will automatically eliminate your team.'
+                    : 'Switching away from the competition window/tab is strictly prohibited during active rounds.'}
+              </p>
+              <p className="font-mono font-bold text-[#B4232C]">
+                Penalty Applied: -{tabWarningModal.penaltyApplied} pts (Score: {tabWarningModal.previousScore} &rarr;{' '}
+                {tabWarningModal.newScore})
               </p>
             </div>
 
-            <form onSubmit={handleTeamLogin} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#172033]">Team ID / Code</label>
-                <input
-                  type="text"
-                  required
-                  value={loginCode}
-                  onChange={(e) => setLoginCode(e.target.value.toUpperCase())}
-                  placeholder="FH-XXXX-XXX"
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] font-mono text-sm text-[#172033] uppercase focus:bg-white focus:border-[#4263EB] focus:outline-none"
-                />
-              </div>
+            <button
+              type="button"
+              onClick={() => setTabWarningModal(null)}
+              className="w-full py-2.5 rounded-xl bg-[#B4232C] hover:bg-[#991b22] text-white text-xs font-extrabold uppercase tracking-wider cursor-pointer"
+            >
+              Acknowledge &amp; {tabWarningModal.eliminated ? 'View Status' : 'Return to Competition'}
+            </button>
+          </div>
+        </div>
+      )}
 
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#172033]">Private Access PIN</label>
-                <input
-                  type="password"
-                  required
-                  value={loginPin}
-                  onChange={(e) => setLoginPin(e.target.value)}
-                  placeholder="Enter PIN"
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] font-mono text-sm text-[#172033] focus:bg-white focus:border-[#4263EB] focus:outline-none"
-                />
-              </div>
-
-              {loginError && <div className="text-xs font-medium text-[#D94B55]">{loginError}</div>}
-
+      {/* Feedback Modal */}
+      {showFeedbackModal && (
+        <div className="fixed inset-0 z-50 bg-[#002D38]/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-md rounded-2xl border border-[#D9AE39]/60 p-5 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[#EFE7D6] pb-3">
+              <h3 className="text-base font-extrabold text-[#17364C]">{ev.feedbackConfig.title}</h3>
+              <button type="button" onClick={() => setShowFeedbackModal(false)} className="text-[#5A6E7E] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitFeedback} className="space-y-4">
+              {ev.feedbackConfig.questions.map((q) => (
+                <div key={q.id} className="space-y-1.5">
+                  <label className="block text-xs font-bold text-[#17364C]">{q.label}</label>
+                  {q.type === 'rating' ? (
+                    <div className="flex gap-2">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setFeedbackAnswers((p) => ({ ...p, [q.id]: n }))}
+                          className={`w-10 h-10 rounded-lg border font-mono text-sm font-bold cursor-pointer ${
+                            feedbackAnswers[q.id] === n
+                              ? 'bg-[#004B59] border-[#004B59] text-[#FFF4DF]'
+                              : 'bg-[#FFFDF8] border-[#D7C9AA] text-[#17364C]'
+                          }`}
+                        >
+                          {n}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <textarea
+                      rows={3}
+                      value={(feedbackAnswers[q.id] as string) || ''}
+                      onChange={(e) => setFeedbackAnswers((p) => ({ ...p, [q.id]: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-sm text-[#17364C] focus:border-[#004B59] focus:outline-none"
+                    />
+                  )}
+                </div>
+              ))}
               <button
                 type="submit"
-                disabled={loginBusy}
-                className="w-full py-3 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-sm font-semibold disabled:opacity-50 cursor-pointer"
+                disabled={feedbackBusy}
+                className="w-full py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-sm font-bold cursor-pointer"
               >
-                {loginBusy ? 'Signing In...' : 'Continue'}
+                {feedbackBusy ? 'Submitting...' : 'Submit Feedback'}
               </button>
             </form>
           </div>

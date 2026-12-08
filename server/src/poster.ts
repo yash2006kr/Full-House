@@ -43,78 +43,77 @@ function drawCircle(img: InstanceType<typeof Jimp>, cx: number, cy: number, radi
 }
 
 /**
- * Generates an unmistakable, visually distinct 800x1000 schematic poster
- * where every 4x4 cell has unique circuit/geometric features so teams can
- * genuinely reconstruct it visually without ambiguity.
+ * Generates an unmistakable, visually distinct 800x1000 FULL HOUSE festive crest poster
+ * using Deep Teal (#003A48 / #004B59), Warm Ivory (#FFF4DF), and Gold (#D9AE39)
+ * so every 4x4 fragment has unique visual alignment cues across edges.
  */
 export async function generateDefaultPosterBuffer(): Promise<Buffer> {
   const width = 800;
   const height = 1000;
-  const img = new Jimp({ width, height, color: 0x080712ff });
+  const img = new Jimp({ width, height, color: 0x003a48ff });
 
-  // Subtle background grid
+  // Deep teal subtle lattice
   for (let x = 0; x < width; x += 40) {
-    drawRect(img, x, 0, 1, height, 0x1e1a36ff);
+    drawRect(img, x, 0, 1, height, 0x0a5363ff);
   }
   for (let y = 0; y < height; y += 40) {
-    drawRect(img, 0, y, width, 1, 0x1e1a36ff);
+    drawRect(img, 0, y, width, 1, 0x0a5363ff);
   }
 
-  // Outer cyber frame
-  drawStrokeRect(img, 24, 24, width - 48, height - 48, 6, 0x2cffc6ff);
-  drawStrokeRect(img, 42, 42, width - 84, height - 84, 3, 0x8b5cf6ff);
+  // Outer gold & cream institutional frame
+  drawStrokeRect(img, 24, 24, width - 48, height - 48, 8, 0xd9ae39ff);
+  drawStrokeRect(img, 44, 44, width - 88, height - 88, 3, 0xfff4dfff);
 
-  // Corner registration targets (distinct colors per corner for visual orientation)
-  drawCircle(img, 76, 76, 28, 0x2cffc6ff, true, 6);
-  drawCircle(img, width - 76, 76, 28, 0xff5c8aff, true, 6);
-  drawCircle(img, 76, height - 76, 28, 0xffc857ff, true, 6);
-  drawCircle(img, width - 76, height - 76, 28, 0x8b5cf6ff, true, 6);
+  // Distinct asymmetric corner ornaments for clear visual orientation
+  drawCircle(img, 76, 76, 28, 0xd9ae39ff, true, 6);
+  drawCircle(img, width - 76, 76, 28, 0xfff4dfff, true, 6);
+  drawCircle(img, 76, height - 76, 28, 0x2e6f5eff, false);
+  drawCircle(img, width - 76, height - 76, 28, 0xd9ae39ff, false);
 
-  // Top header schematic bars
-  drawRect(img, 140, 62, 520, 16, 0x2cffc6ff);
-  drawRect(img, 190, 92, 420, 10, 0x8b5cf6ff);
-  drawRect(img, 240, 114, 320, 6, 0xff5c8aff);
+  // Top gold ribbon banner
+  drawRect(img, 120, 66, 560, 26, 0xd9ae39ff);
+  drawRect(img, 180, 108, 440, 12, 0xfff4dfff);
 
-  // Asymmetric circuit traces connecting outer perimeter to center core
-  const traceSpecs = [
-    { x: 90, y: 200, w: 180, h: 10, c: 0x2cffc6ff },
-    { x: 260, y: 200, w: 10, h: 160, c: 0x2cffc6ff },
-    { x: 530, y: 180, w: 180, h: 10, c: 0xff5c8aff },
-    { x: 530, y: 180, w: 10, h: 180, c: 0xff5c8aff },
-    { x: 80, y: 420, w: 140, h: 12, c: 0xffc857ff },
-    { x: 580, y: 450, w: 140, h: 12, c: 0x8b5cf6ff },
-    { x: 100, y: 650, w: 170, h: 10, c: 0x8b5cf6ff },
-    { x: 260, y: 580, w: 10, h: 180, c: 0x8b5cf6ff },
-    { x: 530, y: 660, w: 190, h: 10, c: 0x2cffc6ff },
-    { x: 530, y: 580, w: 10, h: 170, c: 0x2cffc6ff },
-    { x: 130, y: 830, w: 540, h: 12, c: 0xffc857ff },
-    { x: 210, y: 865, w: 380, h: 8, c: 0x2cffc6ff },
+  // Asymmetric festive branches & ribbons connecting outer frame to center medallion
+  const ribbons = [
+    { x: 90, y: 200, w: 180, h: 12, c: 0xd9ae39ff },
+    { x: 260, y: 200, w: 12, h: 160, c: 0xd9ae39ff },
+    { x: 530, y: 180, w: 180, h: 12, c: 0xfff4dfff },
+    { x: 530, y: 180, w: 12, h: 180, c: 0xfff4dfff },
+    { x: 80, y: 430, w: 140, h: 14, c: 0x2e6f5eff },
+    { x: 580, y: 450, w: 140, h: 14, c: 0xd9ae39ff },
+    { x: 100, y: 650, w: 170, h: 12, c: 0xfff4dfff },
+    { x: 260, y: 580, w: 12, h: 180, c: 0xfff4dfff },
+    { x: 530, y: 660, w: 190, h: 12, c: 0xd9ae39ff },
+    { x: 530, y: 580, w: 12, h: 170, c: 0xd9ae39ff },
+    { x: 130, y: 830, w: 540, h: 16, c: 0xd9ae39ff },
+    { x: 210, y: 868, w: 380, h: 10, c: 0xfff4dfff },
   ];
-  for (const t of traceSpecs) {
-    drawRect(img, t.x, t.y, t.w, t.h, t.c);
+  for (const r of ribbons) {
+    drawRect(img, r.x, r.y, r.w, r.h, r.c);
   }
 
-  // Central Project X core reactor (spans middle 2x2 quadrants asymmetrically)
-  drawRect(img, 240, 320, 320, 360, 0x100e1fff);
-  drawStrokeRect(img, 240, 320, 320, 360, 6, 0x8b5cf6ff);
-  drawStrokeRect(img, 264, 344, 272, 312, 3, 0x2cffc6ff);
+  // Central cream & gold Full House emblem
+  drawRect(img, 240, 320, 320, 360, 0xfff4dfff);
+  drawStrokeRect(img, 240, 320, 320, 360, 8, 0xd9ae39ff);
+  drawStrokeRect(img, 264, 344, 272, 312, 4, 0x17364cff);
 
-  // Inner concentric emblem
-  drawCircle(img, 400, 500, 96, 0x2cffc6ff, true, 8);
-  drawCircle(img, 400, 500, 64, 0xff5c8aff, true, 6);
-  drawCircle(img, 400, 500, 30, 0xffc857ff, false);
+  // Concentric holiday medallion
+  drawCircle(img, 400, 500, 96, 0x004b59ff, true, 10);
+  drawCircle(img, 400, 500, 64, 0xd9ae39ff, true, 8);
+  drawCircle(img, 400, 500, 30, 0x17364cff, false);
 
-  // Diagonal X arms inside core for unmistakable directional alignment
+  // Asymmetric diagonal crossbars for unmistakable tile rotation/placement
   for (let i = -80; i <= 80; i++) {
-    drawRect(img, 400 + i - 4, 500 + i - 4, 8, 8, 0xf4f2ffff);
-    drawRect(img, 400 + i - 4, 500 - i - 4, 8, 8, 0x2cffc6ff);
+    drawRect(img, 400 + i - 4, 500 + i - 4, 8, 8, 0xd9ae39ff);
+    drawRect(img, 400 + i - 4, 500 - i - 4, 8, 8, 0x004b59ff);
   }
 
-  // Unique quadrant badges on edges so no two edge tiles look identical
-  drawRect(img, 60, 290, 48, 48, 0x2cffc6ff);
-  drawRect(img, 692, 290, 48, 48, 0xff5c8aff);
-  drawRect(img, 60, 720, 48, 48, 0xffc857ff);
-  drawRect(img, 692, 720, 48, 48, 0x8b5cf6ff);
+  // Edge registration blocks
+  drawRect(img, 60, 290, 48, 48, 0xd9ae39ff);
+  drawRect(img, 692, 290, 48, 48, 0xfff4dfff);
+  drawRect(img, 60, 720, 48, 48, 0x2e6f5eff);
+  drawRect(img, 692, 720, 48, 48, 0x17364cff);
 
   return img.getBuffer('image/png');
 }
@@ -133,7 +132,6 @@ export async function splitPosterIntoFragments(posterBuffer: Buffer, eventSlug: 
   const fullW = image.width;
   const fullH = image.height;
 
-  // Save full original poster privately on server
   const posterFilename = `${eventSlug}-poster-${Date.now()}.png`;
   const posterPath = path.join(config.postersDir, posterFilename);
   const fullPng = await image.getBuffer('image/png');
@@ -148,7 +146,6 @@ export async function splitPosterIntoFragments(posterBuffer: Buffer, eventSlug: 
       const slotIndex = row * 4 + col;
       const x = col * cellW;
       const y = row * cellH;
-      // Preserve remainder pixels on outer edges so zero artwork is lost
       const w = col === 3 ? fullW - x : cellW;
       const h = row === 3 ? fullH - y : cellH;
 

@@ -17,9 +17,17 @@ server/data/
 
 # Environment files
 .env
-.env.local
+.env.*
+!.env.example
+
+# Build & platform local state
+.vercel/
+supabase/.branches/
+supabase/.temp/
+supabase/.env
 
 # Logs & OS files
 *.log
+*.bak
 .DS_Store
 Thumbs.db

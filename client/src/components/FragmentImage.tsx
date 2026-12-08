@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getStoredToken } from '../lib/api';
+import { getStoredToken, prepareApiFetch } from '../lib/api';
 
 const blobUrlCache = new Map<string, string>();
 
@@ -29,9 +29,11 @@ export function FragmentImage({
     const token = getStoredToken(authKind);
     if (!token) return;
 
-    fetch(`/api/fragments/${encodeURIComponent(opaqueId)}/image`, {
-      headers: { Authorization: `Bearer ${token}` },
-    })
+    const reqInit = prepareApiFetch(`/api/fragments/${encodeURIComponent(opaqueId)}/image`, {
+      authKind,
+      tokenOverride: token,
+    });
+    fetch(reqInit.url, { headers: reqInit.headers })
       .then((res) => {
         if (!res.ok) throw new Error('Failed');
         return res.blob();
@@ -51,7 +53,7 @@ export function FragmentImage({
 
   if (!src) {
     return (
-      <div className={`bg-[#F1F3F7] flex items-center justify-center text-[11px] font-medium text-[#687386] ${className}`}>
+      <div className={`bg-[#FFF4DF] flex items-center justify-center text-[11px] font-medium text-[#004B59] ${className}`}>
         Loading...
       </div>
     );

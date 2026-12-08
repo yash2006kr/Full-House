@@ -3,29 +3,44 @@ import fs from 'node:fs';
 import { Router } from 'express';
 import { db, withTransaction } from '../db.js';
 import { config } from '../config.js';
-import { randomId, rateLimitMiddleware, requireTeamAuth, verifyToken, extractBearerToken } from '../security.js';
+import {
+  extractBearerToken,
+  randomId,
+  randomOpaqueToken,
+  rateLimitMiddleware,
+  requireTeamAuth,
+  signToken,
+  verifyToken,
+} from '../security.js';
 import {
   addLedgerEntry,
+  applyPenaltyLedgerEntry,
+  broadcastEventStateUpdate,
+  computeEffectiveElapsedMs,
+  computeEventDisplayMeta,
   computeRemainingMs,
   evaluateTeamTaskStates,
+  getEventById,
   getEventSettings,
   getPrimaryEvent,
   getPublicLeaderboard,
+  getTeamMonitorSnapshot,
   getTeamSanitizedState,
   processTaskCompletionSideEffects,
   recordActivity,
   syncRulePointsForTeam,
+  touchTeamActivity,
   validateSubmittedAnswer,
 } from '../engine.js';
 import { realtime } from '../realtime.js';
 
 export const participantRouter = Router();
 
-// Public event landing information (no secrets, no answers)
 participantRouter.get('/event/public-info', (_req, res) => {
   const event = getPrimaryEvent();
   const settings = getEventSettings(event.id);
   const teamCount = (db.prepare('SELECT COUNT(*) as c FROM teams WHERE event_id = ?').get(event.id) as { c: number }).c;
+  const displayMeta = computeEventDisplayMeta(event, settings);
 
   res.json({
     serverTime: new Date().toISOString(),
@@ -33,31 +48,283 @@ participantRouter.get('/event/public-info', (_req, res) => {
       id: event.id,
       name: event.name,
       status: event.status,
+      displayStatus: displayMeta.displayStatus,
+      countdownToStartMs: displayMeta.countdownToStartMs,
       checkpointStatus: event.checkpoint_status,
+      checkpoint2Status: event.checkpoint2_status,
       startedAt: event.started_at,
+      pausedAt: event.paused_at,
+      totalPausedMs: event.total_paused_ms || 0,
+      elapsedMs: computeEffectiveElapsedMs(event),
       remainingMs: computeRemainingMs(event, settings),
       winnerTeamId: event.winner_team_id,
       teamCount,
       branding: settings.branding,
       timers: settings.timers,
+      penalties: settings.gameplay.penalties,
       techWarzEnabled: settings.techWarzEnabled,
       leaderboardVisible: settings.leaderboardVisible,
     },
   });
 });
 
-// Authoritative team state sync
 participantRouter.get('/team/state', requireTeamAuth, (req, res) => {
   const state = getTeamSanitizedState(req.teamAuth!.teamId);
   res.json(state);
 });
 
-function ensureEventAcceptingPlay(teamId: string): { ok: true; event: ReturnType<typeof getPrimaryEvent>; settings: ReturnType<typeof getEventSettings>; team: { id: string; name: string; state: string; time_extension_ms: number } } | { ok: false; status: number; code: string; error: string } {
-  const event = getPrimaryEvent();
-  const settings = getEventSettings(event.id);
+// Anti-Cheating: Record Page Visibility tab-switch warning & apply penalty / 3-strike elimination
+participantRouter.post('/team/tab-warning', requireTeamAuth, rateLimitMiddleware(40, 60_000, 'tab-warn'), (req, res) => {
+  const { idempotencyKey, relevantRound, detectionType } = req.body as {
+    idempotencyKey?: string;
+    relevantRound?: string;
+    detectionType?: string;
+  };
+  const teamId = req.teamAuth!.teamId;
+  const sessionId = req.teamAuth!.sessionId;
+
+  if (idempotencyKey) {
+    const cached = db
+      .prepare('SELECT response_json FROM idempotency_keys WHERE key = ?')
+      .get(`tabwarn:${teamId}:${idempotencyKey}`) as { response_json: string } | undefined;
+    if (cached) {
+      res.json(JSON.parse(cached.response_json));
+      return;
+    }
+  }
+
   const team = db
-    .prepare('SELECT id, name, state, time_extension_ms FROM teams WHERE id = ?')
-    .get(teamId) as { id: string; name: string; state: string; time_extension_ms: number };
+    .prepare('SELECT id, event_id, name, state, tab_warning_count, elimination_reason FROM teams WHERE id = ?')
+    .get(teamId) as
+    | { id: string; event_id: string; name: string; state: string; tab_warning_count: number; elimination_reason: string | null }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found', code: 'NOT_FOUND' });
+    return;
+  }
+
+  const event = getEventById(team.event_id);
+  const settings = getEventSettings(event.id);
+  const penalties = settings.gameplay.penalties;
+
+  if (!penalties.tabMonitoringEnabled || event.status !== 'RUNNING') {
+    res.json({ ignored: true, reason: event.status !== 'RUNNING' ? 'EVENT_NOT_RUNNING' : 'MONITORING_DISABLED', warningCount: team.tab_warning_count || 0 });
+    return;
+  }
+
+  const activeGameplayStates = new Set(['UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'BINGO_OPEN', 'REVEAL_ACTIVE']);
+  if (!activeGameplayStates.has(team.state)) {
+    res.json({ ignored: true, reason: 'NON_COMPETITIVE_STATE', warningCount: team.tab_warning_count || 0, state: getTeamSanitizedState(teamId) });
+    return;
+  }
+
+  const result = withTransaction(() => {
+    const freshTeam = db
+      .prepare('SELECT id, name, state, tab_warning_count FROM teams WHERE id = ?')
+      .get(teamId) as { id: string; name: string; state: string; tab_warning_count: number };
+
+    if (!activeGameplayStates.has(freshTeam.state) || freshTeam.tab_warning_count >= 3) {
+      return {
+        recorded: false,
+        warningNumber: freshTeam.tab_warning_count,
+        eliminated: freshTeam.state === 'ELIMINATED',
+        penaltyApplied: 0,
+        state: getTeamSanitizedState(teamId),
+      };
+    }
+
+    // Deduplicate concurrent multi-device/multi-tab rapid hidden events within 1500ms for the same team
+    const lastWarn = db
+      .prepare('SELECT created_at FROM team_tab_warnings WHERE team_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(teamId) as { created_at: string } | undefined;
+    if (lastWarn && Date.now() - new Date(lastWarn.created_at).getTime() < 1500) {
+      return {
+        recorded: false,
+        deduplicated: true,
+        warningNumber: freshTeam.tab_warning_count,
+        eliminated: false,
+        penaltyApplied: 0,
+        state: getTeamSanitizedState(teamId),
+      };
+    }
+
+    const nextWarning = freshTeam.tab_warning_count + 1;
+    const nowIso = new Date().toISOString();
+    const warnId = randomId('warn_');
+    const roundLabel =
+      relevantRound ||
+      (freshTeam.state === 'UNLOCK_ACTIVE'
+        ? 'Round 1: Unlock'
+        : freshTeam.state === 'REVEAL_ACTIVE'
+          ? 'Round 3: Reveal'
+          : 'Round 2: Bingo');
+
+    const ledgerRes = applyPenaltyLedgerEntry({
+      eventId: event.id,
+      teamId,
+      penaltyType: 'TAB_SWITCH',
+      configuredPenalty: penalties.tabSwitchPenaltyPoints,
+      allowNegativeScore: penalties.allowNegativeScore,
+      activityRef: `Tab switch (${roundLabel})`,
+      referenceId: warnId,
+      notes: `Warning ${nextWarning} of ${penalties.maxTabWarnings} — document became hidden`,
+    });
+
+    db.prepare(`
+      INSERT INTO team_tab_warnings (
+        id, event_id, team_id, session_id, warning_number, detection_type,
+        relevant_round, penalty_applied, resulting_warning_count,
+        previous_score, new_score, idempotency_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      warnId,
+      event.id,
+      teamId,
+      sessionId,
+      nextWarning,
+      detectionType || 'VISIBILITY_HIDDEN',
+      roundLabel,
+      ledgerRes.penaltyApplied,
+      nextWarning,
+      ledgerRes.previousScore,
+      ledgerRes.newScore,
+      idempotencyKey || null,
+      nowIso
+    );
+
+    const eliminated = nextWarning >= (penalties.maxTabWarnings || 3);
+    if (eliminated) {
+      db.prepare(`
+        UPDATE teams
+        SET tab_warning_count = ?, state = 'ELIMINATED', qualification_status = 'ELIMINATED',
+            elimination_reason = 'TAB_SWITCH_LIMIT_REACHED', eliminated_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(nextWarning, nowIso, nowIso, teamId);
+
+      recordActivity(
+        event.id,
+        teamId,
+        'TEAM_ELIMINATED_TAB_SWITCH',
+        `${freshTeam.name} reached Warning 3/3 (Tab Switch) and was automatically eliminated (-${ledgerRes.penaltyApplied} pts)`,
+        { warningNumber: nextWarning, penaltyApplied: ledgerRes.penaltyApplied, reason: 'TAB_SWITCH_LIMIT_REACHED' }
+      );
+    } else {
+      db.prepare('UPDATE teams SET tab_warning_count = ?, updated_at = ? WHERE id = ?').run(nextWarning, nowIso, teamId);
+      recordActivity(
+        event.id,
+        teamId,
+        'TAB_SWITCH_WARNING',
+        `${freshTeam.name} received Tab Warning ${nextWarning}/3 (-${ledgerRes.penaltyApplied} pts)`,
+        { warningNumber: nextWarning, penaltyApplied: ledgerRes.penaltyApplied }
+      );
+    }
+
+    const updatedState = getTeamSanitizedState(teamId);
+    const body = {
+      recorded: true,
+      warningNumber: nextWarning,
+      maxWarnings: penalties.maxTabWarnings || 3,
+      eliminated,
+      eliminationReason: eliminated ? 'TAB_SWITCH_LIMIT_REACHED' : null,
+      penaltyApplied: ledgerRes.penaltyApplied,
+      previousScore: ledgerRes.previousScore,
+      newScore: ledgerRes.newScore,
+      state: updatedState,
+    };
+
+    if (idempotencyKey) {
+      db.prepare('INSERT OR IGNORE INTO idempotency_keys (key, scope, response_json, created_at) VALUES (?, ?, ?, ?)').run(
+        `tabwarn:${teamId}:${idempotencyKey}`,
+        'tab_warning',
+        JSON.stringify(body),
+        nowIso
+      );
+    }
+
+    return body;
+  });
+
+  if (result.recorded) {
+    realtime.sendToTeam(teamId, 'team:state', result.state);
+    broadcastEventStateUpdate(event.id);
+    realtime.broadcastAdmin('admin:violation', {
+      eventId: event.id,
+      isDemo: event.is_demo === 1,
+      kind: 'TAB_SWITCH',
+      teamId,
+      teamName: team.name,
+      warningNumber: result.warningNumber,
+      eliminated: result.eliminated,
+      penaltyApplied: result.penaltyApplied,
+    });
+  }
+
+  res.json(result);
+});
+
+// Round 1 Waiting Room Readiness Toggle (before competition starts)
+participantRouter.post('/team/readiness', requireTeamAuth, (req, res) => {
+  const { ready } = req.body as { ready?: boolean };
+  if (typeof ready !== 'boolean') {
+    res.status(400).json({ error: 'ready boolean is required.', code: 'INVALID_INPUT' });
+    return;
+  }
+
+  const teamId = req.teamAuth!.teamId;
+  const event = getEventById(req.teamAuth!.eventId);
+  if (event.status === 'RUNNING' || event.status === 'ENDED') {
+    res.status(409).json({
+      error: 'Round 1 readiness is frozen because the event has already started.',
+      code: 'READINESS_FROZEN',
+    });
+    return;
+  }
+
+  const team = db.prepare('SELECT id, name, state FROM teams WHERE id = ?').get(teamId) as
+    | { id: string; name: string; state: string }
+    | undefined;
+  if (!team || team.state !== 'REGISTERED') {
+    res.status(409).json({
+      error: 'Team readiness can only be toggled in the pre-start waiting lobby.',
+      code: 'READINESS_FROZEN',
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(`
+    UPDATE teams
+    SET round1_ready = ?, round1_ready_at = ?, last_activity_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(ready ? 1 : 0, ready ? now : null, now, now, teamId);
+
+  recordActivity(
+    event.id,
+    teamId,
+    'TEAM_READINESS',
+    ready ? `${team.name} marked READY FOR ROUND 1` : `${team.name} reverted readiness to NOT READY`
+  );
+
+  const state = getTeamSanitizedState(teamId);
+  realtime.sendToTeam(teamId, 'team:state', state);
+  realtime.broadcastAdmin('admin:monitor', getTeamMonitorSnapshot(event.id));
+  realtime.broadcastAdmin('admin:readiness', { eventId: event.id, teamId, ready });
+  res.json({ ok: true, ready, state });
+});
+
+function ensureEventAcceptingPlay(teamId: string):
+  | {
+      ok: true;
+      event: ReturnType<typeof getPrimaryEvent>;
+      settings: ReturnType<typeof getEventSettings>;
+      team: { id: string; name: string; state: string; time_extension_ms: number; unlock_set_number: number };
+    }
+  | { ok: false; status: number; code: string; error: string } {
+  const team = db
+    .prepare('SELECT id, event_id, name, state, time_extension_ms, unlock_set_number FROM teams WHERE id = ?')
+    .get(teamId) as { id: string; event_id: string; name: string; state: string; time_extension_ms: number; unlock_set_number: number };
+  const event = getEventById(team.event_id);
+  const settings = getEventSettings(event.id);
 
   if (event.status === 'PAUSED') {
     return { ok: false, status: 409, code: 'EVENT_PAUSED', error: 'Event is currently paused by the administrator.' };
@@ -69,7 +336,7 @@ function ensureEventAcceptingPlay(teamId: string): { ok: true; event: ReturnType
     return { ok: false, status: 409, code: 'EVENT_NOT_STARTED', error: 'Event has not started yet.' };
   }
   if (team.state === 'ELIMINATED') {
-    return { ok: false, status: 403, code: 'TEAM_ELIMINATED', error: 'Your team was eliminated at Checkpoint 1.' };
+    return { ok: false, status: 403, code: 'TEAM_ELIMINATED', error: 'Your team has been eliminated.' };
   }
   if (team.state === 'EXPIRED') {
     return { ok: false, status: 403, code: 'TEAM_EXPIRED', error: 'Your team time has expired.' };
@@ -87,7 +354,7 @@ function ensureEventAcceptingPlay(teamId: string): { ok: true; event: ReturnType
   return { ok: true, event, settings, team };
 }
 
-// Round 1: Submit answer for one of the 5 unlock questions
+// Round 1: Sequential one-question-at-a-time answer validation
 participantRouter.post('/unlock/answer', requireTeamAuth, rateLimitMiddleware(30, 60_000, 'unlock-ans'), (req, res) => {
   const { questionId, answer, idempotencyKey } = req.body as {
     questionId?: string;
@@ -120,33 +387,47 @@ participantRouter.post('/unlock/answer', requireTeamAuth, rateLimitMiddleware(30
     }
   }
 
-  const q = db
-    .prepare('SELECT * FROM unlock_questions WHERE id = ? AND event_id = ?')
-    .get(questionId, gate.event.id) as
-    | {
-        id: string;
-        question_order: number;
-        title: string;
-        accepted_answers_json: string;
-        normalization_json: string;
-        code_character: string;
-        max_retries: number;
-      }
-    | undefined;
+  const assignedSet = gate.team.unlock_set_number === 2 || gate.team.unlock_set_number === 3 ? gate.team.unlock_set_number : 1;
+  const allQuestions = db
+    .prepare('SELECT * FROM unlock_questions WHERE event_id = ? AND set_number = ? ORDER BY question_order ASC')
+    .all(gate.event.id, assignedSet) as Array<{
+    id: string;
+    question_order: number;
+    title: string;
+    accepted_answers_json: string;
+    normalization_json: string;
+    code_character: string;
+    max_retries: number;
+  }>;
 
+  const q = allQuestions.find((item) => item.id === questionId);
   if (!q) {
-    res.status(404).json({ error: 'Unlock dossier not found', code: 'NOT_FOUND' });
+    res.status(404).json({ error: 'Unlock question not found', code: 'NOT_FOUND' });
     return;
   }
 
   const result = withTransaction(() => {
-    const alreadySolved = db
-      .prepare('SELECT id FROM unlock_attempts WHERE team_id = ? AND question_id = ? AND is_correct = 1')
-      .get(teamId, q.id);
+    const solvedIds = new Set(
+      (db.prepare('SELECT question_id FROM unlock_attempts WHERE team_id = ? AND is_correct = 1').all(teamId) as Array<{ question_id: string }>).map(
+        (r) => r.question_id
+      )
+    );
 
-    if (alreadySolved) {
+    if (solvedIds.has(q.id)) {
       const state = getTeamSanitizedState(teamId);
       return { status: 200, body: { correct: true, alreadySolved: true, revealedChar: q.code_character, state } };
+    }
+
+    // Enforce one-question-at-a-time: all prior questions must be solved
+    const priorUnsolved = allQuestions.find((item) => item.question_order < q.question_order && !solvedIds.has(item.id));
+    if (priorUnsolved) {
+      return {
+        status: 409,
+        body: {
+          error: `Question ${q.question_order} is locked. Solve Question ${priorUnsolved.question_order} first.`,
+          code: 'QUESTION_LOCKED',
+        },
+      };
     }
 
     const attemptsUsed = (
@@ -156,32 +437,89 @@ participantRouter.post('/unlock/answer', requireTeamAuth, rateLimitMiddleware(30
     if (attemptsUsed >= q.max_retries) {
       return {
         status: 429,
-        body: { error: 'Retry limit reached for this dossier. Contact an administrator if assistance is needed.', code: 'RETRY_LIMIT_EXCEEDED' },
+        body: { error: 'Retry limit reached for this question. Contact an administrator.', code: 'RETRY_LIMIT_EXCEEDED' },
       };
     }
 
     const accepted = JSON.parse(q.accepted_answers_json) as string[];
     const rules = JSON.parse(q.normalization_json) as { trim?: boolean; caseInsensitive?: boolean };
     const isCorrect = validateSubmittedAnswer(answer, accepted, 'TEXT', rules);
+    const attemptId = randomId('uatt_');
+    const nowIso = new Date().toISOString();
 
+    const priorWrongCount = (
+      db.prepare('SELECT COUNT(*) as c FROM unlock_attempts WHERE team_id = ? AND question_id = ? AND is_correct = 0').get(teamId, q.id) as { c: number }
+    ).c;
+
+    // Always insert a new attempt row (never overwrite previous attempts)
     db.prepare(`
       INSERT INTO unlock_attempts (id, team_id, question_id, submitted_answer, is_correct, idempotency_key, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(randomId('uatt_'), teamId, q.id, String(answer).slice(0, 200), isCorrect ? 1 : 0, idempotencyKey || null, new Date().toISOString());
+    `).run(attemptId, teamId, q.id, String(answer).slice(0, 200), isCorrect ? 1 : 0, idempotencyKey || null, nowIso);
 
+    let retryPenaltyApplied = 0;
+    let isRetryPenalty = false;
     if (isCorrect) {
-      recordActivity(gate.event.id, teamId, 'UNLOCK_QUESTION_SOLVED', `${gate.team.name} solved Dossier #${q.question_order}`);
+      recordActivity(gate.event.id, teamId, 'UNLOCK_QUESTION_SOLVED', `${gate.team.name} solved Question ${q.question_order}`);
       syncRulePointsForTeam(gate.event.id, teamId);
     } else {
-      recordActivity(gate.event.id, teamId, 'UNLOCK_QUESTION_WRONG', `${gate.team.name} submitted an incorrect answer on Dossier #${q.question_order}`);
+      const penalties = gate.settings.gameplay.penalties;
+      if (priorWrongCount >= 1 && penalties.applyRetryPenaltyInRound1 && penalties.questionRetryPenaltyPoints > 0) {
+        isRetryPenalty = true;
+        const retryNumber = priorWrongCount;
+        const ledgerRes = applyPenaltyLedgerEntry({
+          eventId: gate.event.id,
+          teamId,
+          penaltyType: 'QUESTION_RETRY',
+          configuredPenalty: penalties.questionRetryPenaltyPoints,
+          allowNegativeScore: penalties.allowNegativeScore,
+          activityRef: `Round 1 Q${q.question_order}`,
+          referenceId: attemptId,
+          notes: `Question retry #${retryNumber} on Round 1 Q${q.question_order}`,
+        });
+        retryPenaltyApplied = ledgerRes.penaltyApplied;
+        db.prepare(`
+          INSERT INTO question_retry_events (
+            id, event_id, team_id, attempt_id, source_type, question_id, question_label,
+            retry_number, penalty_applied, previous_score, new_score, idempotency_key, created_at
+          ) VALUES (?, ?, ?, ?, 'ROUND1_UNLOCK', ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          randomId('qret_'),
+          gate.event.id,
+          teamId,
+          attemptId,
+          q.id,
+          `R1 Q${q.question_order}`,
+          retryNumber,
+          retryPenaltyApplied,
+          ledgerRes.previousScore,
+          ledgerRes.newScore,
+          idempotencyKey || null,
+          nowIso
+        );
+        recordActivity(
+          gate.event.id,
+          teamId,
+          'QUESTION_RETRY_PENALTY',
+          `${gate.team.name} incurred -${retryPenaltyApplied} pt penalty on Round 1 Q${q.question_order} retry #${retryNumber}`,
+          { retryNumber, penaltyApplied: retryPenaltyApplied }
+        );
+      } else {
+        recordActivity(gate.event.id, teamId, 'UNLOCK_QUESTION_WRONG', `${gate.team.name} submitted an incorrect answer on Question ${q.question_order}`);
+      }
     }
 
+    touchTeamActivity(teamId);
     const state = getTeamSanitizedState(teamId);
     const body = {
       correct: isCorrect,
       revealedChar: isCorrect ? q.code_character : null,
       attemptsUsed: attemptsUsed + 1,
       maxRetries: q.max_retries,
+      retryPenaltyApplied,
+      penaltyApplied: retryPenaltyApplied,
+      newScore: state.team.points,
+      isRetryPenalty,
       state,
     };
 
@@ -190,20 +528,33 @@ participantRouter.post('/unlock/answer', requireTeamAuth, rateLimitMiddleware(30
         `unlock:${teamId}:${idempotencyKey}`,
         'unlock_answer',
         JSON.stringify(body),
-        new Date().toISOString()
+        nowIso
       );
     }
-    return { status: 200, body };
+    return { status: 200, body, notifyViolation: isRetryPenalty };
   });
 
-  if (result.status === 200 && (result.body as { correct?: boolean }).correct) {
-    realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(gate.event.id));
-    realtime.broadcastAdmin('admin:activity', { teamId });
+  if (result.status === 200) {
+    if ((result.body as { correct?: boolean; isRetryPenalty?: boolean }).correct || (result.body as { isRetryPenalty?: boolean }).isRetryPenalty) {
+      broadcastEventStateUpdate(gate.event.id);
+    } else {
+      realtime.broadcastAdmin('admin:monitor', getTeamMonitorSnapshot(gate.event.id));
+    }
+    if ('notifyViolation' in result && result.notifyViolation) {
+      realtime.broadcastAdmin('admin:violation', {
+        eventId: gate.event.id,
+        isDemo: false,
+        kind: 'QUESTION_RETRY',
+        teamId,
+        teamName: gate.team.name,
+        penaltyApplied: (result.body as { retryPenaltyApplied?: number }).retryPenaltyApplied || 0,
+      });
+    }
   }
   res.status(result.status).json(result.body);
 });
 
-// Round 1: Validate the 5-character final unlock code -> Transition to BINGO_SEQUENTIAL
+// Round 1: Final 5-character unlock code -> Transition to BINGO_SEQUENTIAL
 participantRouter.post('/unlock/code', requireTeamAuth, rateLimitMiddleware(20, 60_000, 'unlock-code'), (req, res) => {
   const { code } = req.body as { code?: string };
   if (!code) {
@@ -223,9 +574,10 @@ participantRouter.post('/unlock/code', requireTeamAuth, rateLimitMiddleware(20, 
     return;
   }
 
+  const assignedSet = gate.team.unlock_set_number === 2 || gate.team.unlock_set_number === 3 ? gate.team.unlock_set_number : 1;
   const questions = db
-    .prepare('SELECT id, code_character FROM unlock_questions WHERE event_id = ? ORDER BY question_order ASC')
-    .all(gate.event.id) as Array<{ id: string; code_character: string }>;
+    .prepare('SELECT id, code_character FROM unlock_questions WHERE event_id = ? AND set_number = ? ORDER BY question_order ASC')
+    .all(gate.event.id, assignedSet) as Array<{ id: string; code_character: string }>;
 
   const solvedIds = new Set(
     (db.prepare('SELECT question_id FROM unlock_attempts WHERE team_id = ? AND is_correct = 1').all(teamId) as Array<{ question_id: string }>).map(
@@ -233,11 +585,10 @@ participantRouter.post('/unlock/code', requireTeamAuth, rateLimitMiddleware(20, 
     )
   );
 
-  // PDF rule: require all five questions solved before accepting the code
   if (solvedIds.size < questions.length) {
     res.status(409).json({
-      error: `All ${questions.length} dossiers must be solved before entering the final unlock code (${solvedIds.size}/${questions.length} solved).`,
-      code: 'DOSSIERS_INCOMPLETE',
+      error: `Solve all ${questions.length} questions before entering the 5-character unlock code (${solvedIds.size}/${questions.length} solved).`,
+      code: 'QUESTIONS_INCOMPLETE',
     });
     return;
   }
@@ -247,7 +598,7 @@ participantRouter.post('/unlock/code', requireTeamAuth, rateLimitMiddleware(20, 
 
   if (submittedCode !== expectedCode) {
     recordActivity(gate.event.id, teamId, 'UNLOCK_CODE_WRONG', `${gate.team.name} entered an incorrect Round 1 unlock code`);
-    res.status(400).json({ error: 'Invalid unlock code. Verify the sequence from Dossiers 1–5.', code: 'INVALID_UNLOCK_CODE' });
+    res.status(400).json({ error: 'Invalid unlock code. Combine the 5 characters in question order.', code: 'INVALID_UNLOCK_CODE' });
     return;
   }
 
@@ -263,13 +614,12 @@ participantRouter.post('/unlock/code', requireTeamAuth, rateLimitMiddleware(20, 
     recordActivity(gate.event.id, teamId, 'ROUND_UNLOCKED', `${gate.team.name} unlocked Round 2 (Bingo Mayhem)`);
   });
 
+  touchTeamActivity(teamId);
   const state = getTeamSanitizedState(teamId);
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(gate.event.id));
-  realtime.broadcastAdmin('admin:activity', { teamId });
+  broadcastEventStateUpdate(gate.event.id);
   res.json({ unlocked: true, state });
 });
 
-// Round 2: Get individual task details (strictly blocks locked tasks)
 participantRouter.get('/tasks/:id', requireTeamAuth, (req, res) => {
   const teamId = req.teamAuth!.teamId;
   const tasks = evaluateTeamTaskStates(req.teamAuth!.eventId, teamId);
@@ -285,7 +635,66 @@ participantRouter.get('/tasks/:id', requireTeamAuth, (req, res) => {
   res.json({ task });
 });
 
-// Round 2: Submit answer for an unlocked technical task
+// Generate a short-lived, single-use, team+task-bound QR verification token for a physical task
+participantRouter.post('/tasks/:id/qr-token', requireTeamAuth, rateLimitMiddleware(30, 60_000, 'qr-gen'), (req, res) => {
+  const teamId = req.teamAuth!.teamId;
+  const taskId = String(req.params.id);
+  const gate = ensureEventAcceptingPlay(teamId);
+  if (!gate.ok) {
+    res.status(gate.status).json({ error: gate.error, code: gate.code });
+    return;
+  }
+
+  const teamTasks = evaluateTeamTaskStates(gate.event.id, teamId);
+  const task = teamTasks.find((t) => t.id === taskId);
+  if (!task) {
+    res.status(404).json({ error: 'Task not found', code: 'NOT_FOUND' });
+    return;
+  }
+  if (task.validationType !== 'PHYSICAL') {
+    res.status(400).json({ error: 'QR verification is only for physical/fun tasks.', code: 'NOT_PHYSICAL_TASK' });
+    return;
+  }
+  if (task.status === 'LOCKED') {
+    res.status(409).json({ error: 'This task is locked until Checkpoint 1 completes.', code: 'TASK_LOCKED' });
+    return;
+  }
+  if (task.status === 'COMPLETED') {
+    res.status(409).json({ error: 'This task is already verified and completed.', code: 'ALREADY_COMPLETED' });
+    return;
+  }
+
+  const jti = randomOpaqueToken(12);
+  const ttlSec = config.qrTokenTtlSeconds;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + ttlSec * 1000).toISOString();
+
+  db.prepare(`
+    INSERT INTO qr_verification_tokens (id, event_id, team_id, task_id, token_jti, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(randomId('qrt_'), gate.event.id, teamId, taskId, jti, expiresAt, now.toISOString());
+
+  const qrToken = signToken(
+    {
+      kind: 'qr_verify',
+      jti,
+      eventId: gate.event.id,
+      teamId,
+      taskId,
+    },
+    ttlSec
+  );
+
+  res.json({
+    qrToken,
+    expiresAt,
+    ttlSeconds: ttlSec,
+    taskCode: task.code,
+    taskTitle: task.title,
+    station: task.station,
+  });
+});
+
 participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware(30, 60_000, 'task-ans'), (req, res) => {
   const { answer, idempotencyKey } = req.body as { answer?: string; idempotencyKey?: string };
   const teamId = req.teamAuth!.teamId;
@@ -297,8 +706,8 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
     return;
   }
 
-  if (gate.team.state === 'CHECKPOINT_WAIT') {
-    res.status(409).json({ error: 'Your team is waiting at Checkpoint 1 for admin finalization.', code: 'CHECKPOINT_WAIT' });
+  if (gate.team.state === 'CHECKPOINT_WAIT' || gate.team.state === 'CHECKPOINT_2_WAIT') {
+    res.status(409).json({ error: 'Your team is waiting at a checkpoint for organizer finalization.', code: 'CHECKPOINT_WAIT' });
     return;
   }
 
@@ -333,7 +742,7 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
   }
   if (taskRow.validation_type === 'PHYSICAL' || taskRow.category === 'FUN') {
     res.status(403).json({
-      error: 'Physical/Fun tasks must be verified by an assigned Station Volunteer.',
+      error: 'Physical tasks require Station Volunteer QR verification.',
       code: 'VOLUNTEER_VERIFICATION_REQUIRED',
     });
     return;
@@ -366,7 +775,7 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
     if (attemptsUsed >= taskRow.max_retries) {
       return {
         status: 429,
-        body: { error: 'Maximum attempts reached for this task. Request admin assistance.', code: 'RETRY_LIMIT_EXCEEDED' },
+        body: { error: 'Maximum attempts reached for this task. Contact an administrator.', code: 'RETRY_LIMIT_EXCEEDED' },
       };
     }
 
@@ -374,13 +783,20 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
     const rules = JSON.parse(taskRow.normalization_json) as { trim?: boolean; caseInsensitive?: boolean; numericTolerance?: number };
     const isCorrect = validateSubmittedAnswer(answer, accepted, taskRow.validation_type, rules);
     const now = new Date().toISOString();
+    const attemptId = randomId('tatt_');
+
+    const priorWrongCount = (
+      db.prepare('SELECT COUNT(*) as c FROM task_attempts WHERE team_id = ? AND task_id = ? AND is_correct = 0').get(teamId, taskId) as { c: number }
+    ).c;
 
     db.prepare(`
       INSERT INTO task_attempts (id, team_id, task_id, submitted_answer, is_correct, idempotency_key, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(randomId('tatt_'), teamId, taskId, String(answer).slice(0, 300), isCorrect ? 1 : 0, idempotencyKey || null, now);
+    `).run(attemptId, teamId, taskId, String(answer).slice(0, 300), isCorrect ? 1 : 0, idempotencyKey || null, now);
 
     let sideEffects = null;
+    let retryPenaltyApplied = 0;
+    let isRetryPenalty = false;
     if (isCorrect) {
       db.prepare(`
         INSERT INTO task_completions (id, team_id, task_id, completed_by_type, verifier_id, notes, revoked, completed_at)
@@ -394,16 +810,64 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
 
       sideEffects = processTaskCompletionSideEffects(gate.event.id, teamId, taskId);
     } else {
-      recordActivity(gate.event.id, teamId, 'TASK_WRONG', `${gate.team.name} missed an attempt on ${taskRow.code}`, {
-        taskCode: taskRow.code,
-      });
+      const penalties = gate.settings.gameplay.penalties;
+      if (priorWrongCount >= 1 && penalties.applyRetryPenaltyInRound2 && penalties.questionRetryPenaltyPoints > 0) {
+        isRetryPenalty = true;
+        const retryNumber = priorWrongCount;
+        const ledgerRes = applyPenaltyLedgerEntry({
+          eventId: gate.event.id,
+          teamId,
+          penaltyType: 'QUESTION_RETRY',
+          configuredPenalty: penalties.questionRetryPenaltyPoints,
+          allowNegativeScore: penalties.allowNegativeScore,
+          activityRef: `Task ${taskRow.code}`,
+          referenceId: attemptId,
+          notes: `Question retry #${retryNumber} on ${taskRow.code}`,
+        });
+        retryPenaltyApplied = ledgerRes.penaltyApplied;
+        db.prepare(`
+          INSERT INTO question_retry_events (
+            id, event_id, team_id, attempt_id, source_type, question_id, question_label,
+            retry_number, penalty_applied, previous_score, new_score, idempotency_key, created_at
+          ) VALUES (?, ?, ?, ?, 'ROUND2_TASK', ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          randomId('qret_'),
+          gate.event.id,
+          teamId,
+          attemptId,
+          taskId,
+          `Task ${taskRow.code}`,
+          retryNumber,
+          retryPenaltyApplied,
+          ledgerRes.previousScore,
+          ledgerRes.newScore,
+          idempotencyKey || null,
+          now
+        );
+        recordActivity(
+          gate.event.id,
+          teamId,
+          'QUESTION_RETRY_PENALTY',
+          `${gate.team.name} incurred -${retryPenaltyApplied} pt penalty on ${taskRow.code} retry #${retryNumber}`,
+          { taskCode: taskRow.code, retryNumber, penaltyApplied: retryPenaltyApplied }
+        );
+      } else {
+        recordActivity(gate.event.id, teamId, 'TASK_WRONG', `${gate.team.name} missed an attempt on ${taskRow.code}`, {
+          taskCode: taskRow.code,
+        });
+      }
     }
 
+    touchTeamActivity(teamId);
     const state = getTeamSanitizedState(teamId);
     const body = {
       correct: isCorrect,
       attemptsUsed: attemptsUsed + 1,
       maxRetries: taskRow.max_retries,
+      retryPenaltyApplied,
+      penaltyApplied: retryPenaltyApplied,
+      newScore: state.team.points,
+      isRetryPenalty,
       sideEffects,
       state,
     };
@@ -417,18 +881,30 @@ participantRouter.post('/tasks/:id/answer', requireTeamAuth, rateLimitMiddleware
       );
     }
 
-    return { status: 200, body };
+    return { status: 200, body, notifyViolation: isRetryPenalty };
   });
 
-  if (result.status === 200 && (result.body as { correct?: boolean }).correct) {
-    realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(gate.event.id));
-    realtime.broadcastAdmin('admin:activity', { teamId, taskId });
+  if (result.status === 200) {
+    if ((result.body as { correct?: boolean; isRetryPenalty?: boolean }).correct || (result.body as { isRetryPenalty?: boolean }).isRetryPenalty) {
+      broadcastEventStateUpdate(gate.event.id);
+    } else {
+      realtime.broadcastAdmin('admin:monitor', getTeamMonitorSnapshot(gate.event.id));
+    }
+    if ('notifyViolation' in result && result.notifyViolation) {
+      realtime.broadcastAdmin('admin:violation', {
+        eventId: gate.event.id,
+        isDemo: false,
+        kind: 'QUESTION_RETRY',
+        teamId,
+        teamName: gate.team.name,
+        penaltyApplied: (result.body as { retryPenaltyApplied?: number }).retryPenaltyApplied || 0,
+      });
+    }
   }
 
   res.status(result.status).json(result.body);
 });
 
-// Checkpoint feedback submission
 participantRouter.post('/feedback', requireTeamAuth, (req, res) => {
   const { responses } = req.body as { responses?: Record<string, unknown> };
   if (!responses || typeof responses !== 'object') {
@@ -449,7 +925,6 @@ participantRouter.post('/feedback', requireTeamAuth, (req, res) => {
   res.json({ ok: true, state: getTeamSanitizedState(teamId) });
 });
 
-// Authorized fragment image delivery (never reveals unearned fragments!)
 participantRouter.get('/fragments/:opaqueId/image', (req, res) => {
   const token = extractBearerToken(req);
   if (!token) {
@@ -457,7 +932,7 @@ participantRouter.get('/fragments/:opaqueId/image', (req, res) => {
     return;
   }
   const payload = verifyToken(token);
-  if (!payload) {
+  if (!payload || (payload.kind !== 'team' && payload.kind !== 'staff')) {
     res.status(401).json({ error: 'Invalid token' });
     return;
   }
@@ -470,7 +945,6 @@ participantRouter.get('/fragments/:opaqueId/image', (req, res) => {
     return;
   }
 
-  // Staff can preview fragments; teams MUST have earned this fragment!
   if (payload.kind === 'team') {
     const unlocked = db
       .prepare('SELECT id FROM fragment_unlocks WHERE team_id = ? AND fragment_id = ?')
@@ -491,7 +965,6 @@ participantRouter.get('/fragments/:opaqueId/image', (req, res) => {
   res.sendFile(absPath);
 });
 
-// Round 3: Save 4x4 puzzle board placements on server
 participantRouter.put('/reveal/placements', requireTeamAuth, (req, res) => {
   const { placements } = req.body as {
     placements?: Array<{ slotIndex: number; opaqueId: string; rotationDeg?: number; mirrorH?: boolean; mirrorV?: boolean }>;
@@ -512,7 +985,6 @@ participantRouter.put('/reveal/placements', requireTeamAuth, (req, res) => {
     return;
   }
 
-  // Validate unique slots 0..15, unique opaqueIds, and ownership
   const seenSlots = new Set<number>();
   const seenOp = new Set<string>();
   const unlockedRows = db
@@ -562,7 +1034,6 @@ participantRouter.put('/reveal/placements', requireTeamAuth, (req, res) => {
   res.json({ ok: true, state: getTeamSanitizedState(teamId) });
 });
 
-// Round 3: Submit final BINGO! puzzle arrangement (atomic winner declaration)
 participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20, 60_000, 'reveal-submit'), (req, res) => {
   const { placements } = req.body as {
     placements?: Array<{ slotIndex: number; opaqueId: string; rotationDeg?: number; mirrorH?: boolean; mirrorV?: boolean }>;
@@ -575,13 +1046,12 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
     return;
   }
   if (gate.team.state !== 'REVEAL_ACTIVE') {
-    res.status(409).json({ error: 'All 25 tasks must be verified before submitting the final puzzle.', code: 'REVEAL_LOCKED' });
+    res.status(409).json({ error: 'All 25 tasks must be verified and eligible before submitting the final puzzle.', code: 'REVEAL_LOCKED' });
     return;
   }
 
   const result = withTransaction(() => {
-    // Re-check winner inside IMMEDIATE transaction lock!
-    const freshEvent = getPrimaryEvent();
+    const freshEvent = getEventById(gate.event.id);
     if (freshEvent.winner_team_id && gate.settings.gameplay.stopSubmissionsAfterWinner) {
       return {
         status: 409,
@@ -589,7 +1059,6 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
       };
     }
 
-    // Verify team has all 16 unlocked fragments
     const unlockedCount = (
       db.prepare('SELECT COUNT(*) as c FROM fragment_unlocks WHERE team_id = ?').get(teamId) as { c: number }
     ).c;
@@ -597,7 +1066,6 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
       return { status: 409, body: { error: 'All 16 fragments are required before submitting.', code: 'FRAGMENTS_INCOMPLETE' } };
     }
 
-    // Use provided placements if sent, else read saved placements
     let candidatePlacements: Array<{ slotIndex: number; fragmentId: string; correctSlot: number; rotationDeg: number; mirrorH: number; mirrorV: number }> = [];
 
     if (Array.isArray(placements) && placements.length > 0) {
@@ -662,10 +1130,10 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
     ).length;
 
     if (wrongCount > 0) {
-      recordActivity(freshEvent.id, teamId, 'PUZZLE_SUBMIT_WRONG', `${gate.team.name} called BINGO with an incorrect schematic arrangement`);
+      recordActivity(freshEvent.id, teamId, 'PUZZLE_SUBMIT_WRONG', `${gate.team.name} submitted an incorrect poster arrangement`);
       const resp: Record<string, unknown> = {
         correct: false,
-        message: 'Schematic reconstruction mismatch. Review fragment alignment and try again!',
+        message: 'Not quite aligned yet! Rearrange the fragments and try again.',
       };
       if (gate.settings.gameplay.allowPuzzleHints) {
         resp.correctSlotsCount = 16 - wrongCount;
@@ -673,17 +1141,16 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
       return { status: 200, body: resp };
     }
 
-    // VALID PUZZLE! Atomically declare winner if unset
     const now = new Date().toISOString();
     const isFirstWinner = !freshEvent.winner_team_id;
+    const autoHostConfirm = gate.settings.gameplay.winnerPolicyMode === 'DIGITAL_FIRST_VALID' ? 1 : 0;
 
     if (isFirstWinner) {
-      db.prepare(`UPDATE events SET winner_team_id = ?, won_at = ?, updated_at = ? WHERE id = ? AND winner_team_id IS NULL`).run(
-        teamId,
-        now,
-        now,
-        freshEvent.id
-      );
+      db.prepare(`
+        UPDATE events
+        SET winner_team_id = ?, won_at = ?, winner_confirmed_by_host = ?, updated_at = ?
+        WHERE id = ? AND winner_team_id IS NULL
+      `).run(teamId, now, autoHostConfirm, now, freshEvent.id);
     }
 
     db.prepare(`UPDATE teams SET state = 'FINISHED', finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?`).run(
@@ -700,9 +1167,9 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
         reasonType: 'AUTO_RULE',
         notes: 'Official Round 3 Winner Bonus',
       });
-      recordActivity(freshEvent.id, teamId, 'WINNER_DECLARED', `🏆 ${gate.team.name} reconstructed Project X and won FULL HOUSE!`);
+      recordActivity(freshEvent.id, teamId, 'WINNER_DECLARED', `${gate.team.name} reconstructed the mystery poster and called BINGO!`);
     } else {
-      recordActivity(freshEvent.id, teamId, 'PUZZLE_COMPLETED', `${gate.team.name} completed the schematic puzzle`);
+      recordActivity(freshEvent.id, teamId, 'PUZZLE_COMPLETED', `${gate.team.name} reconstructed the mystery poster`);
     }
 
     return {
@@ -717,12 +1184,12 @@ participantRouter.post('/reveal/submit', requireTeamAuth, rateLimitMiddleware(20
   });
 
   if (result.status === 200 && (result.body as { correct?: boolean }).correct) {
-    const lb = getPublicLeaderboard(gate.event.id);
-    realtime.broadcastAll('leaderboard:update', lb);
+    touchTeamActivity(teamId);
+    broadcastEventStateUpdate(gate.event.id);
     if ((result.body as { isWinner?: boolean }).isWinner) {
+      const lb = getPublicLeaderboard(gate.event.id);
       realtime.broadcastAll('winner:declared', lb.winner);
     }
-    realtime.broadcastAdmin('admin:activity', { teamId });
   }
 
   res.status(result.status).json(result.body);

@@ -1,11 +1,14 @@
+import type { Request } from 'express';
 import { Router } from 'express';
 import { db, withTransaction } from '../db.js';
 import { randomId, requireStaffAuth } from '../security.js';
 import {
+  broadcastEventStateUpdate,
+  getEventViolationsSnapshot,
   getPrimaryEvent,
-  getPublicLeaderboard,
   getTeamSanitizedState,
   processTaskCompletionSideEffects,
+  recalculateAllTeamScores,
   recordActivity,
   recordAudit,
   syncRulePointsForTeam,
@@ -13,8 +16,179 @@ import {
 } from '../engine.js';
 import { realtime } from '../realtime.js';
 
+function resolveRecoveryEvent(_req?: Request) {
+  return getPrimaryEvent();
+}
+
 export const recoveryRouter = Router();
 recoveryRouter.use(requireStaffAuth(['EVENT_ADMIN', 'SUPER_ADMIN']));
+
+// Global Recovery: Restart Round 1, 2, or 3 for ALL teams in the active event
+recoveryRouter.post('/all-teams/round-restart', (req, res) => {
+  const { round, reason } = req.body as { round?: 1 | 2 | 3; reason?: string };
+  if (round !== 1 && round !== 2 && round !== 3) {
+    res.status(400).json({ error: 'round must be 1, 2, or 3' });
+    return;
+  }
+  const event = resolveRecoveryEvent(req);
+  const now = new Date().toISOString();
+  const auditReason = reason?.trim() || `Administrator restarted Round ${round} for all teams`;
+
+  const teamRows = db.prepare('SELECT id, name FROM teams WHERE event_id = ?').all(event.id) as Array<{
+    id: string;
+    name: string;
+  }>;
+
+  withTransaction(() => {
+    if (round === 1) {
+      db.prepare('DELETE FROM unlock_attempts WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM task_attempts WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM task_completions WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM fragment_unlocks WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM puzzle_placements WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM qr_verification_tokens WHERE event_id = ?').run(event.id);
+      db.prepare('DELETE FROM team_task_overrides WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM feedback_responses WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM checkpoints WHERE event_id = ?').run(event.id);
+      db.prepare('DELETE FROM team_tab_warnings WHERE event_id = ?').run(event.id);
+      db.prepare('DELETE FROM question_retry_events WHERE event_id = ?').run(event.id);
+      db.prepare("DELETE FROM point_ledger WHERE event_id = ? AND reason_type IN ('PENALTY_TAB_SWITCH', 'PENALTY_QUESTION_RETRY')").run(event.id);
+
+      const nextState: TeamState = event.status === 'RUNNING' || event.status === 'PAUSED' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
+      db.prepare(`
+        UPDATE teams
+        SET state = ?,
+            unlock_started_at = ?,
+            unlock_completed_at = NULL,
+            checkpoint_reached_at = NULL,
+            checkpoint_tx_seq = NULL,
+            checkpoint_rank = NULL,
+            qualification_status = 'PENDING',
+            checkpoint2_reached_at = NULL,
+            checkpoint2_rank = NULL,
+            checkpoint2_status = 'PENDING',
+            tab_warning_count = 0,
+            elimination_reason = NULL,
+            eliminated_at = NULL,
+            finished_at = NULL,
+            updated_at = ?
+        WHERE event_id = ?
+      `).run(nextState, event.status === 'RUNNING' ? now : null, now, event.id);
+
+      db.prepare(`
+        UPDATE events
+        SET checkpoint_status = 'OPEN',
+            checkpoint2_status = 'OPEN',
+            winner_team_id = NULL,
+            won_at = NULL,
+            winner_confirmed_by_host = 0,
+            updated_at = ?
+        WHERE id = ?
+      `).run(now, event.id);
+    } else if (round === 2) {
+      db.prepare('DELETE FROM task_attempts WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM task_completions WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM fragment_unlocks WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM puzzle_placements WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM qr_verification_tokens WHERE event_id = ?').run(event.id);
+      db.prepare('DELETE FROM feedback_responses WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM checkpoints WHERE event_id = ?').run(event.id);
+      db.prepare('DELETE FROM team_tab_warnings WHERE event_id = ?').run(event.id);
+      db.prepare("DELETE FROM question_retry_events WHERE event_id = ? AND source_type = 'ROUND2_TASK'").run(event.id);
+      db.prepare("DELETE FROM point_ledger WHERE event_id = ? AND (reason_type = 'PENALTY_TAB_SWITCH' OR (reason_type = 'PENALTY_QUESTION_RETRY' AND activity_ref LIKE 'Task %'))").run(event.id);
+
+      db.prepare(`
+        UPDATE teams
+        SET state = 'BINGO_SEQUENTIAL',
+            unlock_completed_at = COALESCE(unlock_completed_at, ?),
+            checkpoint_reached_at = NULL,
+            checkpoint_tx_seq = NULL,
+            checkpoint_rank = NULL,
+            qualification_status = 'PENDING',
+            checkpoint2_reached_at = NULL,
+            checkpoint2_rank = NULL,
+            checkpoint2_status = 'PENDING',
+            tab_warning_count = 0,
+            elimination_reason = NULL,
+            eliminated_at = NULL,
+            finished_at = NULL,
+            updated_at = ?
+        WHERE event_id = ?
+      `).run(now, now, event.id);
+
+      db.prepare(`
+        UPDATE events
+        SET checkpoint_status = 'OPEN',
+            checkpoint2_status = 'OPEN',
+            winner_team_id = NULL,
+            won_at = NULL,
+            winner_confirmed_by_host = 0,
+            updated_at = ?
+        WHERE id = ?
+      `).run(now, event.id);
+    } else if (round === 3) {
+      db.prepare('DELETE FROM puzzle_placements WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM feedback_responses WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
+      db.prepare('DELETE FROM team_tab_warnings WHERE event_id = ?').run(event.id);
+      db.prepare("DELETE FROM point_ledger WHERE event_id = ? AND reason_type = 'PENALTY_TAB_SWITCH'").run(event.id);
+
+      const allFrags = db.prepare('SELECT id FROM fragments WHERE event_id = ?').all(event.id) as Array<{ id: string }>;
+      db.prepare(`
+        UPDATE teams
+        SET state = 'REVEAL_ACTIVE',
+            unlock_completed_at = COALESCE(unlock_completed_at, ?),
+            qualification_status = CASE WHEN qualification_status = 'ELIMINATED' THEN 'QUALIFIED' ELSE qualification_status END,
+            tab_warning_count = 0,
+            elimination_reason = NULL,
+            eliminated_at = NULL,
+            finished_at = NULL,
+            updated_at = ?
+        WHERE event_id = ?
+      `).run(now, now, event.id);
+
+      for (const tr of teamRows) {
+        for (const f of allFrags) {
+          db.prepare('INSERT OR IGNORE INTO fragment_unlocks (id, team_id, fragment_id, unlocked_at) VALUES (?, ?, ?, ?)').run(
+            randomId('ful_'),
+            tr.id,
+            f.id,
+            now
+          );
+        }
+      }
+
+      db.prepare(`
+        UPDATE events
+        SET winner_team_id = NULL,
+            won_at = NULL,
+            winner_confirmed_by_host = 0,
+            updated_at = ?
+        WHERE id = ?
+      `).run(now, event.id);
+    }
+
+    recalculateAllTeamScores(event.id, req.staffAuth!.staffId);
+    recordActivity(
+      event.id,
+      null,
+      'ADMIN_INTERVENTION',
+      `${req.staffAuth!.displayName} restarted Round ${round} for ALL teams (${teamRows.length} teams): ${auditReason}`
+    );
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: `RECOVERY_ALL_TEAMS_RESTART_ROUND_${round}`,
+      reason: auditReason,
+      afterState: { round, affectedTeams: teamRows.length },
+    });
+  });
+
+  realtime.broadcastAdmin('admin:violation', getEventViolationsSnapshot(event.id));
+  broadcastEventStateUpdate(event.id, { includeAllTeams: true });
+  res.json({ ok: true, round, affectedTeams: teamRows.length });
+});
 
 function captureTeamSnapshot(eventId: string, teamId: string, label: string, actorId: string): string {
   const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(teamId);
@@ -53,7 +227,8 @@ function restoreTeamFromSnapshotData(teamId: string, snap: {
     UPDATE teams
     SET state = ?, unlock_started_at = ?, unlock_completed_at = ?,
         checkpoint_reached_at = ?, checkpoint_tx_seq = ?, checkpoint_rank = ?,
-        qualification_status = ?, finished_at = ?, time_extension_ms = ?, updated_at = ?
+        qualification_status = ?, tab_warning_count = ?, elimination_reason = ?, eliminated_at = ?,
+        finished_at = ?, time_extension_ms = ?, updated_at = ?
     WHERE id = ?
   `).run(
     t.state as string,
@@ -63,6 +238,9 @@ function restoreTeamFromSnapshotData(teamId: string, snap: {
     (t.checkpoint_tx_seq as number) || null,
     (t.checkpoint_rank as number) || null,
     t.qualification_status as string,
+    typeof t.tab_warning_count === 'number' ? t.tab_warning_count : 0,
+    (t.elimination_reason as string) || null,
+    (t.eliminated_at as string) || null,
     (t.finished_at as string) || null,
     (t.time_extension_ms as number) || 0,
     new Date().toISOString(),
@@ -107,15 +285,85 @@ function restoreTeamFromSnapshotData(teamId: string, snap: {
 
 function notifyTeamAndBoards(eventId: string, teamId: string): void {
   realtime.sendToTeam(teamId, 'team:state', getTeamSanitizedState(teamId));
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(eventId));
-  realtime.broadcastAdmin('admin:activity', { teamId });
+  realtime.broadcastAdmin('admin:violation', getEventViolationsSnapshot(eventId));
+  broadcastEventStateUpdate(eventId);
+}
+
+/**
+ * Deletes team_tab_warnings rows above `maxKeep` (0..2) and refunds any linked TAB_SWITCH ledger deductions,
+ * then updates `teams.tab_warning_count` and clears `elimination_reason` / `eliminated_at` when < 3.
+ */
+function syncTeamWarningsAndClearElimination(
+  teamId: string,
+  maxKeep: number,
+  opts?: { clearEliminationFields?: boolean }
+): void {
+  const clamped = Math.max(0, Math.min(2, Math.floor(maxKeep)));
+  const removedWarnings = db
+    .prepare('SELECT id FROM team_tab_warnings WHERE team_id = ? AND warning_number > ?')
+    .all(teamId, clamped) as Array<{ id: string }>;
+
+  if (removedWarnings.length > 0) {
+    for (const w of removedWarnings) {
+      db.prepare("DELETE FROM point_ledger WHERE team_id = ? AND reference_id = ? AND reason_type = 'PENALTY_TAB_SWITCH'").run(
+        teamId,
+        w.id
+      );
+    }
+    db.prepare('DELETE FROM team_tab_warnings WHERE team_id = ? AND warning_number > ?').run(teamId, clamped);
+  }
+  if (clamped === 0) {
+    db.prepare("DELETE FROM point_ledger WHERE team_id = ? AND reason_type = 'PENALTY_TAB_SWITCH'").run(teamId);
+  }
+
+  const now = new Date().toISOString();
+  if (opts?.clearEliminationFields !== false) {
+    db.prepare(`
+      UPDATE teams
+      SET tab_warning_count = ?, elimination_reason = NULL, eliminated_at = NULL, updated_at = ?
+      WHERE id = ?
+    `).run(clamped, now, teamId);
+  } else {
+    db.prepare('UPDATE teams SET tab_warning_count = ?, updated_at = ? WHERE id = ?').run(clamped, now, teamId);
+  }
+}
+
+function repairTeamFragmentsFromCompletions(eventId: string, teamId: string, now: string): void {
+  const completedRows = db
+    .prepare('SELECT task_id FROM task_completions WHERE team_id = ? AND revoked = 0')
+    .all(teamId) as Array<{ task_id: string }>;
+  const completedTaskIds = new Set(completedRows.map((r) => r.task_id));
+  const all25Done = completedTaskIds.size >= 25;
+
+  const frags = db
+    .prepare('SELECT id, assigned_task_id, is_final_sealed FROM fragments WHERE event_id = ?')
+    .all(eventId) as Array<{
+    id: string;
+    assigned_task_id: string | null;
+    is_final_sealed: number;
+  }>;
+
+  db.prepare('DELETE FROM fragment_unlocks WHERE team_id = ?').run(teamId);
+  for (const f of frags) {
+    const eligible =
+      (f.assigned_task_id && completedTaskIds.has(f.assigned_task_id) && f.is_final_sealed === 0) ||
+      (all25Done && f.is_final_sealed === 1);
+    if (eligible) {
+      db.prepare('INSERT OR IGNORE INTO fragment_unlocks (id, team_id, fragment_id, unlocked_at) VALUES (?, ?, ?, ?)').run(
+        randomId('ful_'),
+        teamId,
+        f.id,
+        now
+      );
+    }
+  }
 }
 
 // Level 1: Session & Connection Recovery
 recoveryRouter.post('/:teamId/session-revoke', (req, res) => {
   const { sessionId, revokeAll, reason } = req.body as { sessionId?: string; revokeAll?: boolean; reason?: string };
   const teamId = req.params.teamId;
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
 
   withTransaction(() => {
     if (revokeAll) {
@@ -141,7 +389,7 @@ recoveryRouter.post('/:teamId/session-revoke', (req, res) => {
 
 recoveryRouter.post('/:teamId/force-sync', (req, res) => {
   const teamId = req.params.teamId;
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   realtime.sendToTeam(teamId, 'team:state', getTeamSanitizedState(teamId));
   recordAudit({
     eventId: event.id,
@@ -159,7 +407,7 @@ recoveryRouter.post('/:teamId/force-sync', (req, res) => {
 recoveryRouter.post('/:teamId/task-unlock', (req, res) => {
   const { taskId, reason } = req.body as { taskId?: string; reason?: string };
   if (!taskId) { res.status(400).json({ error: 'taskId required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -188,7 +436,7 @@ recoveryRouter.post('/:teamId/task-unlock', (req, res) => {
 recoveryRouter.post('/:teamId/task-relock', (req, res) => {
   const { taskId, reason } = req.body as { taskId?: string; reason?: string };
   if (!taskId) { res.status(400).json({ error: 'taskId required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -217,7 +465,7 @@ recoveryRouter.post('/:teamId/task-relock', (req, res) => {
 recoveryRouter.post('/:teamId/task-reset-attempts', (req, res) => {
   const { taskId, reason } = req.body as { taskId?: string; reason?: string };
   if (!taskId) { res.status(400).json({ error: 'taskId required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -244,7 +492,7 @@ recoveryRouter.post('/:teamId/task-complete', (req, res) => {
     res.status(400).json({ error: 'taskId and reason are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
   const now = new Date().toISOString();
 
@@ -275,13 +523,150 @@ recoveryRouter.post('/:teamId/task-complete', (req, res) => {
   res.json({ ok: true });
 });
 
+recoveryRouter.post('/:teamId/tasks-complete-up-to', (req, res) => {
+  const { taskId, reason } = req.body as { taskId?: string; reason?: string };
+  if (!taskId) {
+    res.status(400).json({ error: 'taskId is required' });
+    return;
+  }
+  const event = resolveRecoveryEvent(req);
+  const teamId = req.params.teamId;
+  const now = new Date().toISOString();
+
+  const team = db
+    .prepare('SELECT id, name, state, qualification_status, unlock_completed_at FROM teams WHERE id = ? AND event_id = ?')
+    .get(teamId, event.id) as
+    | { id: string; name: string; state: TeamState; qualification_status: string; unlock_completed_at: string | null }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+
+  const orderedTasks = db
+    .prepare(`
+      SELECT id, code, cell_index, sequential_order, category
+      FROM tasks
+      WHERE event_id = ?
+      ORDER BY
+        CASE WHEN sequential_order IS NOT NULL THEN 0 ELSE 1 END ASC,
+        COALESCE(sequential_order, 999) ASC,
+        CASE WHEN category = 'TECHNICAL' THEN 0 ELSE 1 END ASC,
+        code ASC
+    `)
+    .all(event.id) as Array<{
+    id: string;
+    code: string;
+    cell_index: number;
+    sequential_order: number | null;
+    category: 'TECHNICAL' | 'FUN';
+  }>;
+
+  const targetIdx = orderedTasks.findIndex((t) => t.id === taskId);
+  if (targetIdx === -1) {
+    res.status(404).json({ error: 'Task not found in active event' });
+    return;
+  }
+
+  const tasksToComplete = orderedTasks.slice(0, targetIdx + 1);
+  let lastSideEffects: ReturnType<typeof processTaskCompletionSideEffects> | null = null;
+
+  withTransaction(() => {
+    const snapId = captureTeamSnapshot(
+      event.id,
+      teamId,
+      `Before solving Round 2 tasks through ${orderedTasks[targetIdx].code}`,
+      req.staffAuth!.staffId
+    );
+
+    const nextBaseState: TeamState =
+      team.state === 'REGISTERED' || team.state === 'UNLOCK_ACTIVE' || team.state === 'ELIMINATED'
+        ? 'BINGO_SEQUENTIAL'
+        : team.state;
+
+    if (team.state === 'ELIMINATED') {
+      syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+    }
+
+    db.prepare(`
+      UPDATE teams
+      SET state = ?,
+          unlock_completed_at = COALESCE(unlock_completed_at, ?),
+          qualification_status = CASE WHEN qualification_status = 'ELIMINATED' THEN 'PENDING' ELSE qualification_status END,
+          updated_at = ?
+      WHERE id = ?
+    `).run(nextBaseState, now, now, teamId);
+
+    for (const tsk of tasksToComplete) {
+      const existing = db
+        .prepare('SELECT id, revoked FROM task_completions WHERE team_id = ? AND task_id = ?')
+        .get(teamId, tsk.id) as { id: string; revoked: number } | undefined;
+
+      if (!existing || existing.revoked === 1) {
+        db.prepare(`
+          INSERT INTO task_completions (id, team_id, task_id, completed_by_type, verifier_id, notes, revoked, completed_at)
+          VALUES (?, ?, ?, 'ADMIN_OVERRIDE', ?, ?, 0, ?)
+          ON CONFLICT(team_id, task_id) DO UPDATE SET revoked = 0, completed_by_type = 'ADMIN_OVERRIDE', verifier_id = excluded.verifier_id, notes = excluded.notes, completed_at = excluded.completed_at
+        `).run(
+          randomId('cmp_'),
+          teamId,
+          tsk.id,
+          req.staffAuth!.staffId,
+          reason?.trim() || `Auto-completed sequentially through ${orderedTasks[targetIdx].code}`,
+          now
+        );
+      }
+      lastSideEffects = processTaskCompletionSideEffects(event.id, teamId, tsk.id, req.staffAuth!.staffId);
+    }
+
+    const freshAfter = db.prepare('SELECT state FROM teams WHERE id = ?').get(teamId) as { state: TeamState };
+    if (targetIdx >= 10 && targetIdx < 24 && freshAfter.state === 'CHECKPOINT_WAIT') {
+      db.prepare(`UPDATE teams SET state = 'BINGO_OPEN', qualification_status = 'QUALIFIED', updated_at = ? WHERE id = ?`).run(
+        now,
+        teamId
+      );
+    }
+
+    syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
+    recordActivity(
+      event.id,
+      teamId,
+      'ADMIN_INTERVENTION',
+      `${req.staffAuth!.displayName} completed ${tasksToComplete.length} Round 2 task(s) through ${orderedTasks[targetIdx].code}`
+    );
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'RECOVERY_TASKS_COMPLETE_UP_TO',
+      targetTeamId: teamId,
+      reason: reason?.trim() || `Solved Round 2 tasks T01 through ${orderedTasks[targetIdx].code}`,
+      afterState: {
+        targetTaskCode: orderedTasks[targetIdx].code,
+        completedCountInBatch: tasksToComplete.length,
+        sideEffects: lastSideEffects,
+      },
+      rollbackData: { snapshotId: snapId },
+    });
+  });
+
+  notifyTeamAndBoards(event.id, teamId);
+  res.json({
+    ok: true,
+    completedThrough: orderedTasks[targetIdx].code,
+    tasksInBatch: tasksToComplete.length,
+    state: getTeamSanitizedState(teamId),
+  });
+});
+
 recoveryRouter.post('/:teamId/task-revoke', (req, res) => {
   const { taskId, reason } = req.body as { taskId?: string; reason?: string };
   if (!taskId || !reason?.trim()) {
     res.status(400).json({ error: 'taskId and reason are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -329,7 +714,7 @@ recoveryRouter.post('/:teamId/volunteer-transfer', (req, res) => {
     res.status(400).json({ error: 'taskId, targetTeamId, and reason are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const sourceTeamId = req.params.teamId;
   const now = new Date().toISOString();
 
@@ -376,20 +761,38 @@ recoveryRouter.post('/:teamId/round-transition', (req, res) => {
     res.status(400).json({ error: 'targetState and reason are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
-    const prev = db.prepare('SELECT state, qualification_status FROM teams WHERE id = ?').get(teamId) as { state: string; qualification_status: string };
+    const prev = db.prepare('SELECT state, qualification_status FROM teams WHERE id = ?').get(teamId) as {
+      state: string;
+      qualification_status: string;
+    };
     const snapId = captureTeamSnapshot(event.id, teamId, `Before round transition to ${targetState}`, req.staffAuth!.staffId);
     const now = new Date().toISOString();
 
-    db.prepare('UPDATE teams SET state = ?, qualification_status = COALESCE(?, qualification_status), updated_at = ? WHERE id = ?').run(
+    let nextQualStatus = qualificationStatus || prev.qualification_status;
+    if (targetState !== 'ELIMINATED' && !qualificationStatus && prev.qualification_status === 'ELIMINATED') {
+      nextQualStatus = ['BINGO_OPEN', 'CHECKPOINT_2_WAIT', 'REVEAL_ACTIVE', 'FINISHED'].includes(targetState)
+        ? 'QUALIFIED'
+        : 'PENDING';
+    }
+
+    db.prepare('UPDATE teams SET state = ?, qualification_status = ?, updated_at = ? WHERE id = ?').run(
       targetState,
-      qualificationStatus || null,
+      nextQualStatus,
       now,
       teamId
     );
+
+    if (targetState !== 'ELIMINATED') {
+      if (prev.state === 'ELIMINATED') {
+        syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+      } else {
+        db.prepare('UPDATE teams SET elimination_reason = NULL, eliminated_at = NULL WHERE id = ?').run(teamId);
+      }
+    }
 
     if (targetState === 'UNLOCK_ACTIVE') {
       db.prepare('UPDATE teams SET unlock_completed_at = NULL WHERE id = ?').run(teamId);
@@ -397,7 +800,13 @@ recoveryRouter.post('/:teamId/round-transition', (req, res) => {
       db.prepare('UPDATE teams SET unlock_completed_at = COALESCE(unlock_completed_at, ?) WHERE id = ?').run(now, teamId);
     }
 
-    recordActivity(event.id, teamId, 'ADMIN_INTERVENTION', `${req.staffAuth!.displayName} changed team state ${prev.state} -> ${targetState} (${reason})`);
+    syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
+    recordActivity(
+      event.id,
+      teamId,
+      'ADMIN_INTERVENTION',
+      `${req.staffAuth!.displayName} changed team state ${prev.state} -> ${targetState} (${reason})`
+    );
     recordAudit({
       eventId: event.id,
       actorId: req.staffAuth!.staffId,
@@ -407,7 +816,7 @@ recoveryRouter.post('/:teamId/round-transition', (req, res) => {
       targetTeamId: teamId,
       reason,
       beforeState: prev,
-      afterState: { state: targetState, qualificationStatus },
+      afterState: { state: targetState, qualificationStatus: nextQualStatus },
       rollbackData: { snapshotId: snapId },
     });
   });
@@ -416,13 +825,195 @@ recoveryRouter.post('/:teamId/round-transition', (req, res) => {
   res.json({ ok: true });
 });
 
+recoveryRouter.post('/:teamId/reset-warnings', (req, res) => {
+  const { resetTo, reason } = req.body as { resetTo?: number; reason?: string };
+  const event = resolveRecoveryEvent(req);
+  const teamId = req.params.teamId;
+  const team = db
+    .prepare(
+      'SELECT id, name, state, tab_warning_count, elimination_reason, qualification_status, unlock_completed_at FROM teams WHERE id = ? AND event_id = ?'
+    )
+    .get(teamId, event.id) as
+    | {
+        id: string;
+        name: string;
+        state: TeamState;
+        tab_warning_count: number;
+        elimination_reason: string | null;
+        qualification_status: string;
+        unlock_completed_at: string | null;
+      }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+
+  const nextWarnings = Math.max(0, Math.min(2, Number.isFinite(resetTo) ? Math.floor(Number(resetTo)) : 0));
+  const now = new Date().toISOString();
+  let nextState: TeamState = team.state;
+  let nextQualStatus = team.qualification_status;
+
+  if (team.state === 'ELIMINATED') {
+    if (event.status === 'READY' || event.status === 'DRAFT') {
+      nextState = 'REGISTERED';
+    } else if (team.qualification_status === 'QUALIFIED') {
+      nextState = 'BINGO_OPEN';
+    } else if (team.unlock_completed_at) {
+      nextState = 'BINGO_SEQUENTIAL';
+    } else {
+      nextState = 'UNLOCK_ACTIVE';
+    }
+    if (nextQualStatus === 'ELIMINATED') {
+      nextQualStatus = 'PENDING';
+    }
+  }
+
+  withTransaction(() => {
+    const snapId = captureTeamSnapshot(event.id, teamId, `Before warning reset to ${nextWarnings}/3`, req.staffAuth!.staffId);
+    syncTeamWarningsAndClearElimination(teamId, nextWarnings, { clearEliminationFields: true });
+    db.prepare('UPDATE teams SET state = ?, qualification_status = ?, updated_at = ? WHERE id = ?').run(
+      nextState,
+      nextQualStatus,
+      now,
+      teamId
+    );
+    syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
+
+    const auditReason = reason?.trim() || `Reset tab-switch warnings from ${team.tab_warning_count}/3 to ${nextWarnings}/3`;
+    recordActivity(
+      event.id,
+      teamId,
+      'ADMIN_INTERVENTION',
+      `${req.staffAuth!.displayName} reset ${team.name} warnings to ${nextWarnings}/3 (${nextState})`
+    );
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'RECOVERY_WARNINGS_RESET',
+      targetTeamId: teamId,
+      reason: auditReason,
+      beforeState: {
+        state: team.state,
+        tabWarningCount: team.tab_warning_count,
+        eliminationReason: team.elimination_reason,
+      },
+      afterState: {
+        state: nextState,
+        tabWarningCount: nextWarnings,
+        eliminationReason: null,
+        qualificationStatus: nextQualStatus,
+      },
+      rollbackData: { snapshotId: snapId },
+    });
+  });
+
+  notifyTeamAndBoards(event.id, teamId);
+  res.json({ ok: true, state: nextState, tabWarningCount: nextWarnings });
+});
+
+recoveryRouter.post('/:teamId/reinstate-tab-elimination', (req, res) => {
+  const { targetState, resetWarningsTo, reason } = req.body as {
+    targetState?: TeamState;
+    resetWarningsTo?: number;
+    reason?: string;
+  };
+  if (!reason?.trim()) {
+    res.status(400).json({ error: 'An explicit audit reason is required to reinstate an eliminated team.' });
+    return;
+  }
+  const event = resolveRecoveryEvent(req);
+  const teamId = req.params.teamId;
+  const team = db
+    .prepare('SELECT id, name, state, tab_warning_count, elimination_reason, qualification_status, unlock_completed_at FROM teams WHERE id = ? AND event_id = ?')
+    .get(teamId, event.id) as
+    | {
+        id: string;
+        name: string;
+        state: TeamState;
+        tab_warning_count: number;
+        elimination_reason: string | null;
+        qualification_status: string;
+        unlock_completed_at: string | null;
+      }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+
+  let inferredState: TeamState = 'UNLOCK_ACTIVE';
+  if (targetState) {
+    inferredState = targetState;
+  } else if (event.status === 'READY' || event.status === 'DRAFT') {
+    inferredState = 'REGISTERED';
+  } else if (team.qualification_status === 'QUALIFIED') {
+    inferredState = 'BINGO_OPEN';
+  } else if (team.unlock_completed_at) {
+    inferredState = 'BINGO_SEQUENTIAL';
+  }
+
+  const nextWarningCount = Math.max(0, Math.min(2, Number.isFinite(resetWarningsTo) ? Math.floor(Number(resetWarningsTo)) : 2));
+  const nextQualStatus =
+    team.qualification_status === 'ELIMINATED'
+      ? ['BINGO_OPEN', 'CHECKPOINT_2_WAIT', 'REVEAL_ACTIVE', 'FINISHED'].includes(inferredState)
+        ? 'QUALIFIED'
+        : 'PENDING'
+      : team.qualification_status;
+  const now = new Date().toISOString();
+
+  withTransaction(() => {
+    const snapId = captureTeamSnapshot(event.id, teamId, 'Before tab-switch elimination reinstatement', req.staffAuth!.staffId);
+    syncTeamWarningsAndClearElimination(teamId, nextWarningCount, { clearEliminationFields: true });
+    db.prepare('UPDATE teams SET state = ?, qualification_status = ?, updated_at = ? WHERE id = ?').run(
+      inferredState,
+      nextQualStatus,
+      now,
+      teamId
+    );
+
+    syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
+    recordActivity(
+      event.id,
+      teamId,
+      'ADMIN_INTERVENTION',
+      `${req.staffAuth!.displayName} reinstated ${team.name} (${inferredState}, warnings reset to ${nextWarningCount}/3): ${reason.trim()}`
+    );
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'RECOVERY_TAB_REINSTATEMENT',
+      targetTeamId: teamId,
+      reason: reason.trim(),
+      beforeState: {
+        state: team.state,
+        tabWarningCount: team.tab_warning_count,
+        eliminationReason: team.elimination_reason,
+      },
+      afterState: {
+        state: inferredState,
+        tabWarningCount: nextWarningCount,
+        eliminationReason: null,
+      },
+      rollbackData: { snapshotId: snapId },
+    });
+  });
+
+  notifyTeamAndBoards(event.id, teamId);
+  res.json({ ok: true, state: inferredState, tabWarningCount: nextWarningCount });
+});
+
 recoveryRouter.post('/:teamId/round-restart', (req, res) => {
   const { round, reason } = req.body as { round?: 1 | 2 | 3; reason?: string };
   if (!round || !reason?.trim()) {
     res.status(400).json({ error: 'round (1, 2, or 3) and reason are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
   const now = new Date().toISOString();
 
@@ -430,21 +1021,83 @@ recoveryRouter.post('/:teamId/round-restart', (req, res) => {
     const snapId = captureTeamSnapshot(event.id, teamId, `Before Round ${round} restart`, req.staffAuth!.staffId);
     if (round === 1) {
       db.prepare('DELETE FROM unlock_attempts WHERE team_id = ?').run(teamId);
-      db.prepare(`UPDATE teams SET state = 'UNLOCK_ACTIVE', unlock_completed_at = NULL, updated_at = ? WHERE id = ?`).run(now, teamId);
+      db.prepare("DELETE FROM question_retry_events WHERE team_id = ? AND source_type = 'ROUND1_UNLOCK'").run(teamId);
+      db.prepare("DELETE FROM point_ledger WHERE team_id = ? AND reason_type = 'PENALTY_QUESTION_RETRY' AND activity_ref LIKE 'Round 1%'").run(teamId);
+      syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+      const nextState: TeamState = event.status === 'RUNNING' || event.status === 'PAUSED' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
+      db.prepare(`
+        UPDATE teams
+        SET state = ?,
+            unlock_completed_at = NULL,
+            checkpoint_reached_at = NULL,
+            checkpoint_tx_seq = NULL,
+            checkpoint_rank = NULL,
+            qualification_status = 'PENDING',
+            checkpoint2_reached_at = NULL,
+            checkpoint2_rank = NULL,
+            checkpoint2_status = 'PENDING',
+            finished_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+      `).run(nextState, now, teamId);
+      if (event.winner_team_id === teamId) {
+        db.prepare('UPDATE events SET winner_team_id = NULL, won_at = NULL, winner_confirmed_by_host = 0, updated_at = ? WHERE id = ?').run(
+          now,
+          event.id
+        );
+      }
     } else if (round === 2) {
       db.prepare('DELETE FROM task_attempts WHERE team_id = ?').run(teamId);
       db.prepare('DELETE FROM task_completions WHERE team_id = ?').run(teamId);
       db.prepare('DELETE FROM fragment_unlocks WHERE team_id = ?').run(teamId);
       db.prepare('DELETE FROM puzzle_placements WHERE team_id = ?').run(teamId);
+      db.prepare('DELETE FROM qr_verification_tokens WHERE team_id = ?').run(teamId);
+      db.prepare("DELETE FROM question_retry_events WHERE team_id = ? AND source_type = 'ROUND2_TASK'").run(teamId);
+      db.prepare("DELETE FROM point_ledger WHERE team_id = ? AND reason_type = 'PENALTY_QUESTION_RETRY' AND activity_ref LIKE 'Task %'").run(teamId);
+      syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
       db.prepare(`
         UPDATE teams
-        SET state = 'BINGO_SEQUENTIAL', checkpoint_reached_at = NULL, checkpoint_tx_seq = NULL,
-            checkpoint_rank = NULL, qualification_status = 'PENDING', updated_at = ?
+        SET state = 'BINGO_SEQUENTIAL',
+            unlock_completed_at = COALESCE(unlock_completed_at, ?),
+            checkpoint_reached_at = NULL, checkpoint_tx_seq = NULL,
+            checkpoint_rank = NULL, qualification_status = 'PENDING',
+            checkpoint2_reached_at = NULL, checkpoint2_rank = NULL, checkpoint2_status = 'PENDING',
+            finished_at = NULL,
+            updated_at = ?
         WHERE id = ?
-      `).run(now, teamId);
+      `).run(now, now, teamId);
+      if (event.winner_team_id === teamId) {
+        db.prepare('UPDATE events SET winner_team_id = NULL, won_at = NULL, winner_confirmed_by_host = 0, updated_at = ? WHERE id = ?').run(
+          now,
+          event.id
+        );
+      }
     } else if (round === 3) {
       db.prepare('DELETE FROM puzzle_placements WHERE team_id = ?').run(teamId);
-      db.prepare(`UPDATE teams SET state = 'REVEAL_ACTIVE', finished_at = NULL, updated_at = ? WHERE id = ?`).run(now, teamId);
+      syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+      const allFrags = db.prepare('SELECT id FROM fragments WHERE event_id = ?').all(event.id) as Array<{ id: string }>;
+      for (const f of allFrags) {
+        db.prepare('INSERT OR IGNORE INTO fragment_unlocks (id, team_id, fragment_id, unlocked_at) VALUES (?, ?, ?, ?)').run(
+          randomId('ful_'),
+          teamId,
+          f.id,
+          now
+        );
+      }
+      db.prepare(`
+        UPDATE teams
+        SET state = 'REVEAL_ACTIVE',
+            qualification_status = CASE WHEN qualification_status = 'ELIMINATED' THEN 'QUALIFIED' ELSE qualification_status END,
+            finished_at = NULL,
+            updated_at = ?
+        WHERE id = ?
+      `).run(now, teamId);
+      if (event.winner_team_id === teamId) {
+        db.prepare('UPDATE events SET winner_team_id = NULL, won_at = NULL, winner_confirmed_by_host = 0, updated_at = ? WHERE id = ?').run(
+          now,
+          event.id
+        );
+      }
     }
     syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
     recordActivity(event.id, teamId, 'ADMIN_INTERVENTION', `${req.staffAuth!.displayName} restarted Round ${round} for team (${reason})`);
@@ -467,20 +1120,35 @@ recoveryRouter.post('/:teamId/round-restart', (req, res) => {
 recoveryRouter.post('/:teamId/reinstate', (req, res) => {
   const { reason } = req.body as { reason?: string };
   if (!reason?.trim()) { res.status(400).json({ error: 'Reason required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
+    const teamRow = db
+      .prepare('SELECT id, unlock_completed_at FROM teams WHERE id = ?')
+      .get(teamId) as { id: string; unlock_completed_at: string | null };
     const snapId = captureTeamSnapshot(event.id, teamId, 'Before reinstatement from ELIMINATED', req.staffAuth!.staffId);
     const techDone = (
       db.prepare("SELECT COUNT(*) as c FROM task_completions tc JOIN tasks t ON t.id = tc.task_id WHERE tc.team_id = ? AND tc.revoked = 0 AND t.category = 'TECHNICAL'").get(teamId) as { c: number }
     ).c;
-    const nextState: TeamState = techDone >= 10 && event.checkpoint_status === 'FINALIZED' ? 'BINGO_OPEN' : 'BINGO_SEQUENTIAL';
-    db.prepare(`UPDATE teams SET state = ?, qualification_status = 'QUALIFIED', updated_at = ? WHERE id = ?`).run(
+
+    let nextState: TeamState = 'UNLOCK_ACTIVE';
+    if (event.status === 'READY' || event.status === 'DRAFT') {
+      nextState = 'REGISTERED';
+    } else if (techDone >= 10 && event.checkpoint_status === 'FINALIZED') {
+      nextState = 'BINGO_OPEN';
+    } else if (teamRow.unlock_completed_at || techDone > 0) {
+      nextState = 'BINGO_SEQUENTIAL';
+    }
+
+    syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+    db.prepare(`UPDATE teams SET state = ?, qualification_status = ?, updated_at = ? WHERE id = ?`).run(
       nextState,
+      nextState === 'BINGO_OPEN' ? 'QUALIFIED' : 'PENDING',
       new Date().toISOString(),
       teamId
     );
+    syncRulePointsForTeam(event.id, teamId, req.staffAuth!.staffId);
     recordActivity(event.id, teamId, 'TEAM_REINSTATED', `${req.staffAuth!.displayName} reinstated team into ${nextState} (${reason})`);
     recordAudit({
       eventId: event.id,
@@ -490,7 +1158,7 @@ recoveryRouter.post('/:teamId/reinstate', (req, res) => {
       action: 'RECOVERY_REINSTATE_TEAM',
       targetTeamId: teamId,
       reason,
-      afterState: { state: nextState, qualificationStatus: 'QUALIFIED' },
+      afterState: { state: nextState, qualificationStatus: nextState === 'BINGO_OPEN' ? 'QUALIFIED' : 'PENDING', tabWarningCount: 0 },
       rollbackData: { snapshotId: snapId },
     });
   });
@@ -506,7 +1174,7 @@ recoveryRouter.post('/:teamId/time-extend', (req, res) => {
     reason?: string;
   };
   if (!reason?.trim()) { res.status(400).json({ error: 'Reason required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -543,7 +1211,7 @@ recoveryRouter.post('/:teamId/time-extend', (req, res) => {
 // Level 4: Puzzle & Snapshot Recovery
 recoveryRouter.post('/:teamId/puzzle-clear', (req, res) => {
   const { reason } = req.body as { reason?: string };
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
 
   withTransaction(() => {
@@ -567,38 +1235,13 @@ recoveryRouter.post('/:teamId/puzzle-clear', (req, res) => {
 
 recoveryRouter.post('/:teamId/fragments-repair', (req, res) => {
   const { reason } = req.body as { reason?: string };
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
   const now = new Date().toISOString();
 
   withTransaction(() => {
     const snapId = captureTeamSnapshot(event.id, teamId, 'Before fragment inventory repair', req.staffAuth!.staffId);
-    const completedRows = db
-      .prepare('SELECT task_id FROM task_completions WHERE team_id = ? AND revoked = 0')
-      .all(teamId) as Array<{ task_id: string }>;
-    const completedTaskIds = new Set(completedRows.map((r) => r.task_id));
-    const all25Done = completedTaskIds.size >= 25;
-
-    const frags = db.prepare('SELECT id, assigned_task_id, is_final_sealed FROM fragments WHERE event_id = ?').all(event.id) as Array<{
-      id: string;
-      assigned_task_id: string | null;
-      is_final_sealed: number;
-    }>;
-
-    db.prepare('DELETE FROM fragment_unlocks WHERE team_id = ?').run(teamId);
-    for (const f of frags) {
-      const eligible =
-        (f.assigned_task_id && completedTaskIds.has(f.assigned_task_id) && f.is_final_sealed === 0) ||
-        (all25Done && f.is_final_sealed === 1);
-      if (eligible) {
-        db.prepare('INSERT OR IGNORE INTO fragment_unlocks (id, team_id, fragment_id, unlocked_at) VALUES (?, ?, ?, ?)').run(
-          randomId('ful_'),
-          teamId,
-          f.id,
-          now
-        );
-      }
-    }
+    repairTeamFragmentsFromCompletions(event.id, teamId, now);
 
     recordAudit({
       eventId: event.id,
@@ -618,7 +1261,7 @@ recoveryRouter.post('/:teamId/fragments-repair', (req, res) => {
 
 recoveryRouter.post('/:teamId/snapshot-create', (req, res) => {
   const { label } = req.body as { label?: string };
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const id = captureTeamSnapshot(event.id, req.params.teamId, label || 'Manual Admin Checkpoint Snapshot', req.staffAuth!.staffId);
   res.status(201).json({ snapshotId: id });
 });
@@ -626,7 +1269,7 @@ recoveryRouter.post('/:teamId/snapshot-create', (req, res) => {
 recoveryRouter.post('/:teamId/snapshot-restore', (req, res) => {
   const { snapshotId, reason } = req.body as { snapshotId?: string; reason?: string };
   if (!snapshotId) { res.status(400).json({ error: 'snapshotId required' }); return; }
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const teamId = req.params.teamId;
   const row = db
     .prepare('SELECT * FROM recovery_snapshots WHERE id = ? AND team_id = ?')
@@ -660,7 +1303,7 @@ recoveryRouter.post('/:teamId/snapshot-restore', (req, res) => {
 recoveryRouter.post('/:teamId/full-reset', (req, res) => {
   const { reason, confirmTeamCode } = req.body as { reason?: string; confirmTeamCode?: string };
   const teamId = req.params.teamId;
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const team = db.prepare('SELECT id, team_code, name FROM teams WHERE id = ?').get(teamId) as { id: string; team_code: string; name: string } | undefined;
   if (!team) { res.status(404).json({ error: 'Team not found' }); return; }
   if (!reason?.trim() || confirmTeamCode?.toUpperCase() !== team.team_code.toUpperCase()) {
@@ -678,13 +1321,26 @@ recoveryRouter.post('/:teamId/full-reset', (req, res) => {
     db.prepare('DELETE FROM unlock_attempts WHERE team_id = ?').run(teamId);
     db.prepare('DELETE FROM team_task_overrides WHERE team_id = ?').run(teamId);
     db.prepare('DELETE FROM feedback_responses WHERE team_id = ?').run(teamId);
+    db.prepare('DELETE FROM qr_verification_tokens WHERE team_id = ?').run(teamId);
+    db.prepare('DELETE FROM question_retry_events WHERE team_id = ?').run(teamId);
+    db.prepare("DELETE FROM point_ledger WHERE team_id = ? AND reason_type IN ('PENALTY_TAB_SWITCH', 'PENALTY_QUESTION_RETRY')").run(teamId);
+    syncTeamWarningsAndClearElimination(teamId, 0, { clearEliminationFields: true });
+
+    if (event.winner_team_id === teamId) {
+      db.prepare('UPDATE events SET winner_team_id = NULL, won_at = NULL, winner_confirmed_by_host = 0, updated_at = ? WHERE id = ?').run(
+        now,
+        event.id
+      );
+    }
 
     const nextState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
     db.prepare(`
       UPDATE teams
-      SET state = ?, unlock_started_at = ?, unlock_completed_at = NULL,
+      SET state = ?, round1_ready = 0, round1_ready_at = NULL, unlock_started_at = ?, unlock_completed_at = NULL,
           checkpoint_reached_at = NULL, checkpoint_tx_seq = NULL, checkpoint_rank = NULL,
-          qualification_status = 'PENDING', finished_at = NULL, time_extension_ms = 0, updated_at = ?
+          qualification_status = 'PENDING', checkpoint2_reached_at = NULL, checkpoint2_rank = NULL,
+          checkpoint2_status = 'PENDING', tab_warning_count = 0, elimination_reason = NULL, eliminated_at = NULL,
+          finished_at = NULL, time_extension_ms = 0, updated_at = ?
       WHERE id = ?
     `).run(nextState, event.status === 'RUNNING' ? now : null, now, teamId);
 
@@ -708,7 +1364,7 @@ recoveryRouter.post('/:teamId/full-reset', (req, res) => {
 
 // Safe Audit Rollback using linked snapshot
 recoveryRouter.post('/audit/:auditId/rollback', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveRecoveryEvent(req);
   const auditRow = db
     .prepare('SELECT * FROM audit_logs WHERE id = ? AND event_id = ?')
     .get(req.params.auditId, event.id) as { id: string; target_team_id: string | null; rollback_data: string | null; rolled_back_at: string | null; action: string } | undefined;

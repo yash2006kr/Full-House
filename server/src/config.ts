@@ -32,10 +32,15 @@ export const config = {
   fragmentsDir: path.join(dataDir, 'fragments'),
   postersDir: path.join(dataDir, 'posters'),
   authSecret: resolvedSecret,
-  defaultSuperAdminUser: process.env.SUPER_ADMIN_USER || 'superadmin',
-  defaultSuperAdminPass: process.env.SUPER_ADMIN_PASS || 'FullHouse@Super2026!',
-  defaultEventAdminUser: process.env.EVENT_ADMIN_USER || 'admin',
-  defaultEventAdminPass: process.env.EVENT_ADMIN_PASS || 'FullHouse@Admin2026!',
-  defaultVolunteerPass: process.env.VOLUNTEER_PASS || 'FullHouse@Vol2026!',
+  defaultCommonTeamAccessCode: /^\d{4}$/.test(process.env.COMMON_TEAM_ACCESS_CODE || '')
+    ? process.env.COMMON_TEAM_ACCESS_CODE!
+    : '4827',
+  defaultDemoTeamAccessCode: /^\d{4}$/.test(process.env.DEMO_TEAM_ACCESS_CODE || '')
+    ? process.env.DEMO_TEAM_ACCESS_CODE!
+    : '1024',
+  defaultSuperAdminAccessCode: process.env.SUPER_ADMIN_ACCESS_CODE || 'FH-SUPER-2026',
+  defaultAdminAccessCode: process.env.ADMIN_ACCESS_CODE || 'FH-ADMIN-2026',
+  defaultVolunteerCodePrefix: process.env.VOLUNTEER_CODE_PREFIX || 'VOL',
+  qrTokenTtlSeconds: Number(process.env.QR_TOKEN_TTL_SECONDS || 300),
   clientDistDir: path.resolve(serverRootDir, '..', 'client', 'dist'),
 };

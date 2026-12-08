@@ -26,7 +26,17 @@ export interface StaffTokenPayload {
   exp: number;
 }
 
-export type AuthTokenPayload = TeamTokenPayload | StaffTokenPayload;
+export interface QrTokenPayload {
+  kind: 'qr_verify';
+  jti: string;
+  eventId: string;
+  teamId: string;
+  taskId: string;
+  iat: number;
+  exp: number;
+}
+
+export type AuthTokenPayload = TeamTokenPayload | StaffTokenPayload | QrTokenPayload;
 
 declare global {
   namespace Express {
@@ -57,6 +67,42 @@ export function sha256(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
+export function hmacLookup(value: string): string {
+  return crypto.createHmac('sha256', config.authSecret).update(value).digest('hex');
+}
+
+function deriveEncryptionKey(): Buffer {
+  return crypto.createHash('sha256').update(`fh-aes-key:${config.authSecret}`).digest();
+}
+
+export function encryptServerSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', deriveEncryptionKey(), iv);
+  const enc = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}:${tag.toString('hex')}:${enc.toString('hex')}`;
+}
+
+export function decryptServerSecret(ciphertext: string | null | undefined): string | null {
+  if (!ciphertext) return null;
+  const parts = ciphertext.split(':');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const data = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveEncryptionKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function generateFourDigitCommonCode(): string {
+  return crypto.randomInt(1000, 10000).toString();
+}
+
 export function randomId(prefix = ''): string {
   return `${prefix}${crypto.randomUUID()}`;
 }
@@ -67,23 +113,50 @@ export function randomOpaqueToken(bytes = 12): string {
 
 export function generateTeamCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const part1 = Array.from(crypto.randomBytes(4))
-    .map((b) => chars[b % chars.length])
-    .join('');
-  const part2 = Array.from(crypto.randomBytes(3))
-    .map((b) => chars[b % chars.length])
-    .join('');
-  return `FH-${part1}-${part2}`;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const part1 = Array.from(crypto.randomBytes(4))
+      .map((b) => chars[b % chars.length])
+      .join('');
+    const candidate = `FH-${part1}`;
+    const exists = db.prepare('SELECT id FROM teams WHERE team_code = ?').get(candidate);
+    if (!exists) return candidate;
+  }
+  return `FH-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
-export function generatePin(): string {
-  const digits = '0123456789';
-  return Array.from(crypto.randomBytes(6))
-    .map((b) => digits[b % digits.length])
-    .join('');
+/**
+ * Generates a cryptographically random 4-digit numeric access code (0000–9999)
+ * guaranteed unique among all teams in the event. Preserves leading zeros.
+ */
+export function generateUniqueFourDigitPin(eventId: string): string {
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const code = crypto.randomInt(0, 10000).toString().padStart(4, '0');
+    const pinHmac = hmacLookup(`team_pin:${eventId}:${code}`);
+    const exists = db
+      .prepare('SELECT id FROM teams WHERE event_id = ? AND pin_hmac = ?')
+      .get(eventId, pinHmac);
+    if (!exists) {
+      return code;
+    }
+  }
+  throw new Error('Unable to allocate unique 4-digit team code');
 }
 
-export function signToken(payload: Omit<TeamTokenPayload, 'iat' | 'exp'> | Omit<StaffTokenPayload, 'iat' | 'exp'>, ttlSeconds = 60 * 60 * 16): string {
+export function generateVolunteerAccessCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const body = Array.from(crypto.randomBytes(6))
+    .map((b) => chars[b % chars.length])
+    .join('');
+  return `VOL-${body}`;
+}
+
+export function signToken(
+  payload:
+    | Omit<TeamTokenPayload, 'iat' | 'exp'>
+    | Omit<StaffTokenPayload, 'iat' | 'exp'>
+    | Omit<QrTokenPayload, 'iat' | 'exp'>,
+  ttlSeconds = 60 * 60 * 16
+): string {
   const now = Math.floor(Date.now() / 1000);
   const fullPayload = { ...payload, iat: now, exp: now + ttlSeconds };
   const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
@@ -165,11 +238,17 @@ export function requireStaffAuth(allowedRoles: StaffRole[]) {
       return;
     }
     const staff = db
-      .prepare('SELECT id, role, active, assigned_station_id, display_name FROM staff_users WHERE id = ?')
-      .get(payload.staffId) as { id: string; role: StaffRole; active: number; assigned_station_id: string | null; display_name: string } | undefined;
+      .prepare('SELECT id, role, active, deleted_at, assigned_station_id, display_name FROM staff_users WHERE id = ?')
+      .get(payload.staffId) as
+      | { id: string; role: StaffRole; active: number; deleted_at: string | null; assigned_station_id: string | null; display_name: string }
+      | undefined;
 
-    if (!staff || staff.active !== 1) {
-      res.status(403).json({ error: 'Staff account inactive or missing', code: 'FORBIDDEN' });
+    if (!staff) {
+      res.status(401).json({ error: 'Staff session no longer valid — please sign in again.', code: 'STAFF_SESSION_INVALID' });
+      return;
+    }
+    if (staff.active !== 1 || staff.deleted_at) {
+      res.status(403).json({ error: 'Staff account inactive or revoked', code: 'FORBIDDEN' });
       return;
     }
     if (!allowedRoles.includes(staff.role)) {
@@ -210,7 +289,7 @@ export function rateLimitMiddleware(maxRequests: number, windowMs: number, keyPr
     const result = checkRateLimit(`${keyPrefix}:${identity}`, maxRequests, windowMs);
     if (!result.allowed) {
       res.status(429).json({
-        error: `Too many requests. Retry in ${result.retryAfterSec}s.`,
+        error: `Too many attempts. Please wait ${result.retryAfterSec}s before retrying.`,
         code: 'RATE_LIMITED',
         retryAfterSec: result.retryAfterSec,
       });

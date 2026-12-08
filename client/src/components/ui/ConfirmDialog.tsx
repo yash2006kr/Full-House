@@ -46,17 +46,17 @@ export function ConfirmDialog({
 
   const btnStyle =
     variant === 'danger'
-      ? 'bg-[#D94B55] hover:bg-[#c23c46] text-white'
+      ? 'bg-[#B4232C] hover:bg-[#961c24] text-white'
       : variant === 'warning'
-        ? 'bg-[#D99124] hover:bg-[#c17f1c] text-white'
-        : 'bg-[#4263EB] hover:bg-[#3651C9] text-white';
+        ? 'bg-[#D9AE39] hover:bg-[#c69d2c] text-[#002D38]'
+        : 'bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF]';
 
   const iconBg =
     variant === 'danger'
-      ? 'bg-[#FEF2F2] text-[#D94B55]'
+      ? 'bg-[#FEECEC] text-[#B4232C]'
       : variant === 'warning'
-        ? 'bg-[#FFFBEB] text-[#D99124]'
-        : 'bg-[#EEF2FF] text-[#4263EB]';
+        ? 'bg-[#FFF6DB] text-[#8F6510]'
+        : 'bg-[#E6F1F3] text-[#004B59]';
 
   return (
     <div className="fixed inset-0 z-[65] bg-[#172033]/40 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">

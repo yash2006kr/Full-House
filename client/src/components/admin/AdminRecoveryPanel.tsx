@@ -25,6 +25,8 @@ interface TeamProfileDetail {
     state: string;
     qualificationStatus: string;
     checkpointReachedAt: string | null;
+    tabWarningCount?: number;
+    eliminationReason?: string | null;
     points: number;
   };
   sessions: Array<{ id: string; device_info: string; ip_address: string; revoked: number; last_seen_at: string }>;
@@ -127,6 +129,70 @@ export function AdminRecoveryPanel({
               </option>
             ))}
           </select>
+          {detail && (
+            <div className="flex flex-wrap items-center gap-1.5 mt-2">
+              <StatusBadge value={detail.team.state} />
+              <StatusBadge
+                value={`CP1: ${detail.team.qualificationStatus}`}
+                tone={
+                  detail.team.qualificationStatus === 'ELIMINATED'
+                    ? 'error'
+                    : detail.team.qualificationStatus === 'QUALIFIED'
+                      ? 'success'
+                      : 'neutral'
+                }
+              />
+              <StatusBadge
+                value={`WARN ${detail.team.tabWarningCount ?? 0}/3`}
+                tone={
+                  (detail.team.tabWarningCount ?? 0) >= 3
+                    ? 'error'
+                    : (detail.team.tabWarningCount ?? 0) >= 1
+                      ? 'warning'
+                      : 'neutral'
+                }
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Global All-Teams Round Restart Controls */}
+      <div className="saas-card p-5 border-2 border-[#D9AE39]/55 bg-[#FFF9EE]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h3 className="text-sm font-extrabold text-[#17364C] flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-[#8F6510]" /> Global Recovery — Restart Any Round for ALL Teams
+          </h3>
+          <p className="text-xs text-[#5A6E7E]">
+            Resets all teams cleanly back to the start of Round 1, Round 2, or Round 3 (clearing eliminations/warnings and syncing the public leaderboard immediately).
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2 shrink-0">
+          {([1, 2, 3] as const).map((r) => (
+            <button
+              key={`all-${r}`}
+              type="button"
+              onClick={() =>
+                setDestructiveDialog({
+                  title: `Restart Round ${r} for ALL Teams (${teams.length})?`,
+                  description: `This resets all ${teams.length} teams back to the start of Round ${r}, clears eliminations & warnings from that stage onward, and updates every client and the public leaderboard immediately.`,
+                  confirmLabel: `Restart Round ${r} (All Teams)`,
+                  variant: 'danger',
+                  onRun: async () => {
+                    setDestructiveDialog(null);
+                    await runAction(
+                      '/api/admin/recovery/all-teams/round-restart',
+                      { round: r, reason: reason.trim() || `Administrator restarted Round ${r} for all teams` },
+                      `Round ${r} restarted for all teams`
+                    );
+                  },
+                })
+              }
+              className="px-3.5 py-2 rounded-xl bg-white border border-[#D94B55]/45 hover:bg-[#FEECEC] text-[#B4232C] text-xs font-extrabold cursor-pointer"
+            >
+              Restart Round {r} (All Teams)
+            </button>
+          ))}
         </div>
       </div>
 
@@ -270,6 +336,19 @@ export function AdminRecoveryPanel({
                   Mark Complete
                 </button>
                 <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(
+                      `/api/admin/recovery/${detail.team.id}/tasks-complete-up-to`,
+                      { taskId: selectedTaskId, reason },
+                      'Selected & all previous Round 2 tasks completed'
+                    )
+                  }
+                  className="col-span-2 sm:col-span-2 py-2 px-3 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold hover:bg-[#003A48] cursor-pointer"
+                >
+                  Solve Through Task (+ All Previous R2)
+                </button>
+                <button
                   onClick={() =>
                     setDestructiveDialog({
                       title: 'Revoke Task Completion?',
@@ -338,6 +417,7 @@ export function AdminRecoveryPanel({
                     'BINGO_SEQUENTIAL',
                     'CHECKPOINT_WAIT',
                     'BINGO_OPEN',
+                    'CHECKPOINT_2_WAIT',
                     'REVEAL_ACTIVE',
                     'FINISHED',
                     'ELIMINATED',
@@ -363,6 +443,19 @@ export function AdminRecoveryPanel({
               </div>
 
               <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(
+                      `/api/admin/recovery/${detail.team.id}/reset-warnings`,
+                      { resetTo: 0, reason: reason.trim() || 'Reset tab warnings to 0/3 and clear elimination' },
+                      'Tab warnings reset to 0/3'
+                    )
+                  }
+                  className="px-3 py-2 rounded-lg bg-[#FFF6DB] border border-[#D9AE39]/60 text-[#8F6510] text-xs font-bold cursor-pointer"
+                >
+                  Reset Tab Warnings to 0
+                </button>
                 <button
                   onClick={() =>
                     void runAction(`/api/admin/recovery/${detail.team.id}/reinstate`, { reason }, 'Team reinstated')

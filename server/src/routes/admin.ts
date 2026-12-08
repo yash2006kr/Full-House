@@ -1,24 +1,39 @@
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import type { Request } from 'express';
 import { Router } from 'express';
 import multer from 'multer';
 import { db, withTransaction } from '../db.js';
 import { config } from '../config.js';
 import {
-  generatePin,
+  decryptServerSecret,
+  encryptServerSecret,
+  generateFourDigitCommonCode,
   generateTeamCode,
+  generateVolunteerAccessCode,
   hashSecret,
+  hmacLookup,
   randomId,
   requireStaffAuth,
 } from '../security.js';
 import {
   addLedgerEntry,
+  allocateBalancedUnlockSet,
+  broadcastEventStateUpdate,
   checkSetupReadiness,
+  computeCheckpoint2Rankings,
   computeCheckpointRankings,
+  computeEffectiveElapsedMs,
+  computeEventDisplayMeta,
   computeRemainingMs,
+  getEventById,
   getEventSettings,
+  getEventViolationsSnapshot,
   getPrimaryEvent,
   getPublicLeaderboard,
+  getTeamDisciplinaryHistory,
+  getTeamMonitorSnapshot,
   getTeamPoints,
   getTeamSanitizedState,
   recalculateAllTeamScores,
@@ -34,19 +49,29 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 
 
 adminRouter.use(requireStaffAuth(['EVENT_ADMIN', 'SUPER_ADMIN']));
 
-function broadcastEveryTeamAndLeaderboard(eventId: string): void {
-  const lb = getPublicLeaderboard(eventId);
-  realtime.broadcastAll('leaderboard:update', lb);
-  realtime.broadcastAdmin('admin:activity', { eventId });
-  const teams = db.prepare('SELECT id FROM teams WHERE event_id = ?').all(eventId) as Array<{ id: string }>;
-  for (const t of teams) {
-    realtime.sendToTeam(t.id, 'team:state', getTeamSanitizedState(t.id));
-  }
+function resolveAdminEvent(_req?: Request) {
+  return getPrimaryEvent();
 }
 
+function broadcastEveryTeamAndLeaderboard(eventId: string): void {
+  broadcastEventStateUpdate(eventId, { includeAllTeams: true });
+}
+
+// Live 30-Team Readiness & Presence Monitor
+adminRouter.get('/monitor', (req, res) => {
+  const event = resolveAdminEvent(req);
+  res.json(getTeamMonitorSnapshot(event.id));
+});
+
+// Live Anti-Cheating & Retry Penalty Monitor
+adminRouter.get('/violations', (req, res) => {
+  const event = resolveAdminEvent(req);
+  res.json(getEventViolationsSnapshot(event.id));
+});
+
 // A. Overview Dashboard
-adminRouter.get('/overview', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/overview', (req, res) => {
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   const readiness = checkSetupReadiness(event.id);
   const leaderboard = getPublicLeaderboard(event.id);
@@ -113,17 +138,34 @@ adminRouter.get('/overview', (_req, res) => {
   const checkpointRemainingMs = event.checkpoint_deadline_at
     ? Math.max(0, new Date(event.checkpoint_deadline_at).getTime() - nowMs)
     : null;
+  const displayMeta = computeEventDisplayMeta(event, settings);
+  const monitor = getTeamMonitorSnapshot(event.id);
+  const violations = getEventViolationsSnapshot(event.id);
 
   res.json({
     serverTime: new Date().toISOString(),
     event: {
       ...event,
+      isDemo: event.is_demo === 1,
+      commonAccessCodeConfigured: Boolean(event.common_access_code_hash),
+      commonAccessCodeVersion: event.common_access_code_version || 1,
+      commonAccessCodeUpdatedAt: event.common_access_code_updated_at,
+      displayStatus: displayMeta.displayStatus,
+      countdownToStartMs: displayMeta.countdownToStartMs,
+      startedAt: event.started_at,
+      pausedAt: event.paused_at,
+      totalPausedMs: event.total_paused_ms || 0,
+      totalDurationMinutes: settings.timers.totalDurationMinutes,
+      scheduledStartAt: settings.timers.scheduledStartAt,
+      elapsedMs: computeEffectiveElapsedMs(event),
       remainingMs: computeRemainingMs(event, settings),
       checkpointRemainingMs,
       configFrozen: event.config_frozen === 1,
     },
     settings,
     readiness,
+    monitor,
+    violations,
     kpis: {
       totalRegisteredTeams: teams.length,
       activeTeams: teams.filter((t) => ['UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'BINGO_OPEN', 'REVEAL_ACTIVE'].includes(t.state)).length,
@@ -145,7 +187,7 @@ adminRouter.get('/overview', (_req, res) => {
 
 // C. Live Event Controls
 adminRouter.post('/event/start', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   const { forceOverride } = req.body as { forceOverride?: boolean };
 
@@ -159,6 +201,13 @@ adminRouter.post('/event/start', (req, res) => {
       error: 'Event setup validation failed. Resolve checklist items before launching.',
       code: 'READINESS_FAILED',
       readiness,
+    });
+    return;
+  }
+  if (!settings.gameplay.penalties.penaltyPolicyConfirmed && !forceOverride) {
+    res.status(409).json({
+      error: 'Confirm the anti-cheating & penalty policy in Settings before starting the competition (or use force override).',
+      code: 'PENALTY_POLICY_UNCONFIRMED',
     });
     return;
   }
@@ -201,7 +250,7 @@ adminRouter.post('/event/start', (req, res) => {
 });
 
 adminRouter.post('/event/pause', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   if (event.status !== 'RUNNING') {
     res.status(409).json({ error: 'Only a running event can be paused.' });
     return;
@@ -227,7 +276,7 @@ adminRouter.post('/event/pause', (req, res) => {
 });
 
 adminRouter.post('/event/resume', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   if (event.status !== 'PAUSED' || !event.paused_at) {
     res.status(409).json({ error: 'Event is not paused.' });
     return;
@@ -262,7 +311,7 @@ adminRouter.post('/event/resume', (req, res) => {
 });
 
 adminRouter.post('/event/end', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const nowIso = new Date().toISOString();
   const reason = (req.body as { reason?: string })?.reason || 'Organizer ended competition';
 
@@ -299,7 +348,7 @@ adminRouter.post('/event/reset', (req, res) => {
     res.status(400).json({ error: 'Confirmation phrase RESET_EVENT is required.' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const nowIso = new Date().toISOString();
 
   withTransaction(() => {
@@ -310,23 +359,37 @@ adminRouter.post('/event/reset', (req, res) => {
     db.prepare('DELETE FROM task_attempts WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
     db.prepare('DELETE FROM unlock_attempts WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
     db.prepare('DELETE FROM volunteer_approvals WHERE event_id = ?').run(event.id);
+    db.prepare('DELETE FROM volunteer_scan_logs WHERE event_id = ?').run(event.id);
+    db.prepare('DELETE FROM qr_verification_tokens WHERE event_id = ?').run(event.id);
     db.prepare('DELETE FROM feedback_responses WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
     db.prepare('DELETE FROM point_ledger WHERE event_id = ?').run(event.id);
     db.prepare('DELETE FROM checkpoints WHERE event_id = ?').run(event.id);
     db.prepare('DELETE FROM team_task_overrides WHERE team_id IN (SELECT id FROM teams WHERE event_id = ?)').run(event.id);
     db.prepare('DELETE FROM team_activity WHERE event_id = ?').run(event.id);
     db.prepare('DELETE FROM tech_warz_scores WHERE event_id = ?').run(event.id);
+    db.prepare('DELETE FROM team_tab_warnings WHERE event_id = ?').run(event.id);
+    db.prepare('DELETE FROM question_retry_events WHERE event_id = ?').run(event.id);
     db.prepare('DELETE FROM idempotency_keys').run();
 
     db.prepare(`
       UPDATE teams
       SET state = 'REGISTERED',
+          round1_ready = 0,
+          round1_ready_at = NULL,
+          logged_in_at = NULL,
+          last_activity_at = NULL,
           unlock_started_at = NULL,
           unlock_completed_at = NULL,
           checkpoint_reached_at = NULL,
           checkpoint_tx_seq = NULL,
           checkpoint_rank = NULL,
           qualification_status = 'PENDING',
+          checkpoint2_reached_at = NULL,
+          checkpoint2_rank = NULL,
+          checkpoint2_status = 'PENDING',
+          tab_warning_count = 0,
+          elimination_reason = NULL,
+          eliminated_at = NULL,
           finished_at = NULL,
           time_extension_ms = 0,
           updated_at = ?
@@ -337,6 +400,7 @@ adminRouter.post('/event/reset', (req, res) => {
       UPDATE events
       SET status = 'READY',
           checkpoint_status = 'OPEN',
+          checkpoint2_status = 'OPEN',
           started_at = NULL,
           paused_at = NULL,
           total_paused_ms = 0,
@@ -344,6 +408,7 @@ adminRouter.post('/event/reset', (req, res) => {
           checkpoint_deadline_at = NULL,
           winner_team_id = NULL,
           won_at = NULL,
+          winner_confirmed_by_host = 0,
           config_frozen = 0,
           tx_counter = 0,
           updated_at = ?
@@ -364,19 +429,67 @@ adminRouter.post('/event/reset', (req, res) => {
   res.json({ ok: true });
 });
 
+adminRouter.post('/event/confirm-winner', (req, res) => {
+  const { teamId, reason } = req.body as { teamId?: string; reason?: string };
+  const event = resolveAdminEvent(req);
+  const targetTeamId = teamId || event.winner_team_id;
+  if (!targetTeamId) {
+    res.status(400).json({ error: 'No winning submission or teamId specified.' });
+    return;
+  }
+
+  const team = db.prepare('SELECT id, name FROM teams WHERE id = ? AND event_id = ?').get(targetTeamId, event.id) as
+    | { id: string; name: string }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  withTransaction(() => {
+    db.prepare(`
+      UPDATE events
+      SET winner_team_id = COALESCE(winner_team_id, ?),
+          won_at = COALESCE(won_at, ?),
+          winner_confirmed_by_host = 1,
+          updated_at = ?
+      WHERE id = ?
+    `).run(team.id, now, now, event.id);
+
+    recordActivity(event.id, team.id, 'WINNER_DECLARED', `Host officially confirmed ${team.name} as FULL HOUSE Winner!`);
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'HOST_CONFIRM_WINNER',
+      targetTeamId: team.id,
+      reason: reason || 'Host confirmed official BINGO victory',
+    });
+  });
+
+  broadcastEveryTeamAndLeaderboard(event.id);
+  res.json({ ok: true });
+});
+
 // B. Team Management
-adminRouter.get('/teams', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/teams', (req, res) => {
+  const event = resolveAdminEvent(req);
   const teams = db.prepare('SELECT * FROM teams WHERE event_id = ? ORDER BY created_at ASC').all(event.id) as Array<{
     id: string;
     team_code: string;
     name: string;
+    leader_email: string | null;
     state: TeamState;
     members_json: string;
     unlock_completed_at: string | null;
     checkpoint_reached_at: string | null;
     checkpoint_rank: number | null;
     qualification_status: string;
+    checkpoint2_reached_at: string | null;
+    checkpoint2_rank: number | null;
+    checkpoint2_status: string;
     finished_at: string | null;
     time_extension_ms: number;
     last_heartbeat_at: string | null;
@@ -388,12 +501,25 @@ adminRouter.get('/teams', (_req, res) => {
     const compCount = (db.prepare('SELECT COUNT(*) as c FROM task_completions WHERE team_id = ? AND revoked = 0').get(t.id) as { c: number }).c;
     const unlockCount = (db.prepare('SELECT COUNT(*) as c FROM unlock_attempts WHERE team_id = ? AND is_correct = 1').get(t.id) as { c: number }).c;
     const fragCount = (db.prepare('SELECT COUNT(*) as c FROM fragment_unlocks WHERE team_id = ?').get(t.id) as { c: number }).c;
+    const attemptTotal =
+      (db.prepare('SELECT COUNT(*) as c FROM unlock_attempts WHERE team_id = ?').get(t.id) as { c: number }).c +
+      (db.prepare('SELECT COUNT(*) as c FROM task_attempts WHERE team_id = ?').get(t.id) as { c: number }).c +
+      (db.prepare('SELECT COUNT(*) as c FROM point_ledger WHERE team_id = ?').get(t.id) as { c: number }).c;
+    const hasHistory = t.state !== 'REGISTERED' || compCount > 0 || attemptTotal > 0;
     const lastMs = t.last_heartbeat_at ? new Date(t.last_heartbeat_at).getTime() : 0;
+    const liveWs = realtime.getTeamLiveConnectionCount(t.id);
+    const hasLoggedIn = Boolean((t as { logged_in_at?: string | null }).logged_in_at) ||
+      (db.prepare('SELECT COUNT(*) as c FROM team_sessions WHERE team_id = ? AND revoked = 0').get(t.id) as { c: number }).c > 0;
     return {
       id: t.id,
       teamCode: t.team_code,
       name: t.name,
+      leaderEmail: t.leader_email,
       state: t.state,
+      hasHistory,
+      unlockSetNumber: (t as { unlock_set_number?: number }).unlock_set_number || 1,
+      round1Ready: (t as { round1_ready?: number }).round1_ready === 1,
+      hasLoggedIn,
       members: JSON.parse(t.members_json),
       unlockCompletedCount: unlockCount,
       tasksCompletedCount: compCount,
@@ -402,9 +528,12 @@ adminRouter.get('/teams', (_req, res) => {
       checkpointReachedAt: t.checkpoint_reached_at,
       checkpointRank: t.checkpoint_rank,
       qualificationStatus: t.qualification_status,
+      checkpoint2ReachedAt: t.checkpoint2_reached_at,
+      checkpoint2Rank: t.checkpoint2_rank,
+      checkpoint2Status: t.checkpoint2_status,
       finishedAt: t.finished_at,
       timeExtensionMs: t.time_extension_ms,
-      online: lastMs > 0 && nowMs - lastMs <= 45_000,
+      online: liveWs > 0 || (lastMs > 0 && nowMs - lastMs <= 12_000),
       lastHeartbeatAt: t.last_heartbeat_at,
       createdAt: t.created_at,
     };
@@ -413,32 +542,42 @@ adminRouter.get('/teams', (_req, res) => {
   res.json({ teams: enriched });
 });
 
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 adminRouter.post('/teams', (req, res) => {
-  const { name, teamCode, pin, members } = req.body as {
+  const { name, leaderEmail, teamCode, members, overrideFrozen, reason } = req.body as {
     name?: string;
+    leaderEmail?: string;
     teamCode?: string;
-    pin?: string;
     members?: string[];
+    overrideFrozen?: boolean;
+    reason?: string;
   };
-  if (!name || !name.trim()) {
-    res.status(400).json({ error: 'Team name is required' });
+  if (!name || !name.trim() || !leaderEmail || !EMAIL_RE.test(leaderEmail.trim())) {
+    res.status(400).json({ error: 'Valid team name and leader email are required.' });
     return;
   }
 
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
+  if ((event.status === 'RUNNING' || event.status === 'PAUSED') && !overrideFrozen) {
+    res.status(409).json({ error: 'Roster is locked after event start. Enable override + reason to add teams.', code: 'ROSTER_FROZEN' });
+    return;
+  }
+
+  const normEmail = leaderEmail.trim().toLowerCase();
   const code = (teamCode?.trim() || generateTeamCode()).toUpperCase();
-  const rawPin = pin?.trim() || generatePin();
-  const id = randomId('tm_');
+  const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const initialState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
+  const unlockSetNumber = allocateBalancedUnlockSet(event.id);
 
   try {
     db.prepare(`
-      INSERT INTO teams (id, event_id, team_code, name, pin_hash, state, members_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, event.id, code, name.trim(), hashSecret(rawPin), initialState, JSON.stringify(members || []), now, now);
-  } catch (err: unknown) {
-    res.status(409).json({ error: `Team code ${code} already exists.` });
+      INSERT INTO teams (id, event_id, team_code, name, leader_email, pin_hash, pin_hmac, is_demo, state, unlock_set_number, members_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
+    `).run(id, event.id, code, name.trim(), normEmail, event.is_demo, initialState, unlockSetNumber, JSON.stringify(members || []), now, now);
+  } catch {
+    res.status(409).json({ error: `Duplicate team code or leader email (${normEmail}).` });
     return;
   }
 
@@ -449,11 +588,124 @@ adminRouter.post('/teams', (req, res) => {
     actorName: req.staffAuth!.displayName,
     action: 'TEAM_CREATE',
     targetTeamId: id,
-    afterState: { teamCode: code, name: name.trim() },
+    reason: reason || 'Team registered',
+    afterState: { teamCode: code, name: name.trim(), leaderEmail: normEmail, unlockSetNumber, isDemo: event.is_demo === 1 },
   });
 
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(event.id));
-  res.status(201).json({ team: { id, teamCode: code, name: name.trim(), pin: rawPin, state: initialState } });
+  broadcastEventStateUpdate(event.id);
+  res.status(201).json({
+    team: {
+      id,
+      teamCode: code,
+      name: name.trim(),
+      leaderEmail: normEmail,
+      state: initialState,
+      unlockSetNumber,
+      isDemo: event.is_demo === 1,
+    },
+  });
+});
+
+adminRouter.post('/teams/import-structured', (req, res) => {
+  const { rows, overrideFrozen, reason } = req.body as {
+    rows?: Array<{ name: string; leaderEmail: string; members?: string[] }>;
+    overrideFrozen?: boolean;
+    reason?: string;
+  };
+  if (!Array.isArray(rows) || rows.length === 0) {
+    res.status(400).json({ error: 'rows array is required.' });
+    return;
+  }
+
+  const event = resolveAdminEvent(req);
+  if ((event.status === 'RUNNING' || event.status === 'PAUSED') && !overrideFrozen) {
+    res.status(409).json({
+      error: 'Roster import is locked after event launch. Enable admin override with reason.',
+      code: 'ROSTER_FROZEN',
+    });
+    return;
+  }
+
+  const existingTeams = db.prepare('SELECT name, leader_email FROM teams WHERE event_id = ?').all(event.id) as Array<{
+    name: string;
+    leader_email: string | null;
+  }>;
+  const seenNames = new Set(existingTeams.map((t) => t.name.trim().toLowerCase()));
+  const seenEmails = new Set(existingTeams.filter((t) => t.leader_email).map((t) => t.leader_email!.trim().toLowerCase()));
+
+  const created: Array<{ id: string; teamCode: string; name: string; leaderEmail: string; members: string[]; unlockSetNumber: number }> = [];
+  const skippedDuplicates: Array<{ row: number; name: string; leaderEmail: string; reason: string }> = [];
+  const errors: Array<{ row: number; name: string; leaderEmail: string; error: string }> = [];
+
+  const now = new Date().toISOString();
+  const initialState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
+
+  withTransaction(() => {
+    rows.forEach((r, idx) => {
+      const rowNum = idx + 1;
+      const name = String(r.name || '').trim();
+      const email = String(r.leaderEmail || '').trim().toLowerCase();
+      const members = Array.isArray(r.members) ? r.members.map((m) => String(m).trim()).filter(Boolean) : [];
+
+      if (!name) {
+        errors.push({ row: rowNum, name, leaderEmail: email, error: 'Missing team name' });
+        return;
+      }
+      if (!email || !EMAIL_RE.test(email)) {
+        errors.push({ row: rowNum, name, leaderEmail: email, error: 'Invalid leader email format' });
+        return;
+      }
+      if (seenNames.has(name.toLowerCase())) {
+        skippedDuplicates.push({ row: rowNum, name, leaderEmail: email, reason: 'Duplicate team name' });
+        return;
+      }
+      if (seenEmails.has(email)) {
+        skippedDuplicates.push({ row: rowNum, name, leaderEmail: email, reason: 'Duplicate leader email' });
+        return;
+      }
+
+      const id = crypto.randomUUID();
+      const code = generateTeamCode();
+      const unlockSetNumber = allocateBalancedUnlockSet(event.id);
+
+      db.prepare(`
+        INSERT INTO teams (id, event_id, team_code, name, leader_email, pin_hash, pin_hmac, is_demo, state, unlock_set_number, members_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
+      `).run(id, event.id, code, name, email, event.is_demo, initialState, unlockSetNumber, JSON.stringify(members), now, now);
+
+      seenNames.add(name.toLowerCase());
+      seenEmails.add(email);
+      created.push({ id, teamCode: code, name, leaderEmail: email, members, unlockSetNumber });
+    });
+
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'TEAM_EXCEL_IMPORT',
+      reason: reason || 'Spreadsheet team roster import',
+      afterState: {
+        totalRows: rows.length,
+        importedCount: created.length,
+        skippedDuplicatesCount: skippedDuplicates.length,
+        errorCount: errors.length,
+      },
+    });
+  });
+
+  broadcastEventStateUpdate(event.id);
+  res.json({
+    report: {
+      totalRows: rows.length,
+      importedCount: created.length,
+      skippedDuplicatesCount: skippedDuplicates.length,
+      errorCount: errors.length,
+    },
+    created,
+    skippedDuplicates,
+    errors,
+  });
 });
 
 adminRouter.post('/teams/import', (req, res) => {
@@ -462,13 +714,13 @@ adminRouter.post('/teams/import', (req, res) => {
     res.status(400).json({ error: 'csvText is required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const lines = csvText
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
 
-  const created: Array<{ id: string; teamCode: string; name: string; pin: string }> = [];
+  const created: Array<{ id: string; teamCode: string; name: string; leaderEmail: string }> = [];
   const errors: string[] = [];
   const now = new Date().toISOString();
   const initialState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
@@ -479,19 +731,23 @@ adminRouter.post('/teams/import', (req, res) => {
       if (i === 0 && line.toLowerCase().startsWith('name')) continue;
       const cols = line.split(',').map((c) => c.trim());
       const name = cols[0];
-      if (!name) continue;
-      const code = (cols[1] || generateTeamCode()).toUpperCase();
-      const pin = cols[2] || generatePin();
-      const members = cols[3] ? cols[3].split(';').map((m) => m.trim()).filter(Boolean) : [];
-      const id = randomId('tm_');
+      const leaderEmail = (cols[1] || '').toLowerCase();
+      if (!name || !EMAIL_RE.test(leaderEmail)) {
+        errors.push(`Line ${i + 1}: valid name and leader email required`);
+        continue;
+      }
+      const code = generateTeamCode();
+      const unlockSetNumber = allocateBalancedUnlockSet(event.id);
+      const members = cols[2] ? cols[2].split(';').map((m) => m.trim()).filter(Boolean) : [];
+      const id = crypto.randomUUID();
       try {
         db.prepare(`
-          INSERT INTO teams (id, event_id, team_code, name, pin_hash, state, members_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(id, event.id, code, name, hashSecret(pin), initialState, JSON.stringify(members), now, now);
-        created.push({ id, teamCode: code, name, pin });
+          INSERT INTO teams (id, event_id, team_code, name, leader_email, pin_hash, pin_hmac, is_demo, state, unlock_set_number, members_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, '', NULL, ?, ?, ?, ?, ?, ?)
+        `).run(id, event.id, code, name, leaderEmail, event.is_demo, initialState, unlockSetNumber, JSON.stringify(members), now, now);
+        created.push({ id, teamCode: code, name, leaderEmail });
       } catch {
-        errors.push(`Line ${i + 1}: duplicate team code ${code}`);
+        errors.push(`Line ${i + 1}: duplicate team or leader email ${leaderEmail}`);
       }
     }
   });
@@ -505,28 +761,29 @@ adminRouter.post('/teams/import', (req, res) => {
     afterState: { importedCount: created.length, errors },
   });
 
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(event.id));
+  broadcastEventStateUpdate(event.id);
   res.json({ created, errors });
 });
 
 adminRouter.post('/teams/generate-rehearsal', (req, res) => {
-  const count = Math.min(25, Math.max(1, Number((req.body as { count?: number })?.count || 8)));
-  const event = getPrimaryEvent();
+  const count = Math.min(35, Math.max(1, Number((req.body as { count?: number })?.count || 8)));
+  const event = resolveAdminEvent(req);
   const now = new Date().toISOString();
   const initialState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
-  const generated: Array<{ id: string; teamCode: string; name: string; pin: string }> = [];
+  const generated: Array<{ id: string; teamCode: string; name: string; leaderEmail: string }> = [];
 
   withTransaction(() => {
     for (let i = 1; i <= count; i++) {
-      const id = randomId('tm_');
+      const id = crypto.randomUUID();
       const code = generateTeamCode();
-      const pin = generatePin();
-      const name = `Unit ${code.slice(3, 7)}`;
+      const unlockSetNumber = allocateBalancedUnlockSet(event.id);
+      const name = `Team ${code.slice(3, 7)}`;
+      const leaderEmail = `leader.${code.toLowerCase()}@dbit.example.edu`;
       db.prepare(`
-        INSERT INTO teams (id, event_id, team_code, name, pin_hash, state, members_json, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, '[]', ?, ?)
-      `).run(id, event.id, code, name, hashSecret(pin), initialState, now, now);
-      generated.push({ id, teamCode: code, name, pin });
+        INSERT INTO teams (id, event_id, team_code, name, leader_email, pin_hash, pin_hmac, is_demo, state, unlock_set_number, members_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, '', NULL, ?, ?, ?, '[]', ?, ?)
+      `).run(id, event.id, code, name, leaderEmail, event.is_demo, initialState, unlockSetNumber, now, now);
+      generated.push({ id, teamCode: code, name, leaderEmail });
     }
   });
 
@@ -539,29 +796,257 @@ adminRouter.post('/teams/generate-rehearsal', (req, res) => {
     afterState: { count: generated.length },
   });
 
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(event.id));
+  broadcastEventStateUpdate(event.id);
   res.json({ teams: generated });
 });
 
+const TEST_TEAM_SUFFIXES: string[] = [
+  ...Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i)),
+  'AA',
+  'AB',
+  'AC',
+  'AD',
+];
+
+const TEST_FIRST_NAMES = [
+  'Aarav', 'Diya', 'Rohan', 'Sara', 'Neha', 'Kabir', 'Meera', 'Ishan', 'Tara', 'Vikram',
+  'Nisha', 'Kunal', 'Rhea', 'Zaid', 'Ananya', 'Dev', 'Priya', 'Arjun', 'Sneha', 'Aditya',
+  'Kavya', 'Siddharth', 'Pooja', 'Nikhil', 'Simran', 'Harsh', 'Tanvi', 'Pranav', 'Aditi', 'Varun',
+];
+
+adminRouter.post('/teams/generate-test-teams', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const existingRows = db
+    .prepare('SELECT LOWER(name) as lname, LOWER(leader_email) as lemail FROM teams WHERE event_id = ?')
+    .all(event.id) as Array<{ lname: string; lemail: string | null }>;
+
+  const existingNames = new Set(existingRows.map((r) => r.lname));
+  const existingEmails = new Set(existingRows.map((r) => r.lemail).filter(Boolean) as string[]);
+
+  const now = new Date().toISOString();
+  const initialState: TeamState = event.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED';
+  const created: Array<{ id: string; teamCode: string; name: string; leaderEmail: string; unlockSetNumber: number }> = [];
+
+  withTransaction(() => {
+    TEST_TEAM_SUFFIXES.forEach((suffix, idx) => {
+      const name = `Team ${suffix}`;
+      const leaderEmail = `team-${suffix.toLowerCase()}@test.fullhouse.local`;
+      if (existingNames.has(name.toLowerCase()) || existingEmails.has(leaderEmail.toLowerCase())) {
+        return;
+      }
+
+      const id = crypto.randomUUID();
+      const code = generateTeamCode();
+      const unlockSetNumber = allocateBalancedUnlockSet(event.id);
+      const members = [
+        `${TEST_FIRST_NAMES[idx % TEST_FIRST_NAMES.length]} ${suffix}`,
+        `${TEST_FIRST_NAMES[(idx + 7) % TEST_FIRST_NAMES.length]} ${suffix}`,
+      ];
+
+      db.prepare(`
+        INSERT INTO teams (
+          id, event_id, team_code, name, leader_email, pin_hash, pin_hmac, is_demo,
+          state, unlock_set_number, members_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, '', NULL, 0, ?, ?, ?, ?, ?)
+      `).run(id, event.id, code, name, leaderEmail, initialState, unlockSetNumber, JSON.stringify(members), now, now);
+
+      existingNames.add(name.toLowerCase());
+      existingEmails.add(leaderEmail.toLowerCase());
+      created.push({ id, teamCode: code, name, leaderEmail, unlockSetNumber });
+    });
+
+    if (created.length > 0) {
+      recordActivity(
+        event.id,
+        null,
+        'TEST_TEAMS_GENERATED',
+        `Generated ${created.length} test teams (${created[0].name} – ${created[created.length - 1].name}) by ${req.staffAuth!.displayName}`
+      );
+      recordAudit({
+        eventId: event.id,
+        actorId: req.staffAuth!.staffId,
+        actorRole: req.staffAuth!.role,
+        actorName: req.staffAuth!.displayName,
+        action: 'TEST_TEAMS_GENERATED',
+        reason: `Generated ${created.length} unified test teams in Teams & Export`,
+        afterState: { createdCount: created.length, names: created.map((c) => c.name) },
+      });
+    }
+  });
+
+  if (created.length === 0) {
+    res.status(409).json({
+      error: 'All 30 test teams (Team A – Team AD) already exist in the active roster. Delete existing test teams first before regenerating.',
+      code: 'TEST_TEAMS_ALREADY_EXIST',
+    });
+    return;
+  }
+
+  broadcastEventStateUpdate(event.id);
+  res.status(201).json({ ok: true, createdCount: created.length, teams: created });
+});
+
+function checkTeamHasGameplayHistory(teamId: string, state: TeamState): boolean {
+  if (state !== 'REGISTERED') return true;
+  const stats = db
+    .prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM task_completions WHERE team_id = ? AND revoked = 0) +
+        (SELECT COUNT(*) FROM task_attempts WHERE team_id = ?) +
+        (SELECT COUNT(*) FROM unlock_attempts WHERE team_id = ?) +
+        (SELECT COUNT(*) FROM puzzle_placements WHERE team_id = ?) +
+        (SELECT COUNT(*) FROM volunteer_approvals WHERE team_id = ?) +
+        (SELECT COUNT(*) FROM point_ledger WHERE team_id = ?) +
+        (SELECT COUNT(*) FROM team_tab_warnings WHERE team_id = ?) as cnt
+    `)
+    .get(teamId, teamId, teamId, teamId, teamId, teamId, teamId) as { cnt: number };
+  return (stats?.cnt || 0) > 0;
+}
+
+function executeSafeTeamDeletion(params: {
+  event: ReturnType<typeof getPrimaryEvent>;
+  teamIds: string[];
+  forceDeleteWithHistory?: boolean;
+  reason?: string;
+  staff: NonNullable<Request['staffAuth']>;
+}): { status: number; body: Record<string, unknown> } {
+  const uniqueIds = Array.from(new Set(params.teamIds.map((s) => String(s).trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    return { status: 400, body: { error: 'At least one team ID is required for deletion.', code: 'INVALID_INPUT' } };
+  }
+
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const matchingTeams = db
+    .prepare(`SELECT id, name, team_code, state FROM teams WHERE event_id = ? AND id IN (${placeholders})`)
+    .all(params.event.id, ...uniqueIds) as Array<{ id: string; name: string; team_code: string; state: TeamState }>;
+
+  if (matchingTeams.length === 0) {
+    return { status: 404, body: { error: 'No matching teams found in the active event.', code: 'NOT_FOUND' } };
+  }
+
+  const teamsWithHistory = matchingTeams.filter((t) => checkTeamHasGameplayHistory(t.id, t.state));
+  if (teamsWithHistory.length > 0 && !params.forceDeleteWithHistory) {
+    return {
+      status: 409,
+      body: {
+        error: `${teamsWithHistory.length} selected team(s) have active gameplay or competition history. Explicit administrator override confirmation is required.`,
+        code: 'TEAMS_HAVE_HISTORY',
+        teamsWithHistory: teamsWithHistory.map((t) => ({ id: t.id, name: t.name, state: t.state })),
+      },
+    };
+  }
+
+  const deletedIds = matchingTeams.map((t) => t.id);
+  const delPlaceholders = deletedIds.map(() => '?').join(', ');
+  const now = new Date().toISOString();
+
+  withTransaction(() => {
+    if (params.event.winner_team_id && deletedIds.includes(params.event.winner_team_id)) {
+      db.prepare('UPDATE events SET winner_team_id = NULL, won_at = NULL, winner_confirmed_by_host = 0, updated_at = ? WHERE id = ?').run(
+        now,
+        params.event.id
+      );
+    }
+
+    for (const tid of deletedIds) {
+      db.prepare('DELETE FROM idempotency_keys WHERE key LIKE ?').run(`%:${tid}:%`);
+    }
+
+    db.prepare(`DELETE FROM teams WHERE event_id = ? AND id IN (${delPlaceholders})`).run(params.event.id, ...deletedIds);
+
+    const namesSummary = matchingTeams.map((t) => t.name).join(', ');
+    recordActivity(
+      params.event.id,
+      null,
+      'TEAMS_DELETED',
+      `${params.staff.displayName} deleted ${matchingTeams.length} team(s): ${namesSummary}`
+    );
+    recordAudit({
+      eventId: params.event.id,
+      actorId: params.staff.staffId,
+      actorRole: params.staff.role,
+      actorName: params.staff.displayName,
+      action: matchingTeams.length === 1 ? 'TEAM_DELETED' : 'TEAMS_BULK_DELETED',
+      reason: params.reason?.trim() || `Deleted ${matchingTeams.length} team(s) via Teams & Export`,
+      beforeState: {
+        deletedCount: matchingTeams.length,
+        overrideHistoryProtection: Boolean(params.forceDeleteWithHistory),
+        deletedTeams: matchingTeams.map((t) => ({ id: t.id, name: t.name, teamCode: t.team_code, state: t.state })),
+      },
+    });
+  });
+
+  broadcastEventStateUpdate(params.event.id);
+  realtime.broadcastAdmin('admin:violation', {
+    eventId: params.event.id,
+    isDemo: false,
+    snapshot: getEventViolationsSnapshot(params.event.id),
+  });
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      deletedCount: matchingTeams.length,
+      deletedTeams: matchingTeams.map((t) => ({ id: t.id, name: t.name, teamCode: t.team_code })),
+    },
+  };
+}
+
+adminRouter.post('/teams/bulk-delete', (req, res) => {
+  const { teamIds, forceDeleteWithHistory, reason } = req.body as {
+    teamIds?: string[];
+    forceDeleteWithHistory?: boolean;
+    reason?: string;
+  };
+  const event = resolveAdminEvent(req);
+  const outcome = executeSafeTeamDeletion({
+    event,
+    teamIds: Array.isArray(teamIds) ? teamIds : [],
+    forceDeleteWithHistory,
+    reason,
+    staff: req.staffAuth!,
+  });
+  res.status(outcome.status).json(outcome.body);
+});
+
+adminRouter.delete('/teams/:id', (req, res) => {
+  const body = (req.body || {}) as { forceDeleteWithHistory?: boolean; reason?: string };
+  const forceOverride = Boolean(body.forceDeleteWithHistory) || req.query.force === 'true';
+  const event = resolveAdminEvent(req);
+  const outcome = executeSafeTeamDeletion({
+    event,
+    teamIds: [req.params.id],
+    forceDeleteWithHistory: forceOverride,
+    reason: body.reason || (typeof req.query.reason === 'string' ? req.query.reason : undefined),
+    staff: req.staffAuth!,
+  });
+  res.status(outcome.status).json(outcome.body);
+});
+
 adminRouter.put('/teams/:id', (req, res) => {
-  const { name, members, resetPin } = req.body as { name?: string; members?: string[]; resetPin?: boolean };
-  const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(req.params.id) as { id: string; event_id: string; name: string } | undefined;
+  const { name, leaderEmail, members } = req.body as {
+    name?: string;
+    leaderEmail?: string;
+    members?: string[];
+  };
+  const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(req.params.id) as
+    | { id: string; event_id: string; name: string; leader_email: string | null }
+    | undefined;
   if (!team) {
     res.status(404).json({ error: 'Team not found' });
     return;
   }
 
-  let newPin: string | null = null;
   const now = new Date().toISOString();
   if (name !== undefined) {
     db.prepare('UPDATE teams SET name = ?, updated_at = ? WHERE id = ?').run(name.trim(), now, team.id);
   }
+  if (leaderEmail !== undefined) {
+    db.prepare('UPDATE teams SET leader_email = ?, updated_at = ? WHERE id = ?').run(leaderEmail.trim().toLowerCase(), now, team.id);
+  }
   if (members !== undefined) {
     db.prepare('UPDATE teams SET members_json = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(members), now, team.id);
-  }
-  if (resetPin) {
-    newPin = generatePin();
-    db.prepare('UPDATE teams SET pin_hash = ?, updated_at = ? WHERE id = ?').run(hashSecret(newPin), now, team.id);
   }
 
   recordAudit({
@@ -571,21 +1056,100 @@ adminRouter.put('/teams/:id', (req, res) => {
     actorName: req.staffAuth!.displayName,
     action: 'TEAM_UPDATE',
     targetTeamId: team.id,
-    afterState: { name, resetPin: Boolean(resetPin) },
+    afterState: { name, leaderEmail },
   });
 
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(team.event_id));
-  res.json({ ok: true, newPin });
+  broadcastEventStateUpdate(team.event_id);
+  res.json({ ok: true });
+});
+
+// Update single team's Round 1 Riddle Set assignment (frozen once event starts)
+adminRouter.put('/teams/:id/unlock-set', (req, res) => {
+  const { setNumber } = req.body as { setNumber?: number };
+  if (setNumber !== 1 && setNumber !== 2 && setNumber !== 3) {
+    res.status(400).json({ error: 'setNumber must be 1, 2, or 3.' });
+    return;
+  }
+  const event = resolveAdminEvent(req);
+  if (event.status === 'RUNNING' || event.config_frozen === 1 || event.started_at) {
+    res.status(409).json({
+      error: 'Round 1 riddle set assignments are frozen once the event starts.',
+      code: 'SET_ASSIGNMENT_FROZEN',
+    });
+    return;
+  }
+  const team = db.prepare('SELECT id, name, unlock_set_number FROM teams WHERE id = ? AND event_id = ?').get(req.params.id, event.id) as
+    | { id: string; name: string; unlock_set_number: number }
+    | undefined;
+  if (!team) {
+    res.status(404).json({ error: 'Team not found' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare('UPDATE teams SET unlock_set_number = ?, updated_at = ? WHERE id = ?').run(setNumber, now, team.id);
+  recordAudit({
+    eventId: event.id,
+    actorId: req.staffAuth!.staffId,
+    actorRole: req.staffAuth!.role,
+    actorName: req.staffAuth!.displayName,
+    action: 'TEAM_UNLOCK_SET_CHANGE',
+    targetTeamId: team.id,
+    beforeState: { unlockSetNumber: team.unlock_set_number },
+    afterState: { unlockSetNumber: setNumber },
+  });
+  realtime.sendToTeam(team.id, 'team:state', getTeamSanitizedState(team.id));
+  broadcastEventStateUpdate(event.id);
+  res.json({ ok: true, unlockSetNumber: setNumber });
+});
+
+// Rebalance all teams evenly across Sets 1, 2, 3 randomly (frozen after Round 1 starts)
+adminRouter.post('/teams/rebalance-sets', (req, res) => {
+  const event = resolveAdminEvent(req);
+  if (event.status === 'RUNNING' || event.config_frozen === 1 || event.started_at) {
+    res.status(409).json({
+      error: 'Round 1 riddle set assignments are frozen once the event starts.',
+      code: 'SET_ASSIGNMENT_FROZEN',
+    });
+    return;
+  }
+  const teams = db.prepare('SELECT id FROM teams WHERE event_id = ?').all(event.id) as Array<{ id: string }>;
+  // Fisher-Yates shuffle then assign 1, 2, 3 round-robin for exact balance (e.g. 10/10/10 for 30 teams)
+  const shuffled = [...teams];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+  const now = new Date().toISOString();
+  const counts = { set1: 0, set2: 0, set3: 0 };
+  withTransaction(() => {
+    shuffled.forEach((t, idx) => {
+      const setNum = (idx % 3) + 1;
+      if (setNum === 1) counts.set1++;
+      else if (setNum === 2) counts.set2++;
+      else counts.set3++;
+      db.prepare('UPDATE teams SET unlock_set_number = ?, updated_at = ? WHERE id = ?').run(setNum, now, t.id);
+    });
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'REBALANCE_UNLOCK_SETS',
+      afterState: counts,
+    });
+  });
+  broadcastEveryTeamAndLeaderboard(event.id);
+  res.json({ ok: true, distribution: counts });
 });
 
 adminRouter.delete('/teams/:id', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   if (event.status === 'RUNNING' || event.status === 'PAUSED') {
     res.status(409).json({ error: 'Cannot delete teams while event is live. Eliminate or reset instead.' });
     return;
   }
   db.prepare('DELETE FROM teams WHERE id = ? AND event_id = ?').run(req.params.id, event.id);
-  realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(event.id));
+  broadcastEventStateUpdate(event.id);
   res.json({ ok: true });
 });
 
@@ -628,10 +1192,10 @@ adminRouter.get('/teams/:id', (req, res) => {
 
   const volunteerHistory = db
     .prepare(`
-      SELECT va.*, t.code as taskCode, t.title as taskTitle, su.display_name as volunteerName, st.name as stationName
+      SELECT va.*, t.code as taskCode, t.title as taskTitle, COALESCE(su.display_name, va.volunteer_name_snapshot, 'Station Volunteer') as volunteerName, st.name as stationName
       FROM volunteer_approvals va
       JOIN tasks t ON t.id = va.task_id
-      JOIN staff_users su ON su.id = va.volunteer_id
+      LEFT JOIN staff_users su ON su.id = va.volunteer_id
       LEFT JOIN stations st ON st.id = va.station_id
       WHERE va.team_id = ?
       ORDER BY va.created_at DESC
@@ -669,12 +1233,13 @@ adminRouter.get('/teams/:id', (req, res) => {
     snapshots,
     activity,
     feedback,
+    disciplinaryHistory: getTeamDisciplinaryHistory(teamId),
   });
 });
 
 // E. Checkpoint Management
-adminRouter.get('/checkpoint/preview', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/checkpoint/preview', (req, res) => {
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   const rankings = computeCheckpointRankings(event.id);
   const savedCheckpoint = db.prepare('SELECT * FROM checkpoints WHERE event_id = ? ORDER BY finalized_at DESC LIMIT 1').get(event.id);
@@ -691,7 +1256,7 @@ adminRouter.get('/checkpoint/preview', (_req, res) => {
 
 adminRouter.put('/checkpoint/deadline', (req, res) => {
   const { deadlineIso } = req.body as { deadlineIso?: string };
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   if (event.checkpoint_status === 'FINALIZED') {
     res.status(409).json({ error: 'Checkpoint is already finalized.' });
     return;
@@ -715,11 +1280,11 @@ adminRouter.put('/checkpoint/deadline', (req, res) => {
 
 adminRouter.post('/checkpoint/finalize', (req, res) => {
   const { eliminationCountOverride, reason } = req.body as { eliminationCountOverride?: number; reason?: string };
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
 
   const result = withTransaction(() => {
-    const freshEvent = getPrimaryEvent();
+    const freshEvent = getEventById(event.id);
     if (freshEvent.checkpoint_status === 'FINALIZED') {
       return {
         status: 409,
@@ -800,15 +1365,124 @@ adminRouter.post('/checkpoint/finalize', (req, res) => {
   res.status(result.status).json(result.body);
 });
 
+// Checkpoint 2 — Second Elimination
+adminRouter.get('/checkpoint2/preview', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const settings = getEventSettings(event.id);
+  const rankings = computeCheckpoint2Rankings(event.id);
+  const savedCheckpoint2 = db
+    .prepare('SELECT * FROM checkpoints WHERE event_id = ? AND checkpoint_number = 2 ORDER BY finalized_at DESC LIMIT 1')
+    .get(event.id);
+
+  res.json({
+    checkpoint2Status: event.checkpoint2_status,
+    policy: settings.gameplay.checkpoint2,
+    rankings,
+    savedCheckpoint2,
+  });
+});
+
+adminRouter.post('/checkpoint2/finalize', (req, res) => {
+  const { eliminationCountOverride, reason } = req.body as { eliminationCountOverride?: number; reason?: string };
+  const event = resolveAdminEvent(req);
+  const settings = getEventSettings(event.id);
+  const cp2 = settings.gameplay.checkpoint2;
+
+  if (!cp2.enabled) {
+    res.status(409).json({ error: 'Checkpoint 2 is currently disabled in Event Settings.', code: 'CHECKPOINT2_DISABLED' });
+    return;
+  }
+  if (!cp2.approvedByOrganizer) {
+    res.status(409).json({
+      error: 'Checkpoint 2 ranking & elimination policy must be approved by the organizer in Settings before finalizing.',
+      code: 'POLICY_NOT_APPROVED',
+    });
+    return;
+  }
+
+  const result = withTransaction(() => {
+    const freshEvent = getEventById(event.id);
+    if (freshEvent.checkpoint2_status === 'FINALIZED') {
+      return {
+        status: 409,
+        body: { error: 'Checkpoint 2 has already been finalized.', code: 'ALREADY_FINALIZED' },
+      };
+    }
+
+    const rankings = computeCheckpoint2Rankings(freshEvent.id);
+    const totalSurvivors = rankings.length;
+    const elimCount =
+      typeof eliminationCountOverride === 'number' && eliminationCountOverride >= 0
+        ? eliminationCountOverride
+        : cp2.eliminationCount;
+    const effectiveElim = Math.min(elimCount, Math.max(0, totalSurvivors - 1));
+    const cutoffIdx = totalSurvivors - effectiveElim;
+    const now = new Date().toISOString();
+
+    const snapshotEntries = rankings.map((entry, idx) => {
+      const eliminated = idx >= cutoffIdx;
+      const decision = eliminated ? 'ELIMINATED' : 'QUALIFIED';
+
+      if (eliminated) {
+        db.prepare(`
+          UPDATE teams
+          SET checkpoint2_rank = ?, checkpoint2_status = 'ELIMINATED', state = 'ELIMINATED', updated_at = ?
+          WHERE id = ?
+        `).run(entry.rank, now, entry.teamId);
+        recordActivity(freshEvent.id, entry.teamId, 'TEAM_ELIMINATED_CP2', `${entry.name} eliminated at Checkpoint 2 (Rank #${entry.rank})`);
+      } else {
+        const nextState: TeamState = entry.reached25 ? 'REVEAL_ACTIVE' : entry.state;
+        db.prepare(`
+          UPDATE teams
+          SET checkpoint2_rank = ?, checkpoint2_status = 'QUALIFIED', state = ?, updated_at = ?
+          WHERE id = ?
+        `).run(entry.rank, nextState, now, entry.teamId);
+        if (entry.reached25) {
+          recordActivity(freshEvent.id, entry.teamId, 'REVEAL_UNLOCKED', `${entry.name} qualified at Checkpoint 2 and unlocked Round 3 (Reveal)`);
+        }
+      }
+      return { ...entry, decision };
+    });
+
+    const cpId = randomId('cp2_');
+    db.prepare(`
+      INSERT INTO checkpoints (id, event_id, checkpoint_number, finalized_by, elimination_count, policy_json, snapshot_json, finalized_at)
+      VALUES (?, ?, 2, ?, ?, ?, ?, ?)
+    `).run(cpId, freshEvent.id, req.staffAuth!.staffId, effectiveElim, JSON.stringify(cp2), JSON.stringify(snapshotEntries), now);
+
+    db.prepare(`UPDATE events SET checkpoint2_status = 'FINALIZED', updated_at = ? WHERE id = ?`).run(now, freshEvent.id);
+
+    recordActivity(freshEvent.id, null, 'CHECKPOINT2_FINALIZED', `Checkpoint 2 finalized (${effectiveElim} eliminated, ${totalSurvivors - effectiveElim} advanced to Reveal)`);
+    recordAudit({
+      eventId: freshEvent.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: 'CHECKPOINT2_FINALIZE',
+      reason: reason || 'Checkpoint 2 elimination confirmed',
+      afterState: { checkpointId: cpId, eliminationCount: effectiveElim, policy: cp2 },
+    });
+
+    return { status: 200, body: { ok: true, checkpointId: cpId, snapshot: snapshotEntries } };
+  });
+
+  if (result.status === 200) {
+    broadcastEveryTeamAndLeaderboard(event.id);
+  }
+  res.status(result.status).json(result.body);
+});
+
 // F. Task & Unlock Question Management
-adminRouter.get('/unlock-questions', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/unlock-questions', (req, res) => {
+  const event = resolveAdminEvent(req);
   const rows = db
-    .prepare('SELECT * FROM unlock_questions WHERE event_id = ? ORDER BY question_order ASC')
+    .prepare('SELECT * FROM unlock_questions WHERE event_id = ? ORDER BY set_number ASC, question_order ASC')
     .all(event.id) as Array<Record<string, unknown>>;
   res.json({
     questions: rows.map((r) => ({
       ...r,
+      setNumber: (r.set_number as number) || 1,
+      hint: (r.hint as string | null) ?? null,
       acceptedAnswers: JSON.parse(r.accepted_answers_json as string),
       normalization: JSON.parse(r.normalization_json as string),
     })),
@@ -816,7 +1490,7 @@ adminRouter.get('/unlock-questions', (_req, res) => {
 });
 
 adminRouter.put('/unlock-questions/:id', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const { title, dossierTag, prompt, acceptedAnswers, codeCharacter, maxRetries, normalization, overrideFrozen, reason } = req.body as {
     title?: string;
     dossierTag?: string;
@@ -877,8 +1551,8 @@ adminRouter.put('/unlock-questions/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-adminRouter.get('/tasks', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/tasks', (req, res) => {
+  const event = resolveAdminEvent(req);
   const tasks = db
     .prepare(`
       SELECT t.*, s.name as station_name, s.code as station_code,
@@ -903,7 +1577,7 @@ adminRouter.get('/tasks', (_req, res) => {
 });
 
 adminRouter.post('/tasks', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const { code, category, title, prompt, codeSnippet, validationType, acceptedAnswers, options, normalization, sequentialOrder, cellIndex, stationId, maxRetries, pointsOverride, overrideFrozen, reason } = req.body as Record<string, unknown>;
 
   if (event.config_frozen === 1 && !overrideFrozen) {
@@ -951,7 +1625,7 @@ adminRouter.post('/tasks', (req, res) => {
 });
 
 adminRouter.put('/tasks/:id', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id) as {
     code: string;
     category: string;
@@ -1020,7 +1694,7 @@ adminRouter.put('/tasks/:id', (req, res) => {
 });
 
 adminRouter.delete('/tasks/:id', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   if (event.config_frozen === 1) {
     res.status(409).json({ error: 'Cannot delete tasks after event launch.' });
     return;
@@ -1035,8 +1709,8 @@ adminRouter.delete('/tasks/:id', (req, res) => {
 });
 
 // G. Poster & Fragment Management
-adminRouter.get('/fragments', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/fragments', (req, res) => {
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   const fragments = db
     .prepare(`
@@ -1051,8 +1725,8 @@ adminRouter.get('/fragments', (_req, res) => {
   res.json({ posterPath: settings.posterPath, fragments });
 });
 
-adminRouter.get('/poster/preview', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/poster/preview', (req, res) => {
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   if (!settings.posterPath) {
     res.status(404).json({ error: 'No poster uploaded' });
@@ -1114,7 +1788,7 @@ async function applyNewPosterBuffer(eventId: string, slug: string, buffer: Buffe
 }
 
 adminRouter.post('/poster/upload', upload.single('poster'), async (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   let buf: Buffer | null = req.file?.buffer || null;
   if (!buf && typeof (req.body as { dataUrl?: string })?.dataUrl === 'string') {
     const match = (req.body as { dataUrl: string }).dataUrl.match(/^data:image\/\w+;base64,(.+)$/);
@@ -1134,7 +1808,7 @@ adminRouter.post('/poster/upload', upload.single('poster'), async (req, res) => 
 });
 
 adminRouter.post('/poster/generate-default', async (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const buf = await generateDefaultPosterBuffer();
   const split = await applyNewPosterBuffer(event.id, event.slug, buf, req.staffAuth!);
   res.json({ ok: true, width: split.width, height: split.height, fragmentCount: 16 });
@@ -1148,7 +1822,7 @@ adminRouter.put('/fragments/assign', (req, res) => {
     res.status(400).json({ error: 'assignments array is required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
 
   const seenTasks = new Set<string>();
   let finalCount = 0;
@@ -1192,13 +1866,118 @@ adminRouter.put('/fragments/assign', (req, res) => {
 });
 
 // H. Stations & Volunteers Management
-adminRouter.get('/stations', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/stations', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const staffPoolEvent = getPrimaryEvent();
   const stations = db.prepare('SELECT * FROM stations WHERE event_id = ? ORDER BY code ASC').all(event.id);
   const staff = db
-    .prepare('SELECT id, username, display_name, role, assigned_station_id, active, created_at FROM staff_users WHERE event_id = ? ORDER BY role ASC, username ASC')
-    .all(event.id);
+    .prepare(`
+      SELECT su.id, su.username, su.display_name, su.role, su.assigned_station_id, su.active, su.deleted_at, su.created_at,
+             st.name as station_name, st.code as station_code,
+             (SELECT COUNT(*) FROM volunteer_approvals va WHERE va.volunteer_id = su.id AND va.decision = 'APPROVED') as total_approvals
+      FROM staff_users su
+      LEFT JOIN stations st ON st.id = su.assigned_station_id
+      WHERE su.event_id = ? AND su.deleted_at IS NULL
+      ORDER BY su.role ASC, su.display_name ASC
+    `)
+    .all(staffPoolEvent.id);
   res.json({ stations, staff });
+});
+
+adminRouter.post('/volunteers', (req, res) => {
+  const { displayName, assignedStationId } = req.body as {
+    displayName?: string;
+    assignedStationId?: string | null;
+  };
+  if (!displayName || !displayName.trim()) {
+    res.status(400).json({ error: 'Volunteer display name is required.' });
+    return;
+  }
+  const event = getPrimaryEvent();
+  const id = randomId('usr_');
+  const accessCode = generateVolunteerAccessCode();
+  const username = `vol_${randomId('').slice(0, 8)}`;
+  const now = new Date().toISOString();
+
+  db.prepare(`
+    INSERT INTO staff_users (id, event_id, username, display_name, role, password_hash, access_code_hmac, assigned_station_id, active, created_at)
+    VALUES (?, ?, ?, ?, 'STATION_VOLUNTEER', ?, ?, ?, 1, ?)
+  `).run(id, event.id, username, displayName.trim(), hashSecret(accessCode), hmacLookup(`staff_code:${accessCode}`), assignedStationId || null, now);
+
+  recordAudit({
+    eventId: event.id,
+    actorId: req.staffAuth!.staffId,
+    actorRole: req.staffAuth!.role,
+    actorName: req.staffAuth!.displayName,
+    action: 'VOLUNTEER_CREATED',
+    afterState: { id, displayName: displayName.trim(), assignedStationId },
+  });
+
+  res.status(201).json({ volunteer: { id, displayName: displayName.trim(), assignedStationId: assignedStationId || null, accessCode } });
+});
+
+adminRouter.post('/volunteers/:id/regenerate-code', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const vol = db.prepare("SELECT id, display_name FROM staff_users WHERE id = ? AND role = 'STATION_VOLUNTEER' AND deleted_at IS NULL").get(req.params.id) as
+    | { id: string; display_name: string }
+    | undefined;
+  if (!vol) {
+    res.status(404).json({ error: 'Volunteer not found' });
+    return;
+  }
+  const accessCode = generateVolunteerAccessCode();
+  db.prepare('UPDATE staff_users SET password_hash = ?, access_code_hmac = ?, active = 1 WHERE id = ?').run(
+    hashSecret(accessCode),
+    hmacLookup(`staff_code:${accessCode}`),
+    vol.id
+  );
+  recordAudit({
+    eventId: event.id,
+    actorId: req.staffAuth!.staffId,
+    actorRole: req.staffAuth!.role,
+    actorName: req.staffAuth!.displayName,
+    action: 'VOLUNTEER_CODE_REGENERATED',
+    afterState: { volunteerId: vol.id, displayName: vol.display_name },
+  });
+  res.json({ ok: true, accessCode });
+});
+
+adminRouter.delete('/volunteers/:id', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const vol = db.prepare("SELECT id, display_name FROM staff_users WHERE id = ? AND role = 'STATION_VOLUNTEER'").get(req.params.id) as
+    | { id: string; display_name: string }
+    | undefined;
+  if (!vol) {
+    res.status(404).json({ error: 'Volunteer not found' });
+    return;
+  }
+  const now = new Date().toISOString();
+  // Soft-delete revokes future login while preserving all historical volunteer_approvals and volunteer_scan_logs!
+  db.prepare('UPDATE staff_users SET active = 0, deleted_at = ?, access_code_hmac = NULL WHERE id = ?').run(now, vol.id);
+  recordAudit({
+    eventId: event.id,
+    actorId: req.staffAuth!.staffId,
+    actorRole: req.staffAuth!.role,
+    actorName: req.staffAuth!.displayName,
+    action: 'VOLUNTEER_DELETED_AUDIT_PRESERVED',
+    afterState: { volunteerId: vol.id, displayName: vol.display_name },
+  });
+  res.json({ ok: true });
+});
+
+adminRouter.get('/volunteers/scan-history', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const scans = db
+    .prepare(`
+      SELECT vsl.*, st.name as station_name, st.code as station_code
+      FROM volunteer_scan_logs vsl
+      LEFT JOIN stations st ON st.id = vsl.station_id
+      WHERE vsl.event_id = ?
+      ORDER BY vsl.created_at DESC
+      LIMIT 300
+    `)
+    .all(event.id);
+  res.json({ scans });
 });
 
 adminRouter.post('/stations', (req, res) => {
@@ -1212,7 +1991,7 @@ adminRouter.post('/stations', (req, res) => {
     res.status(400).json({ error: 'code, name, and locationLabel are required' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const id = randomId('stn_');
   db.prepare('INSERT INTO stations (id, event_id, code, name, location_label, description) VALUES (?, ?, ?, ?, ?, ?)').run(
     id,
@@ -1284,14 +2063,18 @@ adminRouter.put('/staff/:id', (req, res) => {
     db.prepare('UPDATE staff_users SET display_name = ? WHERE id = ?').run(displayName, req.params.id);
   }
   if (password) {
-    db.prepare('UPDATE staff_users SET password_hash = ? WHERE id = ?').run(hashSecret(password), req.params.id);
+    db.prepare('UPDATE staff_users SET password_hash = ?, access_code_hmac = ? WHERE id = ?').run(
+      hashSecret(password),
+      hmacLookup(`staff_code:${password}`),
+      req.params.id
+    );
   }
   res.json({ ok: true });
 });
 
 // I. Settings & Scoring
-adminRouter.get('/settings', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/settings', (req, res) => {
+  const event = resolveAdminEvent(req);
   res.json({
     event,
     settings: getEventSettings(event.id),
@@ -1300,7 +2083,7 @@ adminRouter.get('/settings', (_req, res) => {
 });
 
 adminRouter.put('/settings', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const current = getEventSettings(event.id);
   const body = req.body as Partial<{
     eventName: string;
@@ -1313,8 +2096,34 @@ adminRouter.put('/settings', (req, res) => {
     techWarzEnabled: boolean;
     techWarzConfig: typeof current.techWarzConfig;
     leaderboardVisible: boolean;
+    emergencyOverride: boolean;
     reason: string;
   }>;
+
+  let mergedGameplay = body.gameplay ? { ...current.gameplay, ...body.gameplay } : current.gameplay;
+  if (mergedGameplay.penalties) {
+    mergedGameplay = {
+      ...mergedGameplay,
+      penalties: {
+        ...current.gameplay.penalties,
+        ...mergedGameplay.penalties,
+        tabSwitchPenaltyPoints: Math.max(0, Number(mergedGameplay.penalties.tabSwitchPenaltyPoints ?? current.gameplay.penalties.tabSwitchPenaltyPoints)),
+        questionRetryPenaltyPoints: Math.max(0, Number(mergedGameplay.penalties.questionRetryPenaltyPoints ?? current.gameplay.penalties.questionRetryPenaltyPoints)),
+        maxTabWarnings: 3,
+      },
+    };
+  }
+
+  const penaltiesChanged =
+    body.gameplay?.penalties !== undefined &&
+    JSON.stringify(mergedGameplay.penalties) !== JSON.stringify(current.gameplay.penalties);
+  if (penaltiesChanged && (event.status === 'RUNNING' || event.status === 'PAUSED') && !body.emergencyOverride) {
+    res.status(409).json({
+      error: 'Penalty deduction rules are locked once the event starts. Enable emergency override with a reason if you must change them live.',
+      code: 'PENALTY_RULES_LOCKED',
+    });
+    return;
+  }
 
   const now = new Date().toISOString();
   withTransaction(() => {
@@ -1338,7 +2147,7 @@ adminRouter.put('/settings', (req, res) => {
     `).run(
       JSON.stringify(body.branding ?? current.branding),
       JSON.stringify(body.timers ?? current.timers),
-      JSON.stringify(body.gameplay ?? current.gameplay),
+      JSON.stringify(mergedGameplay),
       JSON.stringify(body.feedback ?? current.feedback),
       body.scoringMode ?? current.scoringMode,
       JSON.stringify(body.scoringRules ?? current.scoringRules),
@@ -1376,7 +2185,7 @@ adminRouter.post('/scoring/adjust', (req, res) => {
     return;
   }
 
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const team = db.prepare('SELECT id, name FROM teams WHERE id = ?').get(teamId) as { id: string; name: string } | undefined;
   if (!team) {
     res.status(404).json({ error: 'Team not found' });
@@ -1412,8 +2221,8 @@ adminRouter.post('/scoring/adjust', (req, res) => {
 });
 
 // Tech Warz Optional Finale Module
-adminRouter.get('/tech-warz', (_req, res) => {
-  const event = getPrimaryEvent();
+adminRouter.get('/tech-warz', (req, res) => {
+  const event = resolveAdminEvent(req);
   const settings = getEventSettings(event.id);
   const scores = db
     .prepare(`
@@ -1456,7 +2265,7 @@ adminRouter.post('/tech-warz/score', (req, res) => {
     res.status(400).json({ error: 'teamId, stage, numeric score, and judgeName are required.' });
     return;
   }
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const id = randomId('tw_');
   db.prepare(`
     INSERT INTO tech_warz_scores (id, event_id, team_id, stage, score, max_score, judge_name, notes, created_at)
@@ -1478,7 +2287,7 @@ adminRouter.post('/tech-warz/score', (req, res) => {
 
 // Activity & Audit Logs + CSV Exports
 adminRouter.get('/activity', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const teamId = typeof req.query.teamId === 'string' ? req.query.teamId : '';
   const eventType = typeof req.query.eventType === 'string' ? req.query.eventType : '';
 
@@ -1503,7 +2312,7 @@ adminRouter.get('/activity', (req, res) => {
 });
 
 adminRouter.get('/audit', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const teamId = typeof req.query.teamId === 'string' ? req.query.teamId : '';
   let sql = `
     SELECT al.*, t.name as targetTeamName, t.team_code as targetTeamCode
@@ -1532,15 +2341,37 @@ function toCsv(headers: string[], rows: Array<Array<unknown>>): string {
 }
 
 adminRouter.get('/export/:type', (req, res) => {
-  const event = getPrimaryEvent();
+  const event = resolveAdminEvent(req);
   const type = req.params.type;
   let csv = '';
 
   if (type === 'teams') {
     const lb = getPublicLeaderboard(event.id);
+    const metaById = new Map(
+      (db.prepare('SELECT id, team_code, leader_email FROM teams WHERE event_id = ?').all(event.id) as Array<{ id: string; team_code: string; leader_email: string | null }>)
+        .map((r) => [r.id, r])
+    );
     csv = toCsv(
-      ['Rank', 'TeamCode', 'TeamName', 'State', 'TasksCompleted', 'TechCompleted', 'FunCompleted', 'Points', 'Qualification', 'Winner', 'FinishedAt'],
-      lb.teams.map((t) => [t.rank, t.teamCode, t.teamName, t.state, t.tasksCompleted, t.techCompleted, t.funCompleted, t.points, t.qualificationStatus, t.isWinner ? 'YES' : 'NO', t.finishedAt || ''])
+      ['Rank', 'TeamCode', 'TeamName', 'LeaderEmail', 'State', 'TasksCompleted', 'TechCompleted', 'FunCompleted', 'Fragments', 'Points', 'CP1Qualification', 'CP2Qualification', 'Winner', 'FinishedAt'],
+      lb.teams.map((t) => {
+        const meta = metaById.get(t.teamId);
+        return [
+          t.rank,
+          meta?.team_code || '',
+          t.teamName,
+          meta?.leader_email || '',
+          t.state,
+          t.tasksCompleted,
+          t.techCompleted,
+          t.funCompleted,
+          t.fragmentsCount,
+          t.points,
+          t.qualificationStatus,
+          t.checkpoint2Status,
+          t.isWinner ? 'YES' : 'NO',
+          t.finishedAt || '',
+        ];
+      })
     );
   } else if (type === 'completions') {
     const rows = db
@@ -1623,4 +2454,142 @@ adminRouter.get('/export/:type', (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="fullhouse-${type}.csv"`);
   res.send(csv);
+});
+
+// Common Team Access Code Configuration & Rotation (Live or Demo event)
+adminRouter.get('/access-code', (req, res) => {
+  const event = resolveAdminEvent(req);
+  const decrypted = decryptServerSecret(event.common_access_code_encrypted);
+  const history = db
+    .prepare(`
+      SELECT eac.id, eac.version_number as version, eac.is_active as isActive,
+             COALESCE(su.display_name, 'System Seed') as createdByName,
+             eac.reason as rotationReason, eac.emergency_override as emergencyOverride, eac.created_at as createdAt
+      FROM event_access_codes eac
+      LEFT JOIN staff_users su ON su.id = eac.created_by
+      WHERE eac.event_id = ?
+      ORDER BY eac.version_number DESC
+      LIMIT 15
+    `)
+    .all(event.id) as Array<{
+    id: string;
+    version: number;
+    isActive: number;
+    createdByName: string | null;
+    rotationReason: string | null;
+    emergencyOverride: number;
+    createdAt: string;
+  }>;
+
+  res.json({
+    eventId: event.id,
+    isDemo: event.is_demo === 1,
+    configured: Boolean(event.common_access_code_hash),
+    accessCode: decrypted,
+    version: event.common_access_code_version || 1,
+    lockedForLiveEvent: event.status === 'RUNNING' || event.status === 'PAUSED',
+    eventStatus: event.status,
+    updatedAt: event.common_access_code_updated_at,
+    history: history.map((h) => ({
+      ...h,
+      isActive: h.isActive === 1,
+      emergencyOverride: h.emergencyOverride === 1,
+    })),
+  });
+});
+
+adminRouter.put('/access-code', (req, res) => {
+  const { newCode, rotate, emergencyOverride, reason } = req.body as {
+    newCode?: string;
+    rotate?: boolean;
+    emergencyOverride?: boolean;
+    reason?: string;
+  };
+  const event = resolveAdminEvent(req);
+  const isEventStarted = event.status === 'RUNNING' || event.status === 'PAUSED';
+  if (isEventStarted && !emergencyOverride) {
+    res.status(409).json({
+      error: 'Ordinary access code regeneration is locked after the event has started. Use an audited emergency override to rotate mid-event.',
+      code: 'ACCESS_CODE_LOCKED',
+    });
+    return;
+  }
+  if (emergencyOverride && (!reason || !reason.trim())) {
+    res.status(400).json({ error: 'An explicit audit reason is required for post-start emergency code rotation.' });
+    return;
+  }
+
+  let cleanCode = '';
+  if (rotate) {
+    cleanCode = generateFourDigitCommonCode();
+  } else {
+    cleanCode = (newCode || '').trim();
+    if (!/^\d{4}$/.test(cleanCode)) {
+      res.status(400).json({ error: 'Common Team Access Code must be exactly 4 numeric digits (0000–9999).' });
+      return;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const nextVersion = (event.common_access_code_version || 0) + 1;
+  const codeHash = hashSecret(cleanCode);
+  const codeEncrypted = encryptServerSecret(cleanCode);
+
+  withTransaction(() => {
+    db.prepare(`
+      UPDATE events
+      SET common_access_code_hash = ?,
+          common_access_code_encrypted = ?,
+          common_access_code_version = ?,
+          common_access_code_updated_at = ?,
+          updated_at = ?
+      WHERE id = ?
+    `).run(codeHash, codeEncrypted, nextVersion, now, now, event.id);
+
+    db.prepare('UPDATE event_access_codes SET is_active = 0 WHERE event_id = ?').run(event.id);
+    db.prepare(`
+      INSERT INTO event_access_codes (
+        id, event_id, version_number, code_hash, code_ciphertext, is_active,
+        created_by, reason, emergency_override, created_at
+      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+    `).run(
+      randomId('eac_'),
+      event.id,
+      nextVersion,
+      codeHash,
+      codeEncrypted,
+      req.staffAuth!.staffId,
+      reason?.trim() || (rotate ? 'Pre-event 4-digit access code generated' : 'Pre-event 4-digit access code updated'),
+      emergencyOverride ? 1 : 0,
+      now
+    );
+
+    recordAudit({
+      eventId: event.id,
+      actorId: req.staffAuth!.staffId,
+      actorRole: req.staffAuth!.role,
+      actorName: req.staffAuth!.displayName,
+      action: emergencyOverride
+        ? 'COMMON_ACCESS_CODE_EMERGENCY_OVERRIDE'
+        : rotate
+          ? 'COMMON_ACCESS_CODE_ROTATED'
+          : 'COMMON_ACCESS_CODE_UPDATED',
+      reason: reason?.trim() || 'Updated 4-digit common team access code',
+      afterState: {
+        version: nextVersion,
+        isDemo: event.is_demo === 1,
+        emergencyOverride: Boolean(emergencyOverride),
+        updatedAt: now,
+      },
+    });
+  });
+
+  res.json({
+    ok: true,
+    accessCode: cleanCode,
+    version: nextVersion,
+    isDemo: event.is_demo === 1,
+    lockedForLiveEvent: isEventStarted,
+    updatedAt: now,
+  });
 });

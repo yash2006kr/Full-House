@@ -58,21 +58,22 @@ after(async () => {
   }
 });
 
-test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Exports', async () => {
-  const adminRes = await api<{ token: string }>('/api/auth/staff', {
+test('Pause/Resume, Points Recalculation, Checkpoint 2 Policy Gate, Volunteer Audit Delete, Level 5 Reset & Exports', async () => {
+  const adminRes = await api<{ token: string }>('/api/auth/admin', {
     method: 'POST',
-    body: { username: config.defaultSuperAdminUser, password: config.defaultSuperAdminPass },
+    body: { accessCode: config.defaultSuperAdminAccessCode },
   });
+  assert.equal(adminRes.status, 200);
   const adminToken = adminRes.data.token;
 
-  // Create 2 teams with override enabled for <6 teams
+  // Enable POINTS_BASED & Checkpoint 2 WITHOUT organizer approval first
   await api('/api/admin/settings', {
     method: 'PUT',
     token: adminToken,
     body: {
       scoringMode: 'POINTS_BASED',
       gameplay: {
-        eliminationCount: 5,
+        eliminationCount: 0,
         minTeamsForDefaultElimination: 6,
         allowEliminationOverride: true,
         allowFragmentRotation: false,
@@ -80,39 +81,64 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
         stopSubmissionsAfterWinner: true,
         sequentialTechnicalCount: 10,
         sameFragmentMappingAllTeams: true,
+        checkpoint2: {
+          enabled: true,
+          triggerMode: 'ADMIN_CUTOFF',
+          rankingRule: 'POINTS',
+          eliminationCount: 1,
+          approvedByOrganizer: false,
+        },
       },
     },
   });
 
-  const t1 = await api<{ team: { id: string; teamCode: string; pin: string } }>('/api/admin/teams', {
+  // Create 2 teams with leaderEmail
+  const t1 = await api<{ team: { id: string; teamCode: string; leaderEmail: string } }>('/api/admin/teams', {
     method: 'POST',
     token: adminToken,
-    body: { name: 'Alpha Squad' },
+    body: { name: 'Alpha Squad', leaderEmail: 'alpha@dbit.edu' },
   });
-  const t2 = await api<{ team: { id: string; teamCode: string; pin: string } }>('/api/admin/teams', {
+  const t2 = await api<{ team: { id: string; teamCode: string; leaderEmail: string } }>('/api/admin/teams', {
     method: 'POST',
     token: adminToken,
-    body: { name: 'Beta Squad' },
+    body: { name: 'Beta Squad', leaderEmail: 'beta@dbit.edu' },
   });
 
-  await api('/api/admin/event/start', { method: 'POST', token: adminToken });
+  const startRes = await api('/api/admin/event/start', {
+    method: 'POST',
+    token: adminToken,
+    body: { forceOverride: true },
+  });
+  assert.equal(startRes.status, 200);
 
   const login1 = await api<{ token: string }>('/api/auth/team', {
     method: 'POST',
-    body: { teamCode: t1.data.team.teamCode, pin: t1.data.team.pin },
+    body: { leaderEmail: t1.data.team.leaderEmail, accessCode: config.defaultCommonTeamAccessCode },
   });
   const login2 = await api<{ token: string }>('/api/auth/team', {
     method: 'POST',
-    body: { teamCode: t2.data.team.teamCode, pin: t2.data.team.pin },
+    body: { leaderEmail: t2.data.team.leaderEmail, accessCode: config.defaultCommonTeamAccessCode },
   });
 
-  const st1 = await api<{ round1: { dossiers: Array<{ id: string }> } }>('/api/team/state', { token: login1.data.token });
+  const answersBySet: Record<number, string[]> = {
+    1: ['FIRE', 'ICE', 'SPONGE', 'H', '9'],
+    2: ['BOTTLE', 'EGG', 'APPLE', 'R', '2'],
+    3: ['KEYBOARD', 'INK', 'TREE', 'E', '5'],
+  };
+  const st1 = await api<{ team: { unlockSetNumber: number }; round1: { dossiers: Array<{ id: string }> } }>('/api/team/state', {
+    token: login1.data.token,
+  });
+  const st2 = await api<{ team: { unlockSetNumber: number }; round1: { dossiers: Array<{ id: string }> } }>('/api/team/state', {
+    token: login2.data.token,
+  });
+  const ans1 = answersBySet[st1.data.team.unlockSetNumber];
+  const ans2 = answersBySet[st2.data.team.unlockSetNumber];
 
   // Team 1 solves 1 dossier -> gets 10 pts
   const r1Ans = await api<{ correct: boolean; state: { team: { points: number } } }>('/api/unlock/answer', {
     method: 'POST',
     token: login1.data.token,
-    body: { questionId: st1.data.round1.dossiers[0].id, answer: 'BYTE', idempotencyKey: 'idem-1' },
+    body: { questionId: st1.data.round1.dossiers[0].id, answer: ans1[0], idempotencyKey: 'idem-1' },
   });
   assert.equal(r1Ans.data.correct, true);
   assert.equal(r1Ans.data.state.team.points, 10);
@@ -121,12 +147,12 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
   await api('/api/unlock/answer', {
     method: 'POST',
     token: login2.data.token,
-    body: { questionId: st1.data.round1.dossiers[0].id, answer: 'BYTE' },
+    body: { questionId: st2.data.round1.dossiers[0].id, answer: ans2[0] },
   });
   await api('/api/unlock/answer', {
     method: 'POST',
     token: login2.data.token,
-    body: { questionId: st1.data.round1.dossiers[1].id, answer: '10' },
+    body: { questionId: st2.data.round1.dossiers[1].id, answer: ans2[1] },
   });
 
   // Pause blocks submissions
@@ -134,7 +160,7 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
   const pausedAttempt = await api('/api/unlock/answer', {
     method: 'POST',
     token: login1.data.token,
-    body: { questionId: st1.data.round1.dossiers[1].id, answer: '10' },
+    body: { questionId: st1.data.round1.dossiers[1].id, answer: ans1[1] },
   });
   assert.equal(pausedAttempt.status, 409);
 
@@ -156,6 +182,51 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
   assert.equal(lbT1.points, 25);
   assert.equal(lbT2.points, 50);
 
+  // Checkpoint 2 must reject finalization if approvedByOrganizer === false
+  const blockedCp2 = await api<{ code: string }>('/api/admin/checkpoint2/finalize', {
+    method: 'POST',
+    token: adminToken,
+    body: {},
+  });
+  assert.equal(blockedCp2.status, 409);
+  assert.equal(blockedCp2.data.code, 'POLICY_NOT_APPROVED');
+
+  // Approve Checkpoint 2 policy and finalize -> bottom scoring team (Alpha Squad) eliminated
+  await api('/api/admin/settings', {
+    method: 'PUT',
+    token: adminToken,
+    body: {
+      gameplay: {
+        eliminationCount: 0,
+        minTeamsForDefaultElimination: 6,
+        allowEliminationOverride: true,
+        allowFragmentRotation: false,
+        allowPuzzleHints: false,
+        stopSubmissionsAfterWinner: true,
+        sequentialTechnicalCount: 10,
+        sameFragmentMappingAllTeams: true,
+        checkpoint2: {
+          enabled: true,
+          triggerMode: 'ADMIN_CUTOFF',
+          rankingRule: 'POINTS',
+          eliminationCount: 1,
+          approvedByOrganizer: true,
+        },
+      },
+    },
+  });
+
+  const cp2Fin = await api<{ ok: boolean }>('/api/admin/checkpoint2/finalize', {
+    method: 'POST',
+    token: adminToken,
+    body: { reason: 'CP2 policy approved' },
+  });
+  assert.equal(cp2Fin.status, 200);
+
+  const st1Cp2 = await api<{ team: { state: string; checkpoint2Status: string } }>('/api/team/state', { token: login1.data.token });
+  assert.equal(st1Cp2.data.team.state, 'ELIMINATED');
+  assert.equal(st1Cp2.data.team.checkpoint2Status, 'ELIMINATED');
+
   // Level 5 reset on Team 1 does NOT touch Team 2
   const resetRes = await api(`/api/admin/recovery/${t1.data.team.id}/full-reset`, {
     method: 'POST',
@@ -172,6 +243,42 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
   assert.equal(st1AfterReset.data.round1.dossiers.every((d) => !d.solved), true);
   assert.equal(st2AfterReset.data.team.points, 50);
 
+  // Create volunteer -> regenerate code -> soft-delete preserves scan logs
+  const volCreate = await api<{ volunteer: { id: string; accessCode: string } }>('/api/admin/volunteers', {
+    method: 'POST',
+    token: adminToken,
+    body: { displayName: 'Temp Volunteer', assignedStationId: null },
+  });
+  assert.equal(volCreate.status, 201);
+  const vLogin1 = await api<{ token: string }>('/api/auth/volunteer', {
+    method: 'POST',
+    body: { accessCode: volCreate.data.volunteer.accessCode },
+  });
+  assert.equal(vLogin1.status, 200);
+
+  await api('/api/volunteer/scan', {
+    method: 'POST',
+    token: vLogin1.data.token,
+    body: { qrToken: 'bad-token' },
+  });
+
+  await api(`/api/admin/volunteers/${volCreate.data.volunteer.id}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+
+  // Deleted volunteer code can no longer sign in, yet scan history preserves log
+  const vLoginAfterDelete = await api('/api/auth/volunteer', {
+    method: 'POST',
+    body: { accessCode: volCreate.data.volunteer.accessCode },
+  });
+  assert.equal(vLoginAfterDelete.status, 401);
+
+  const adminScanHist = await api<{ scans: Array<{ volunteer_id: string }> }>('/api/admin/volunteers/scan-history', {
+    token: adminToken,
+  });
+  assert.ok(adminScanHist.data.scans.some((s) => s.volunteer_id === volCreate.data.volunteer.id));
+
   // Poster splitting verification
   const buf = await generateDefaultPosterBuffer();
   const split = await splitPosterIntoFragments(buf, 'test-slug');
@@ -183,6 +290,6 @@ test('Pause/Resume, Points Recalculation, Level 5 Reset, Poster Split & CSV Expo
   // CSV Export verification
   const csvTeams = await api<string>('/api/admin/export/teams', { token: adminToken });
   assert.equal(csvTeams.status, 200);
-  assert.ok(csvTeams.raw.includes('TeamCode,TeamName'));
+  assert.ok(csvTeams.raw.includes('TeamCode,TeamName,LeaderEmail'));
   assert.ok(csvTeams.raw.includes('Alpha Squad'));
 });

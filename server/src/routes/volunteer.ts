@@ -1,14 +1,17 @@
 import { Router } from 'express';
 import { db, withTransaction } from '../db.js';
-import { randomId, requireStaffAuth } from '../security.js';
+import { randomId, rateLimitMiddleware, requireStaffAuth, verifyToken } from '../security.js';
 import {
+  broadcastEventStateUpdate,
   evaluateTeamTaskStates,
+  getDemoEvent,
+  getEventById,
   getEventSettings,
   getPrimaryEvent,
-  getPublicLeaderboard,
   getTeamSanitizedState,
   processTaskCompletionSideEffects,
   recordActivity,
+  touchTeamActivity,
 } from '../engine.js';
 import { realtime } from '../realtime.js';
 
@@ -16,282 +19,402 @@ export const volunteerRouter = Router();
 
 volunteerRouter.use(requireStaffAuth(['STATION_VOLUNTEER', 'EVENT_ADMIN', 'SUPER_ADMIN']));
 
-// List stations & tasks assigned to each station (plus volunteer's default station)
-volunteerRouter.get('/stations', (req, res) => {
-  const event = getPrimaryEvent();
-  const stations = db.prepare('SELECT * FROM stations WHERE event_id = ? ORDER BY code ASC').all(event.id) as Array<{
-    id: string;
-    code: string;
-    name: string;
-    location_label: string;
-    description: string;
-  }>;
+function logScanAttempt(params: {
+  eventId: string;
+  volunteerId: string;
+  volunteerName: string;
+  stationId: string | null;
+  teamId?: string | null;
+  teamName?: string | null;
+  taskId?: string | null;
+  taskCode?: string | null;
+  taskTitle?: string | null;
+  outcome: string;
+  message: string;
+}) {
+  db.prepare(`
+    INSERT INTO volunteer_scan_logs (
+      id, event_id, volunteer_id, volunteer_name, station_id,
+      team_id, team_name, task_id, task_code, task_title, outcome, message, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    randomId('vscan_'),
+    params.eventId,
+    params.volunteerId,
+    params.volunteerName,
+    params.stationId,
+    params.teamId ?? null,
+    params.teamName ?? null,
+    params.taskId ?? null,
+    params.taskCode ?? null,
+    params.taskTitle ?? null,
+    params.outcome,
+    params.message,
+    new Date().toISOString()
+  );
+}
 
-  const tasks = db
-    .prepare("SELECT id, code, title, prompt, station_id FROM tasks WHERE event_id = ? AND validation_type = 'PHYSICAL' ORDER BY code ASC")
-    .all(event.id) as Array<{ id: string; code: string; title: string; prompt: string; station_id: string | null }>;
+// Volunteer station metadata (does NOT expose team lists or manual selection controls)
+volunteerRouter.get('/me', (req, res) => {
+  const station = req.staffAuth!.assignedStationId
+    ? (db
+        .prepare('SELECT id, code, name, location_label as locationLabel FROM stations WHERE id = ?')
+        .get(req.staffAuth!.assignedStationId) as { id: string; code: string; name: string; locationLabel: string } | undefined)
+    : null;
 
   res.json({
-    assignedStationId: req.staffAuth!.assignedStationId,
-    role: req.staffAuth!.role,
-    stations: stations.map((s) => ({
-      ...s,
-      tasks: tasks.filter((t) => t.station_id === s.id),
-    })),
+    volunteer: {
+      id: req.staffAuth!.staffId,
+      displayName: req.staffAuth!.displayName,
+      role: req.staffAuth!.role,
+      station,
+    },
   });
 });
 
-// Search teams by code or name (for QR scan or manual lookup)
-volunteerRouter.get('/teams/search', (req, res) => {
-  const q = String(req.query.q || '').trim();
-  const event = getPrimaryEvent();
-  const teams = q
-    ? (db
-        .prepare(`
-          SELECT id, team_code as teamCode, name, state, qualification_status as qualificationStatus
-          FROM teams
-          WHERE event_id = ? AND (UPPER(team_code) LIKE UPPER(?) OR UPPER(name) LIKE UPPER(?))
-          ORDER BY name ASC
-          LIMIT 25
-        `)
-        .all(event.id, `%${q}%`, `%${q}%`) as Array<Record<string, unknown>>)
-    : (db
-        .prepare(`
-          SELECT id, team_code as teamCode, name, state, qualification_status as qualificationStatus
-          FROM teams
-          WHERE event_id = ?
-          ORDER BY name ASC
-          LIMIT 50
-        `)
-        .all(event.id) as Array<Record<string, unknown>>);
+// QR-ONLY AUTOMATIC VERIFICATION
+// Accepts ONLY { qrToken } decoded from the team's physical task QR code.
+volunteerRouter.post('/scan', rateLimitMiddleware(60, 60_000, 'vol-scan'), (req, res) => {
+  const { qrToken } = req.body as { qrToken?: string };
+  const liveEvent = getPrimaryEvent();
+  const staff = req.staffAuth!;
 
-  res.json({ teams });
-});
-
-// Inspect eligible physical tasks for a specific team (filtered to station if provided)
-volunteerRouter.get('/team/:teamId/eligible', (req, res) => {
-  const event = getPrimaryEvent();
-  const stationId = typeof req.query.stationId === 'string' ? req.query.stationId : req.staffAuth!.assignedStationId;
-  const team = db
-    .prepare('SELECT id, team_code as teamCode, name, state, qualification_status as qualificationStatus FROM teams WHERE id = ? OR UPPER(team_code) = UPPER(?)')
-    .get(req.params.teamId, req.params.teamId) as
-    | { id: string; teamCode: string; name: string; state: string; qualificationStatus: string }
-    | undefined;
-
-  if (!team) {
-    res.status(404).json({ error: 'Team not found', code: 'NOT_FOUND' });
+  if (!qrToken || typeof qrToken !== 'string') {
+    logScanAttempt({
+      eventId: liveEvent.id,
+      volunteerId: staff.staffId,
+      volunteerName: staff.displayName,
+      stationId: staff.assignedStationId,
+      outcome: 'INVALID_QR',
+      message: 'Empty or unreadable QR payload.',
+    });
+    res.status(400).json({ outcome: 'INVALID_QR', error: 'Invalid QR code.' });
     return;
   }
 
-  // Enforce station lock for Station Volunteers
-  if (req.staffAuth!.role === 'STATION_VOLUNTEER' && req.staffAuth!.assignedStationId && stationId && stationId !== req.staffAuth!.assignedStationId) {
-    res.status(403).json({ error: 'Volunteers may only inspect their assigned station.', code: 'FORBIDDEN_STATION' });
-    return;
-  }
-
-  const allTasks = evaluateTeamTaskStates(event.id, team.id);
-  const physicalTasks = allTasks.filter((t) => t.validationType === 'PHYSICAL');
-
-  // Also get raw task metadata for tasks assigned to this station so volunteer sees which are locked vs eligible
-  const rawStationTasks = stationId
-    ? (db
-        .prepare("SELECT id, code, title, prompt, station_id FROM tasks WHERE event_id = ? AND station_id = ? AND validation_type = 'PHYSICAL'")
-        .all(event.id, stationId) as Array<{ id: string; code: string; title: string; prompt: string; station_id: string }>)
-    : (db
-        .prepare("SELECT id, code, title, prompt, station_id FROM tasks WHERE event_id = ? AND validation_type = 'PHYSICAL'")
-        .all(event.id) as Array<{ id: string; code: string; title: string; prompt: string; station_id: string }>);
-
-  const evalMap = new Map(physicalTasks.map((t) => [t.id, t]));
-
-  const stationTasks = rawStationTasks.map((rt) => {
-    const ev = evalMap.get(rt.id);
-    const status = ev?.status || 'LOCKED';
-    const eligible = status === 'PENDING_VERIFICATION' || status === 'AVAILABLE';
-    return {
-      taskId: rt.id,
-      code: rt.code,
-      title: rt.title,
-      prompt: rt.prompt,
-      stationId: rt.station_id,
-      status,
-      eligible: eligible && event.status === 'RUNNING' && team.state !== 'ELIMINATED' && team.state !== 'EXPIRED',
-      completedAt: ev?.completedAt || null,
-    };
-  });
-
-  res.json({ team, eventStatus: event.status, tasks: stationTasks });
-});
-
-// Approve or Reject physical task verification
-volunteerRouter.post('/approve', (req, res) => {
-  const { teamId, taskId, stationId, decision, notes, idempotencyKey } = req.body as {
-    teamId?: string;
-    taskId?: string;
-    stationId?: string;
-    decision?: 'APPROVED' | 'REJECTED';
-    notes?: string;
-    idempotencyKey?: string;
-  };
-
-  if (!teamId || !taskId || !decision || !['APPROVED', 'REJECTED'].includes(decision)) {
-    res.status(400).json({ error: 'teamId, taskId, and decision (APPROVED|REJECTED) are required', code: 'INVALID_INPUT' });
-    return;
-  }
-
-  const event = getPrimaryEvent();
-  const settings = getEventSettings(event.id);
-  if (event.status !== 'RUNNING') {
-    res.status(409).json({ error: `Cannot verify tasks while event is ${event.status}.`, code: 'EVENT_NOT_RUNNING' });
-    return;
-  }
-  if (event.winner_team_id && settings.gameplay.stopSubmissionsAfterWinner) {
-    res.status(409).json({ error: 'Competition already has an official winner.', code: 'WINNER_ALREADY_DECLARED' });
-    return;
-  }
-
-  if (idempotencyKey) {
-    const cached = db
-      .prepare('SELECT response_json FROM idempotency_keys WHERE key = ?')
-      .get(`vol:${req.staffAuth!.staffId}:${idempotencyKey}`) as { response_json: string } | undefined;
-    if (cached) {
-      res.json(JSON.parse(cached.response_json));
-      return;
+  const decoded = verifyToken(qrToken.trim());
+  let targetEvent: ReturnType<typeof getPrimaryEvent> | null = null;
+  if (decoded?.kind === 'qr_verify') {
+    try {
+      targetEvent = getEventById(decoded.eventId);
+    } catch {
+      targetEvent = null;
     }
   }
+
+  if (!decoded || decoded.kind !== 'qr_verify' || !targetEvent) {
+    // Check if JWT expired vs tampered
+    let outcome = 'INVALID_QR';
+    let msg = 'Invalid or unrecognizable QR verification code.';
+    try {
+      const parts = qrToken.trim().split('.');
+      if (parts.length === 2) {
+        const raw = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { kind?: string; exp?: number };
+        if (raw.kind === 'qr_verify' && typeof raw.exp === 'number' && raw.exp < Math.floor(Date.now() / 1000)) {
+          outcome = 'EXPIRED_QR';
+          msg = 'QR code expired. Ask the team to tap Request Verification QR again.';
+        }
+      }
+    } catch {}
+
+    logScanAttempt({
+      eventId: liveEvent.id,
+      volunteerId: staff.staffId,
+      volunteerName: staff.displayName,
+      stationId: staff.assignedStationId,
+      outcome,
+      message: msg,
+    });
+    res.status(400).json({ outcome, error: msg });
+    return;
+  }
+
+  const event = targetEvent;
+  const settings = getEventSettings(event.id);
 
   const result = withTransaction(() => {
+    const tokenRow = db
+      .prepare('SELECT * FROM qr_verification_tokens WHERE token_jti = ?')
+      .get(decoded.jti) as
+      | {
+          id: string;
+          team_id: string;
+          task_id: string;
+          expires_at: string;
+          consumed_at: string | null;
+        }
+      | undefined;
+
     const team = db
       .prepare('SELECT id, name, state FROM teams WHERE id = ? AND event_id = ?')
-      .get(teamId, event.id) as { id: string; name: string; state: string } | undefined;
-    if (!team) {
-      return { status: 404, body: { error: 'Team not found', code: 'NOT_FOUND' } };
-    }
-    if (team.state === 'ELIMINATED' || team.state === 'EXPIRED') {
-      return { status: 409, body: { error: `Team is ${team.state} and cannot receive approvals.`, code: 'TEAM_INELIGIBLE' } };
-    }
+      .get(decoded.teamId, event.id) as { id: string; name: string; state: string } | undefined;
 
     const task = db
       .prepare('SELECT id, code, title, validation_type, station_id FROM tasks WHERE id = ? AND event_id = ?')
-      .get(taskId, event.id) as { id: string; code: string; title: string; validation_type: string; station_id: string | null } | undefined;
-    if (!task || task.validation_type !== 'PHYSICAL') {
-      return { status: 400, body: { error: 'Task is not a physical volunteer-verified task.', code: 'INVALID_TASK' } };
+      .get(decoded.taskId, event.id) as { id: string; code: string; title: string; validation_type: string; station_id: string | null } | undefined;
+
+    if (!tokenRow || !team || !task || task.validation_type !== 'PHYSICAL') {
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team?.id,
+        teamName: team?.name,
+        taskId: task?.id,
+        taskCode: task?.code,
+        taskTitle: task?.title,
+        outcome: 'INVALID_QR',
+        message: 'Verification token does not match an active physical task.',
+      });
+      return { status: 400, body: { outcome: 'INVALID_QR', error: 'Invalid task QR token.' } };
     }
 
-    // Enforce station ownership for Station Volunteer role
-    if (req.staffAuth!.role === 'STATION_VOLUNTEER') {
-      const volStation = req.staffAuth!.assignedStationId || stationId;
-      if (!volStation || task.station_id !== volStation) {
-        return {
-          status: 403,
-          body: { error: 'You are not authorized to verify tasks outside your assigned station.', code: 'FORBIDDEN_STATION' },
-        };
+    // Check if task was already completed first -> return ALREADY VERIFIED cleanly
+    const existingCompletion = db
+      .prepare('SELECT id, completed_at FROM task_completions WHERE team_id = ? AND task_id = ? AND revoked = 0')
+      .get(team.id, task.id) as { id: string; completed_at: string } | undefined;
+
+    if (existingCompletion) {
+      const msg = `ALREADY VERIFIED — ${team.name} already completed ${task.code} (${task.title}).`;
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team.id,
+        teamName: team.name,
+        taskId: task.id,
+        taskCode: task.code,
+        taskTitle: task.title,
+        outcome: 'ALREADY_VERIFIED',
+        message: msg,
+      });
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          alreadyVerified: true,
+          outcome: 'ALREADY_VERIFIED',
+          message: msg,
+          teamName: team.name,
+          taskCode: task.code,
+          taskTitle: task.title,
+        },
+      };
+    }
+
+    if (tokenRow.consumed_at) {
+      const msg = 'QR code has already been used. Ask the team to generate a fresh QR if needed.';
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team.id,
+        teamName: team.name,
+        taskId: task.id,
+        taskCode: task.code,
+        taskTitle: task.title,
+        outcome: 'ALREADY_USED',
+        message: msg,
+      });
+      return { status: 409, body: { outcome: 'ALREADY_USED', error: msg } };
+    }
+
+    if (new Date(tokenRow.expires_at).getTime() < Date.now()) {
+      const msg = 'QR code expired. Ask the team to refresh their QR code.';
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team.id,
+        teamName: team.name,
+        taskId: task.id,
+        taskCode: task.code,
+        taskTitle: task.title,
+        outcome: 'EXPIRED_QR',
+        message: msg,
+      });
+      return { status: 410, body: { outcome: 'EXPIRED_QR', error: msg } };
+    }
+
+    if (event.status !== 'RUNNING') {
+      return { status: 409, body: { outcome: 'EVENT_NOT_RUNNING', error: `Event is currently ${event.status}.` } };
+    }
+    if (event.winner_team_id && settings.gameplay.stopSubmissionsAfterWinner) {
+      return { status: 409, body: { outcome: 'EVENT_ENDED', error: 'A winner has already been declared.' } };
+    }
+    if (team.state === 'ELIMINATED' || team.state === 'EXPIRED') {
+      const msg = `${team.name} is ${team.state} and no longer eligible.`;
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team.id,
+        teamName: team.name,
+        taskId: task.id,
+        taskCode: task.code,
+        taskTitle: task.title,
+        outcome: 'TEAM_INELIGIBLE',
+        message: msg,
+      });
+      return { status: 409, body: { outcome: 'TEAM_INELIGIBLE', error: msg } };
+    }
+
+    // Enforce volunteer's assigned station if they are locked to a specific station (match by station code across live/demo)
+    if (staff.role === 'STATION_VOLUNTEER' && staff.assignedStationId) {
+      const assignedSt = db.prepare('SELECT code FROM stations WHERE id = ?').get(staff.assignedStationId) as { code: string } | undefined;
+      const taskSt = task.station_id
+        ? (db.prepare('SELECT code, name FROM stations WHERE id = ?').get(task.station_id) as { code: string; name: string } | undefined)
+        : undefined;
+      if (!assignedSt || !taskSt || assignedSt.code !== taskSt.code) {
+        const msg = `${task.code} belongs to ${taskSt?.name || 'another station'}, not your assigned station.`;
+        logScanAttempt({
+          eventId: event.id,
+          volunteerId: staff.staffId,
+          volunteerName: staff.displayName,
+          stationId: staff.assignedStationId,
+          teamId: team.id,
+          teamName: team.name,
+          taskId: task.id,
+          taskCode: task.code,
+          taskTitle: task.title,
+          outcome: 'WRONG_STATION',
+          message: msg,
+        });
+        return { status: 403, body: { outcome: 'WRONG_STATION', error: msg } };
       }
     }
 
     const evalTasks = evaluateTeamTaskStates(event.id, team.id);
     const evalTask = evalTasks.find((t) => t.id === task.id);
     if (!evalTask || evalTask.status === 'LOCKED') {
-      return {
-        status: 409,
-        body: { error: 'This task is still locked for this team (checkpoint not finalized or sequential tasks pending).', code: 'TASK_LOCKED' },
-      };
+      const msg = `${task.code} is not unlocked yet for ${team.name}.`;
+      logScanAttempt({
+        eventId: event.id,
+        volunteerId: staff.staffId,
+        volunteerName: staff.displayName,
+        stationId: staff.assignedStationId,
+        teamId: team.id,
+        teamName: team.name,
+        taskId: task.id,
+        taskCode: task.code,
+        taskTitle: task.title,
+        outcome: 'TASK_LOCKED',
+        message: msg,
+      });
+      return { status: 409, body: { outcome: 'TASK_LOCKED', error: msg } };
     }
 
-    if (evalTask.status === 'COMPLETED') {
-      return {
-        status: 200,
-        body: { ok: true, duplicate: true, message: 'Task was already completed for this team (no duplicate increment).' },
-      };
-    }
-
+    // Consume token + record approval + mark completion atomically
     const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO volunteer_approvals (id, event_id, team_id, task_id, station_id, volunteer_id, decision, notes, idempotency_key, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      randomId('vapp_'),
-      event.id,
-      team.id,
-      task.id,
-      task.station_id,
-      req.staffAuth!.staffId,
-      decision,
-      notes || null,
-      idempotencyKey || null,
-      now
-    );
+    const consumeRes = db
+      .prepare('UPDATE qr_verification_tokens SET consumed_at = ?, consumed_by_volunteer_id = ? WHERE id = ? AND consumed_at IS NULL')
+      .run(now, staff.staffId, tokenRow.id);
 
-    if (decision === 'APPROVED') {
-      db.prepare(`
-        INSERT INTO task_completions (id, team_id, task_id, completed_by_type, verifier_id, notes, revoked, completed_at)
-        VALUES (?, ?, ?, 'VOLUNTEER', ?, ?, 0, ?)
-        ON CONFLICT(team_id, task_id) DO UPDATE SET revoked = 0, completed_by_type = 'VOLUNTEER', verifier_id = excluded.verifier_id, notes = excluded.notes, completed_at = excluded.completed_at
-      `).run(randomId('cmp_'), team.id, task.id, req.staffAuth!.staffId, notes || null, now);
-
-      const sideEffects = processTaskCompletionSideEffects(event.id, team.id, task.id, req.staffAuth!.staffId);
-      recordActivity(event.id, team.id, 'VOLUNTEER_APPROVED', `${req.staffAuth!.displayName} verified ${task.code} (${task.title}) for ${team.name}`, {
-        taskCode: task.code,
-        volunteerId: req.staffAuth!.staffId,
-      });
-
-      const body = { ok: true, duplicate: false, decision, sideEffects };
-      if (idempotencyKey) {
-        db.prepare('INSERT OR IGNORE INTO idempotency_keys (key, scope, response_json, created_at) VALUES (?, ?, ?, ?)').run(
-          `vol:${req.staffAuth!.staffId}:${idempotencyKey}`,
-          'vol_approve',
-          JSON.stringify(body),
-          now
-        );
-      }
-      return { status: 200, body };
-    } else {
-      recordActivity(event.id, team.id, 'VOLUNTEER_REJECTED', `${req.staffAuth!.displayName} rejected attempt on ${task.code} for ${team.name}`, {
-        taskCode: task.code,
-        notes,
-      });
-      return { status: 200, body: { ok: true, duplicate: false, decision } };
+    if (consumeRes.changes === 0) {
+      return { status: 409, body: { outcome: 'ALREADY_USED', error: 'QR token was just consumed.' } };
     }
+
+    db.prepare(`
+      INSERT INTO volunteer_approvals (
+        id, event_id, team_id, task_id, station_id, volunteer_id,
+        volunteer_name_snapshot, qr_token_id, decision, notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'APPROVED', 'Verified via QR scan', ?)
+    `).run(randomId('vapp_'), event.id, team.id, task.id, task.station_id, staff.staffId, staff.displayName, tokenRow.id, now);
+
+    db.prepare(`
+      INSERT INTO task_completions (id, team_id, task_id, completed_by_type, verifier_id, notes, revoked, completed_at)
+      VALUES (?, ?, ?, 'VOLUNTEER', ?, 'QR scan verified', 0, ?)
+      ON CONFLICT(team_id, task_id) DO UPDATE SET revoked = 0, completed_by_type = 'VOLUNTEER', verifier_id = excluded.verifier_id, completed_at = excluded.completed_at
+    `).run(randomId('cmp_'), team.id, task.id, staff.staffId, now);
+
+    const sideEffects = processTaskCompletionSideEffects(event.id, team.id, task.id, staff.staffId);
+    touchTeamActivity(team.id);
+    const successMsg = `Approved ${task.code} (${task.title}) for ${team.name}`;
+
+    logScanAttempt({
+      eventId: event.id,
+      volunteerId: staff.staffId,
+      volunteerName: staff.displayName,
+      stationId: task.station_id,
+      teamId: team.id,
+      teamName: team.name,
+      taskId: task.id,
+      taskCode: task.code,
+      taskTitle: task.title,
+      outcome: 'APPROVED',
+      message: successMsg,
+    });
+
+    recordActivity(event.id, team.id, 'VOLUNTEER_APPROVED', `${team.name} completed ${task.code} (${task.title}) via QR verification`, {
+      taskCode: task.code,
+      taskTitle: task.title,
+      volunteerId: staff.staffId,
+      volunteerName: staff.displayName,
+    });
+
+    return {
+      status: 200,
+      teamId: team.id,
+      taskId: task.id,
+      body: {
+        ok: true,
+        alreadyVerified: false,
+        outcome: 'APPROVED',
+        message: successMsg,
+        teamName: team.name,
+        taskCode: task.code,
+        taskTitle: task.title,
+        sideEffects,
+      },
+    };
   });
 
-  if (result.status === 200 && (result.body as { decision?: string }).decision === 'APPROVED') {
-    realtime.sendToTeam(teamId, 'team:state', getTeamSanitizedState(teamId));
-    realtime.broadcastAll('leaderboard:update', getPublicLeaderboard(event.id));
-    realtime.broadcastAdmin('admin:activity', { teamId, taskId });
+  realtime.broadcastVolunteers('volunteer:scan_update', {
+    volunteerId: staff.staffId,
+    outcome: (result.body as { outcome?: string }).outcome,
+    isDemo: event.is_demo === 1,
+  });
+  if (result.status === 200 && !(result.body as { alreadyVerified?: boolean }).alreadyVerified && 'teamId' in result && result.teamId) {
+    realtime.sendToTeam(result.teamId, 'team:state', getTeamSanitizedState(result.teamId));
+    broadcastEventStateUpdate(event.id);
+  } else if (event.is_demo === 0) {
+    realtime.broadcastAdmin('admin:activity', { scanAttempt: true });
   }
 
-  res.status(result.status).json(result.body);
+  res.status(result.status).json({ ...(result.body as object), isDemo: event.is_demo === 1 });
 });
 
+// Volunteer-specific scan history (only scans performed by this volunteer, scoped cleanly to Live or Demo env)
 volunteerRouter.get('/history', (req, res) => {
-  const event = getPrimaryEvent();
-  const isVol = req.staffAuth!.role === 'STATION_VOLUNTEER';
-  const rows = isVol
-    ? db
-        .prepare(`
-          SELECT va.*, t.name as teamName, t.team_code as teamCode, tsk.code as taskCode, tsk.title as taskTitle, s.name as stationName, su.display_name as volunteerName
-          FROM volunteer_approvals va
-          JOIN teams t ON t.id = va.team_id
-          JOIN tasks tsk ON tsk.id = va.task_id
-          LEFT JOIN stations s ON s.id = va.station_id
-          JOIN staff_users su ON su.id = va.volunteer_id
-          WHERE va.event_id = ? AND (va.volunteer_id = ? OR va.station_id = ?)
-          ORDER BY va.created_at DESC
-          LIMIT 100
-        `)
-        .all(event.id, req.staffAuth!.staffId, req.staffAuth!.assignedStationId)
-    : db
-        .prepare(`
-          SELECT va.*, t.name as teamName, t.team_code as teamCode, tsk.code as taskCode, tsk.title as taskTitle, s.name as stationName, su.display_name as volunteerName
-          FROM volunteer_approvals va
-          JOIN teams t ON t.id = va.team_id
-          JOIN tasks tsk ON tsk.id = va.task_id
-          LEFT JOIN stations s ON s.id = va.station_id
-          JOIN staff_users su ON su.id = va.volunteer_id
-          WHERE va.event_id = ?
-          ORDER BY va.created_at DESC
-          LIMIT 200
-        `)
-        .all(event.id);
+  const isDemoReq = req.header('x-fh-environment') === 'demo' || req.query.env === 'demo';
+  const event = isDemoReq ? getDemoEvent() : getPrimaryEvent();
+  const rows = db
+    .prepare(`
+      SELECT id, team_name as teamName, task_code as taskCode, task_title as taskTitle,
+             outcome, message, created_at as createdAt
+      FROM volunteer_scan_logs
+      WHERE event_id = ? AND volunteer_id = ?
+      ORDER BY created_at DESC
+      LIMIT 100
+    `)
+    .all(event.id, req.staffAuth!.staffId) as Array<{
+    id: string;
+    teamName: string | null;
+    taskCode: string | null;
+    taskTitle: string | null;
+    outcome: string;
+    message: string;
+    createdAt: string;
+  }>;
 
-  res.json({ history: rows });
+  res.json({
+    approvedScans: rows.filter((r) => r.outcome === 'APPROVED'),
+    otherScans: rows.filter((r) => r.outcome !== 'APPROVED'),
+    allScans: rows,
+  });
 });

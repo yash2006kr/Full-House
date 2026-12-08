@@ -1,264 +1,325 @@
-import { useState } from 'react';
-import { CheckCircle2, KeyRound, Lock, ArrowRight, AlertCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { CheckCircle2, History, KeyRound, Lock, Send, Sparkles } from 'lucide-react';
 import type { TeamFullState } from '../../types';
-import { apiRequest, ApiError, newIdempotencyKey } from '../../lib/api';
+import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
+import { formatLocalTime } from '../../lib/time';
 import { useToast } from '../ui/ToastProvider';
-import { StatusBadge } from '../ui/StatusBadge';
 
-interface Round1Props {
-  data: TeamFullState;
-  onStateUpdate: (next: TeamFullState) => void;
-  onGoRound2: () => void;
-}
-
-export function Round1Unlock({ data, onStateUpdate, onGoRound2 }: Round1Props) {
+export function Round1Unlock({
+  state,
+  onRefresh,
+}: {
+  state: TeamFullState;
+  onRefresh: () => Promise<void>;
+}) {
   const { pushToast } = useToast();
-  const [inputs, setInputs] = useState<Record<string, string>>({});
-  const [submittingId, setSubmittingId] = useState<string | null>(null);
-  const [feedbackByQ, setFeedbackByQ] = useState<Record<string, { ok: boolean; msg: string }>>({});
+  const { dossiers, allSolved, currentQuestionOrder } = state.round1;
+  const tz = state.event.branding.timezone;
+
+  const [selectedOrder, setSelectedOrder] = useState<number>(currentQuestionOrder <= dossiers.length ? currentQuestionOrder : dossiers.length);
+  const [answerText, setAnswerText] = useState('');
   const [unlockCode, setUnlockCode] = useState('');
-  const [codeBusy, setCodeBusy] = useState(false);
-  const [codeError, setCodeError] = useState<string | null>(null);
+  const [busyAnswer, setBusyAnswer] = useState(false);
+  const [busyCode, setBusyCode] = useState(false);
 
-  const solvedCount = data.round1.dossiers.filter((d) => d.solved).length;
-  const totalCount = data.round1.dossiers.length;
-  const alreadyUnlocked = !['REGISTERED', 'UNLOCK_ACTIVE'].includes(data.team.state);
-  const disabledPlay = data.event.status !== 'RUNNING' || alreadyUnlocked;
-  const pct = totalCount > 0 ? Math.round((solvedCount / totalCount) * 100) : 0;
+  // Follow the active question automatically when a question is solved
+  useEffect(() => {
+    if (currentQuestionOrder <= dossiers.length) {
+      setSelectedOrder(currentQuestionOrder);
+      setAnswerText('');
+    } else if (dossiers.length > 0) {
+      setSelectedOrder(dossiers.length);
+    }
+  }, [currentQuestionOrder, dossiers.length]);
 
-  async function submitDossier(questionId: string) {
-    const val = (inputs[questionId] || '').trim();
-    if (!val) return;
-    setSubmittingId(questionId);
-    setFeedbackByQ((prev) => ({ ...prev, [questionId]: { ok: true, msg: 'Checking answer...' } }));
+  const isRunning = state.event.status === 'RUNNING';
+  const activeDossier = dossiers.find((d) => d.order === selectedOrder) || dossiers[0];
 
+  async function handleSubmitQuestion(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeDossier || activeDossier.solved || !activeDossier.unlocked) return;
+    if (!answerText.trim()) {
+      pushToast('error', 'Enter an answer before submitting.');
+      return;
+    }
+    setBusyAnswer(true);
     try {
       const res = await apiRequest<{
+        ok: boolean;
         correct: boolean;
-        revealedChar: string | null;
-        attemptsUsed: number;
-        maxRetries: number;
-        state: TeamFullState;
+        revealedChar?: string;
+        nextQuestionOrder?: number;
+        allSolved?: boolean;
+        isRetryPenalty?: boolean;
+        penaltyApplied?: number;
+        newScore?: number;
+        message: string;
       }>('/api/unlock/answer', {
         method: 'POST',
         authKind: 'team',
-        body: { questionId, answer: val, idempotencyKey: newIdempotencyKey() },
+        body: {
+          questionId: activeDossier.id,
+          answer: answerText.trim(),
+          idempotencyKey: newIdempotencyKey(),
+        },
       });
-      onStateUpdate(res.state);
-      if (res.correct) {
-        setFeedbackByQ((prev) => ({
-          ...prev,
-          [questionId]: { ok: true, msg: `Correct — revealed character "${res.revealedChar}"` },
-        }));
-        pushToast('success', `Dossier solved! Character "${res.revealedChar}" unlocked.`);
-      } else {
-        setFeedbackByQ((prev) => ({
-          ...prev,
-          [questionId]: {
-            ok: false,
-            msg: `Incorrect answer (${res.attemptsUsed}/${res.maxRetries} attempts used).`,
-          },
-        }));
-      }
+      pushToast(
+        res.correct ? 'success' : 'error',
+        res.message ||
+          (res.correct
+            ? `Correct! Revealed character: ${res.revealedChar || ''}`
+            : res.isRetryPenalty && res.penaltyApplied
+              ? `Incorrect answer — -${res.penaltyApplied} pt retry penalty applied (Score: ${res.newScore ?? ''}).`
+              : 'Incorrect answer. Try again!')
+      );
+      setAnswerText('');
+      await onRefresh();
     } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Network error. Please retry.';
-      setFeedbackByQ((prev) => ({ ...prev, [questionId]: { ok: false, msg } }));
+      pushToast('error', err instanceof ApiError ? err.message : 'Failed to submit answer');
     } finally {
-      setSubmittingId(null);
+      setBusyAnswer(false);
     }
   }
 
-  async function submitFinalCode(e: React.FormEvent) {
+  async function handleVerifyCode(e: React.FormEvent) {
     e.preventDefault();
     if (!unlockCode.trim()) return;
-    setCodeBusy(true);
-    setCodeError(null);
+    setBusyCode(true);
     try {
-      const res = await apiRequest<{ unlocked: boolean; state: TeamFullState }>('/api/unlock/code', {
+      const res = await apiRequest<{ unlocked: boolean; message?: string }>('/api/unlock/code', {
         method: 'POST',
         authKind: 'team',
-        body: { code: unlockCode.trim() },
+        body: { code: unlockCode.trim().toUpperCase(), idempotencyKey: newIdempotencyKey() },
       });
-      onStateUpdate(res.state);
-      pushToast('success', 'Round 2 (Bingo Mayhem) unlocked!');
-      onGoRound2();
+      pushToast('success', res.message || 'Round 2 — BINGO MAYHEM unlocked!');
+      await onRefresh();
     } catch (err) {
-      setCodeError(err instanceof ApiError ? err.message : 'Failed to validate unlock code. Please retry.');
+      pushToast('error', err instanceof ApiError ? err.message : 'Invalid unlock code');
     } finally {
-      setCodeBusy(false);
+      setBusyCode(false);
     }
   }
 
+  const solvedCount = dossiers.filter((d) => d.solved).length;
+
   return (
-    <div className="space-y-6">
-      {/* Stage Summary Header */}
-      <div className="saas-card p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold uppercase tracking-wider text-[#4263EB]">Round 1 of 3</span>
-            <StatusBadge value={alreadyUnlocked ? 'COMPLETED' : 'ACTIVE'} tone={alreadyUnlocked ? 'success' : 'accent'} />
-          </div>
-          <h1 className="text-xl sm:text-2xl font-bold text-[#172033]">The Unlock</h1>
-          <p className="text-sm text-[#687386]">
-            Solve all 5 investigation dossiers. Each solved dossier reveals one character of your 5-character Round 2 access code.
-          </p>
-        </div>
-
-        <div className="sm:w-56 space-y-1.5 shrink-0">
-          <div className="flex justify-between text-xs font-medium">
-            <span className="text-[#687386]">Dossiers Solved</span>
-            <span className="text-[#172033] font-semibold tabular-nums">
-              {solvedCount} / {totalCount}
-            </span>
-          </div>
-          <div className="w-full h-2 rounded-full bg-[#F1F3F7] overflow-hidden">
-            <div
-              className="h-full bg-[#4263EB] rounded-full transition-all duration-300"
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* 5 Dossier Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {data.round1.dossiers.map((d) => {
-          const fb = feedbackByQ[d.id];
-          const isBusy = submittingId === d.id;
-          return (
-            <div
-              key={d.id}
-              className={`saas-card p-5 flex flex-col justify-between gap-4 ${
-                d.solved ? 'border-[#15966B]/35 bg-[#ECFDF5]/35' : ''
-              }`}
-            >
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#687386]">Dossier {d.order}</span>
-                  {d.solved ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#ECFDF5] border border-[#15966B]/25 text-[#15966B] text-xs font-semibold">
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Key: {d.revealedChar}
-                    </span>
-                  ) : (
-                    <span className="text-xs text-[#687386] tabular-nums">
-                      {d.attemptsUsed}/{d.maxRetries} tries
-                    </span>
-                  )}
-                </div>
-
-                <h2 className="text-base font-semibold text-[#172033]">{d.title}</h2>
-                <p className="text-sm text-[#687386] leading-relaxed">{d.prompt}</p>
-              </div>
-
-              {d.solved ? (
-                <div className="px-3.5 py-2.5 rounded-lg bg-white border border-[#15966B]/25 flex items-center justify-between">
-                  <span className="text-xs font-medium text-[#15966B]">Verified</span>
-                  <span className="font-mono text-base font-bold text-[#172033]">{d.revealedChar}</span>
-                </div>
-              ) : (
-                <div className="space-y-2 pt-1">
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={inputs[d.id] || ''}
-                      onChange={(e) => setInputs((prev) => ({ ...prev, [d.id]: e.target.value }))}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void submitDossier(d.id);
-                      }}
-                      disabled={disabledPlay || isBusy}
-                      placeholder="Type your answer..."
-                      className="flex-1 min-w-0 px-3 py-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] text-sm text-[#172033] focus:bg-white focus:border-[#4263EB] focus:outline-none disabled:opacity-50"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void submitDossier(d.id)}
-                      disabled={disabledPlay || isBusy || !(inputs[d.id] || '').trim()}
-                      className="px-4 py-2.5 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-sm font-semibold disabled:opacity-40 cursor-pointer shrink-0"
-                    >
-                      {isBusy ? '...' : 'Verify'}
-                    </button>
-                  </div>
-                  {fb && (
-                    <p className={`text-xs font-medium ${fb.ok ? 'text-[#15966B]' : 'text-[#D94B55]'}`}>
-                      {fb.msg}
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Final 5-Character Unlock Code Box */}
-      <div className="saas-card p-5 sm:p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <div className="space-y-4 sm:space-y-5">
+      {/* Header & Revealed Key Slots */}
+      <div className="fh-card p-4 sm:p-6 bg-white">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4263EB]">
-              <KeyRound className="w-4 h-4" /> Final Unlock Code
-            </div>
-            <h3 className="text-lg font-semibold text-[#172033]">Enter 5-Character Team Code</h3>
-            <p className="text-sm text-[#687386]">
-              Combine the recovered characters from Dossiers 1–5 in order to open Round 2.
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.14em] text-[#004B59]">
+              <KeyRound className="w-3.5 h-3.5 text-[#D9AE39]" /> Round 1 — UNLOCK (Sequential 1 to 5)
+            </span>
+            <h2 className="text-lg sm:text-xl font-bold text-[#17364C]">
+              Solve each clue in order to collect your 5-character key
+            </h2>
+            <p className="text-xs sm:text-sm text-[#4E6272]">
+              Progress: <span className="font-bold text-[#004B59]">{solvedCount}/{dossiers.length} solved</span>. Solved questions lock permanently with full attempt history preserved.
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
-            {data.round1.dossiers.map((d) => (
-              <div
+          <div className="flex items-center gap-2 self-start md:self-auto" aria-label="Collected code characters">
+            {dossiers.map((d) => (
+              <button
                 key={d.id}
-                className={`w-10 h-11 rounded-lg border flex items-center justify-center font-mono text-base font-bold ${
+                type="button"
+                disabled={!d.unlocked}
+                onClick={() => d.unlocked && setSelectedOrder(d.order)}
+                title={d.unlocked ? `View Question ${d.order}` : `Question ${d.order} locked`}
+                className={`w-11 h-12 rounded-xl border-2 flex flex-col items-center justify-center transition-all ${
                   d.solved
-                    ? 'bg-[#EEF2FF] border-[#4263EB]/40 text-[#4263EB]'
-                    : 'bg-[#F7F8FA] border-[#E5E9F0] text-[#687386]'
-                }`}
+                    ? 'bg-[#004B59] border-[#D9AE39] text-[#FFF4DF] shadow-sm cursor-pointer'
+                    : d.isCurrent
+                      ? 'bg-[#FFF4DF] border-[#004B59] text-[#004B59] ring-2 ring-[#D9AE39]/40 cursor-pointer'
+                      : 'bg-[#F6F2E8] border-[#E3DCCB] text-[#9BA8B4] cursor-not-allowed'
+                } ${activeDossier?.order === d.order ? 'scale-105' : ''}`}
               >
-                {d.solved ? d.revealedChar : '•'}
-              </div>
+                <span className="text-[9px] font-semibold uppercase leading-none opacity-80">Q{d.order}</span>
+                <span className="font-mono text-base font-extrabold leading-tight mt-0.5">
+                  {d.solved ? d.revealedChar : d.unlocked ? '?' : '•'}
+                </span>
+              </button>
             ))}
           </div>
         </div>
+      </div>
 
-        {alreadyUnlocked ? (
-          <div className="p-4 rounded-xl bg-[#ECFDF5] border border-[#15966B]/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="text-sm font-semibold text-[#15966B]">
-              Round 1 complete — Bingo Mayhem is unlocked.
+      {/* All 5 Solved Celebration + Master Unlock Code */}
+      {allSolved && (
+        <div className="rounded-2xl border-2 border-[#D9AE39] bg-gradient-to-br from-[#004B59] to-[#003A48] p-5 sm:p-6 text-[#FFF4DF] shadow-lg">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#D9AE39] text-[#002D38] text-[11px] font-extrabold uppercase tracking-wider">
+                <Sparkles className="w-3.5 h-3.5" /> Ready for Round 2
+              </div>
+              <h3 className="text-base sm:text-lg font-extrabold tracking-tight text-white">
+                ALL FIVE QUESTIONS SOLVED! YOUR FIVE-CHARACTER CODE IS READY.
+              </h3>
+              <p className="text-xs sm:text-sm text-[#FFF4DF]/80">
+                Combine your five earned characters in question order (Q1 through Q5) and enter the 5-character code to unlock your 5×5 Bingo Mayhem card.
+              </p>
             </div>
-            <button
-              onClick={onGoRound2}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#15966B] text-white text-sm font-semibold hover:opacity-95 cursor-pointer"
-            >
-              Continue to Round 2 <ArrowRight className="w-4 h-4" />
-            </button>
+            <form onSubmit={handleVerifyCode} className="flex flex-col sm:flex-row gap-2.5 shrink-0">
+              <input
+                type="text"
+                maxLength={5}
+                value={unlockCode}
+                onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
+                placeholder="5-CHAR KEY"
+                disabled={!isRunning || busyCode}
+                aria-label="Five-character unlock code"
+                className="w-full sm:w-44 px-4 py-3 rounded-xl bg-white text-[#17364C] border-2 border-[#D9AE39] font-mono text-base font-bold uppercase tracking-[0.22em] text-center focus:outline-none disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={!isRunning || busyCode || unlockCode.trim().length < 5}
+                className="px-5 py-3 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-sm font-extrabold uppercase tracking-wider cursor-pointer disabled:opacity-45 transition-colors"
+              >
+                {busyCode ? 'Unlocking...' : 'Unlock Round 2'}
+              </button>
+            </form>
           </div>
-        ) : (
-          <form onSubmit={submitFinalCode} className="flex flex-col sm:flex-row gap-3">
-            <input
-              type="text"
-              maxLength={5}
-              value={unlockCode}
-              onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
-              disabled={!data.round1.allSolved || codeBusy || data.event.status !== 'RUNNING'}
-              placeholder={data.round1.allSolved ? 'Enter 5-character code' : 'Solve all 5 dossiers first'}
-              className="flex-1 px-4 py-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] font-mono text-center text-base tracking-[0.35em] text-[#172033] uppercase focus:bg-white focus:border-[#4263EB] focus:outline-none disabled:opacity-50"
-            />
-            <button
-              type="submit"
-              disabled={!data.round1.allSolved || codeBusy || unlockCode.trim().length < 5 || data.event.status !== 'RUNNING'}
-              className="w-full sm:w-auto px-6 py-3 rounded-lg bg-[#4263EB] hover:bg-[#3651C9] text-white text-sm font-semibold disabled:opacity-40 cursor-pointer inline-flex items-center justify-center gap-2"
-            >
-              {!data.round1.allSolved && <Lock className="w-4 h-4" />}
-              {codeBusy ? 'Unlocking...' : 'Unlock Round 2'}
-            </button>
-          </form>
-        )}
+        </div>
+      )}
 
-        {codeError && (
-          <div className="flex items-center gap-2 text-xs font-medium text-[#D94B55]">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{codeError}</span>
+      {/* Active / Selected Sequential Question Card */}
+      {activeDossier && (
+        <div className="fh-card p-5 sm:p-6 bg-white space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFE7D6] pb-3.5">
+            <div className="flex items-center gap-2.5">
+              <span className="px-2.5 py-1 rounded-lg bg-[#004B59] text-[#FFF4DF] font-mono text-xs font-bold">
+                Question {activeDossier.order} of {dossiers.length}
+              </span>
+              <span className="text-xs font-semibold text-[#6A7B89] uppercase tracking-wider">
+                {activeDossier.dossierTag}
+              </span>
+            </div>
+            {activeDossier.solved ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E8F5EF] border border-[#2E6F5E]/30 text-[#1D5B4B] text-xs font-bold">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Locked & Solved — Key: <span className="font-mono">{activeDossier.revealedChar}</span>
+              </span>
+            ) : (
+              <span className="text-xs font-semibold text-[#8F6510] bg-[#FFF6DB] px-2.5 py-1 rounded-full border border-[#D9AE39]/45">
+                Attempts: {activeDossier.attemptsUsed}/{activeDossier.maxRetries}
+              </span>
+            )}
           </div>
-        )}
+
+          <div className="space-y-2.5">
+            <h3 className="text-lg font-bold text-[#17364C]">{activeDossier.title}</h3>
+            <p className="text-sm sm:text-base text-[#344B5E] leading-relaxed whitespace-pre-wrap">
+              {activeDossier.prompt}
+            </p>
+            {activeDossier.hint && (
+              <div className="rounded-xl bg-[#FFF9EE] border border-[#D9AE39]/45 px-3.5 py-2.5 text-xs sm:text-sm text-[#8F6510] font-medium">
+                <strong className="font-bold">Hint:</strong> {activeDossier.hint}
+              </div>
+            )}
+          </div>
+
+          {!activeDossier.solved ? (
+            <form onSubmit={handleSubmitQuestion} className="space-y-3">
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={answerText}
+                  onChange={(e) => setAnswerText(e.target.value)}
+                  placeholder="Type your answer..."
+                  disabled={!isRunning || busyAnswer || activeDossier.attemptsUsed >= activeDossier.maxRetries}
+                  aria-label={`Answer for Question ${activeDossier.order}`}
+                  className="flex-1 px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={!isRunning || busyAnswer || !answerText.trim() || activeDossier.attemptsUsed >= activeDossier.maxRetries}
+                  className="px-5 py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors shrink-0"
+                >
+                  <Send className="w-4 h-4" />
+                  {busyAnswer ? 'Checking...' : 'Submit Answer'}
+                </button>
+              </div>
+              {activeDossier.attemptsUsed >= activeDossier.maxRetries && (
+                <p className="text-xs font-semibold text-[#B4232C]">
+                  Maximum attempts reached for this question. Ask an event administrator if you need assistance.
+                </p>
+              )}
+            </form>
+          ) : (
+            <div className="rounded-xl bg-[#F4EFE4] border border-[#E3DCCB] p-3.5 flex items-center gap-2.5 text-xs text-[#344B5E]">
+              <Lock className="w-4 h-4 text-[#2E6F5E] shrink-0" />
+              <span>
+                This question is complete and locked. Revealed key character:{' '}
+                <strong className="font-mono text-[#004B59]">{activeDossier.revealedChar}</strong>.
+              </span>
+            </div>
+          )}
+
+          {/* Read-only Submission History */}
+          {activeDossier.attempts.length > 0 && (
+            <div className="pt-2 border-t border-[#EFE7D6] space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#5A6E7E]">
+                <History className="w-3.5 h-3.5" /> Submission History ({activeDossier.attempts.length})
+              </div>
+              <div className="space-y-1.5">
+                {activeDossier.attempts.map((att, idx) => (
+                  <div
+                    key={att.id}
+                    className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs ${
+                      att.isCorrect
+                        ? 'bg-[#E8F5EF] border-[#2E6F5E]/30 text-[#1D5B4B]'
+                        : 'bg-[#FFF9EE] border-[#E8DCC0] text-[#4E6272]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="font-mono text-[11px] opacity-70">#{idx + 1}</span>
+                      <span className="font-mono font-semibold truncate">{att.submittedAnswer}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-semibold">{att.isCorrect ? 'Accepted' : 'Incorrect'}</span>
+                      <span className="text-[11px] opacity-70 tabular-nums">{formatLocalTime(att.createdAt, tz)}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Locked Next Questions Preview Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+        {dossiers.map((d) => (
+          <button
+            key={d.id}
+            type="button"
+            disabled={!d.unlocked}
+            onClick={() => d.unlocked && setSelectedOrder(d.order)}
+            className={`text-left p-3 rounded-xl border transition-all ${
+              activeDossier?.order === d.order
+                ? 'bg-white border-[#004B59] ring-2 ring-[#004B59]/15'
+                : d.solved
+                  ? 'bg-[#E8F5EF]/60 border-[#2E6F5E]/25 hover:border-[#2E6F5E]'
+                  : d.unlocked
+                    ? 'bg-[#FFF9EE] border-[#D9AE39]'
+                    : 'bg-[#F4EFE4]/70 border-[#E3DCCB] opacity-65 cursor-not-allowed'
+            }`}
+          >
+            <div className="flex items-center justify-between text-[11px] font-bold">
+              <span className="text-[#004B59]">Q{d.order}</span>
+              {d.solved ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-[#2E6F5E]" />
+              ) : !d.unlocked ? (
+                <Lock className="w-3.5 h-3.5 text-[#8E9CA8]" />
+              ) : (
+                <span className="text-[#B88B1E]">Active</span>
+              )}
+            </div>
+            <div className="text-xs font-semibold text-[#17364C] truncate mt-1">
+              {d.unlocked ? d.title : 'Locked until previous solved'}
+            </div>
+          </button>
+        ))}
       </div>
     </div>
   );

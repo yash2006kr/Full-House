@@ -1,0 +1,727 @@
+import {
+  broadcastRealtime,
+  buildCorsHeaders,
+  buildLeaderboard,
+  computeDisplayMeta,
+  computeEffectiveElapsedMs,
+  computeRemainingMs,
+  decryptServerSecret,
+  encryptServerSecret,
+  ensureDefaultEvent,
+  getAdminClient,
+  getEventSettings,
+  getRoutePath,
+  handleOptions,
+  hashSecret,
+  jsonResponse,
+  recordActivity,
+  recordAudit,
+  requireStaffAuth,
+} from '../_shared/platform.ts';
+import { handleRecoveryRoute } from '../_shared/adminRecovery.ts';
+
+function generateFourDigitCode(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  return String(buf[0] % 10000).padStart(4, '0');
+}
+
+function testTeamSuffix(index: number): string {
+  if (index < 26) return String.fromCharCode(65 + index);
+  const first = Math.floor(index / 26) - 1;
+  const second = index % 26;
+  return `${String.fromCharCode(65 + first)}${String.fromCharCode(65 + second)}`;
+}
+
+Deno.serve(async (req: Request) => {
+  const preflight = handleOptions(req);
+  if (preflight) return preflight;
+
+  try {
+    const path = getRoutePath(req, 'admin');
+    const sb = getAdminClient();
+    const ev = await ensureDefaultEvent(sb);
+
+    const authCheck = await requireStaffAuth(req, sb, ['SUPER_ADMIN', 'EVENT_ADMIN']);
+    if (!authCheck.ok) {
+      return jsonResponse(req, authCheck.status, { error: authCheck.error, code: authCheck.code });
+    }
+    const staff = authCheck.staff;
+
+    // Delegate /recovery/*
+    if (path.startsWith('/recovery/')) {
+      const handled = await handleRecoveryRoute(req, sb, ev, staff, path.slice('/recovery'.length));
+      if (handled) return handled;
+    }
+
+    const settings = await getEventSettings(sb, ev.id);
+
+    // GET /overview & /monitor
+    if (req.method === 'GET' && path === '/overview') {
+      const meta = computeDisplayMeta(ev, settings);
+      const [{ count: teamCount }, { data: recentAudit }] = await Promise.all([
+        sb.from('teams').select('id', { count: 'exact', head: true }).eq('event_id', ev.id),
+        sb.from('audit_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(25),
+      ]);
+      return jsonResponse(req, 200, {
+        serverTime: new Date().toISOString(),
+        event: {
+          id: ev.id,
+          name: ev.name,
+          status: ev.status,
+          displayStatus: meta.displayStatus,
+          countdownToStartMs: meta.countdownToStartMs,
+          checkpointStatus: ev.checkpoint_status,
+          checkpoint2Status: ev.checkpoint2_status,
+          startedAt: ev.started_at,
+          pausedAt: ev.paused_at,
+          totalPausedMs: Number(ev.total_paused_ms || 0),
+          elapsedMs: computeEffectiveElapsedMs(ev),
+          remainingMs: computeRemainingMs(ev, settings),
+          winnerTeamId: ev.winner_team_id,
+          configFrozen: Boolean(ev.config_frozen),
+          commonAccessCodeVersion: ev.common_access_code_version,
+        },
+        settings,
+        stats: { totalTeams: teamCount || 0 },
+        recentAudit: recentAudit || [],
+      });
+    }
+
+    if (req.method === 'GET' && path === '/monitor') {
+      const meta = computeDisplayMeta(ev, settings);
+      const [{ data: teams }, { data: presenceRows }, { data: comps }, { data: tasks }, { data: unlocks }, { data: frags }, { data: ledger }] = await Promise.all([
+        sb.from('teams').select('*').eq('event_id', ev.id).order('created_at', { ascending: true }),
+        sb.from('team_presence').select('*').eq('event_id', ev.id),
+        sb.from('task_completions').select('team_id, task_id').eq('revoked', false),
+        sb.from('tasks').select('id, category').eq('event_id', ev.id),
+        sb.from('unlock_attempts').select('team_id').eq('is_correct', true),
+        sb.from('fragment_unlocks').select('team_id'),
+        sb.from('point_ledger').select('team_id, delta').eq('event_id', ev.id),
+      ]);
+      const presMap = new Map((presenceRows || []).map((p: any) => [p.team_id, p]));
+      const taskCat = new Map((tasks || []).map((t: any) => [t.id, t.category]));
+      const entries = (teams || []).map((t: any) => {
+        const p = presMap.get(t.id);
+        const recent = p?.last_heartbeat_at && Date.now() - new Date(p.last_heartbeat_at).getTime() < 45_000;
+        const presence: 'ONLINE' | 'RECONNECTING' | 'OFFLINE' = recent ? 'ONLINE' : t.logged_in_at ? 'RECONNECTING' : 'OFFLINE';
+        const myComps = (comps || []).filter((c: any) => c.team_id === t.id && taskCat.has(c.task_id));
+        const tech = myComps.filter((c: any) => taskCat.get(c.task_id) === 'TECHNICAL').length;
+        const fun = myComps.length - tech;
+        const pts = (ledger || []).filter((l: any) => l.team_id === t.id).reduce((s: number, l: any) => s + Number(l.delta || 0), 0);
+        return {
+          teamId: t.id,
+          teamCode: t.team_code,
+          name: t.name,
+          leaderEmail: t.leader_email,
+          members: Array.isArray(t.members_json) ? t.members_json : [],
+          state: t.state,
+          currentRound: t.state,
+          unlockSetNumber: t.unlock_set_number,
+          hasLoggedIn: Boolean(t.logged_in_at),
+          loggedInAt: t.logged_in_at,
+          presence,
+          online: presence === 'ONLINE',
+          activeSessionCount: presence === 'ONLINE' ? 1 : 0,
+          liveWsCount: presence === 'ONLINE' ? 1 : 0,
+          round1Ready: Boolean(t.round1_ready),
+          round1ReadyAt: t.round1_ready_at,
+          readinessStatus: t.round1_ready ? 'READY' : 'WAITING',
+          unlockCompletedCount: Math.min(5, (unlocks || []).filter((u: any) => u.team_id === t.id).length),
+          tasksCompletedCount: myComps.length,
+          techCompletedCount: tech,
+          funCompletedCount: fun,
+          fragmentsCount: (frags || []).filter((f: any) => f.team_id === t.id).length,
+          totalProgressPct: Math.min(100, Math.round((myComps.length / 25) * 100)),
+          points: settings.gameplay.penalties.allowNegativeScore ? pts : Math.max(0, pts),
+          tabWarningCount: t.tab_warning_count || 0,
+          eliminationReason: t.elimination_reason,
+          checkpointReachedAt: t.checkpoint_reached_at,
+          checkpointElapsedMs: t.checkpoint_reached_at ? computeEffectiveElapsedMs(ev, Number(t.time_extension_ms || 0), t.checkpoint_reached_at) : null,
+          checkpointRank: t.checkpoint_rank,
+          qualificationStatus: t.qualification_status,
+          checkpoint2ReachedAt: t.checkpoint2_reached_at,
+          checkpoint2ElapsedMs: t.checkpoint2_reached_at ? computeEffectiveElapsedMs(ev, Number(t.time_extension_ms || 0), t.checkpoint2_reached_at) : null,
+          checkpoint2Rank: t.checkpoint2_rank,
+          checkpoint2Status: t.checkpoint2_status,
+          finishedAt: t.finished_at,
+          lastHeartbeatAt: p?.last_heartbeat_at || t.last_heartbeat_at,
+          lastActivityAt: t.last_activity_at,
+        };
+      });
+
+      return jsonResponse(req, 200, {
+        serverTime: new Date().toISOString(),
+        event: {
+          id: ev.id,
+          isDemo: false,
+          status: ev.status,
+          displayStatus: meta.displayStatus,
+          countdownToStartMs: meta.countdownToStartMs,
+          checkpointStatus: ev.checkpoint_status,
+          checkpoint2Status: ev.checkpoint2_status,
+        },
+        summary: {
+          totalRegistered: entries.length,
+          loggedIn: entries.filter((e: any) => e.hasLoggedIn).length,
+          online: entries.filter((e: any) => e.presence === 'ONLINE').length,
+          reconnecting: entries.filter((e: any) => e.presence === 'RECONNECTING').length,
+          ready: entries.filter((e: any) => e.round1Ready).length,
+          offline: entries.filter((e: any) => e.presence === 'OFFLINE').length,
+          notLoggedIn: entries.filter((e: any) => !e.hasLoggedIn).length,
+        },
+        teams: entries,
+      });
+    }
+
+    if (req.method === 'GET' && path === '/violations') {
+      const [{ data: warnings }, { data: retries }, { data: teams }] = await Promise.all([
+        sb.from('team_tab_warnings').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100),
+        sb.from('question_retry_events').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100),
+        sb.from('teams').select('id, name, team_code, state, elimination_reason, tab_warning_count').eq('event_id', ev.id),
+      ]);
+      const tMap = new Map((teams || []).map((t: any) => [t.id, t]));
+      const feed = [
+        ...(warnings || []).map((w: any) => {
+          const t = tMap.get(w.team_id);
+          return {
+            id: w.id,
+            kind: 'TAB_SWITCH',
+            teamId: w.team_id,
+            teamName: t?.name || 'Team',
+            teamCode: t?.team_code || '',
+            incident: `Tab switch (${w.relevant_round})`,
+            warningLabel: `Warning ${w.warning_number}/3`,
+            warningNumber: w.warning_number,
+            pointsDelta: -Number(w.penalty_applied || 0),
+            previousScore: w.previous_score || 0,
+            newScore: w.new_score || 0,
+            teamState: t?.state || 'UNKNOWN',
+            eliminationReason: t?.elimination_reason || null,
+            createdAt: w.created_at,
+          };
+        }),
+        ...(retries || []).map((r: any) => {
+          const t = tMap.get(r.team_id);
+          return {
+            id: r.id,
+            kind: 'QUESTION_RETRY',
+            teamId: r.team_id,
+            teamName: t?.name || 'Team',
+            teamCode: t?.team_code || '',
+            incident: `${r.question_label} retry #${r.retry_number}`,
+            warningLabel: `Retry #${r.retry_number}`,
+            warningNumber: null,
+            pointsDelta: -Number(r.penalty_applied || 0),
+            previousScore: r.previous_score || 0,
+            newScore: r.new_score || 0,
+            teamState: t?.state || 'UNKNOWN',
+            eliminationReason: t?.elimination_reason || null,
+            createdAt: r.created_at,
+          };
+        }),
+      ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      return jsonResponse(req, 200, {
+        kpis: {
+          totalTabWarnings: (warnings || []).length,
+          teamsWith1Warning: (teams || []).filter((t: any) => t.tab_warning_count === 1).length,
+          teamsWith2Warnings: (teams || []).filter((t: any) => t.tab_warning_count === 2).length,
+          teamsEliminatedByWarnings: (teams || []).filter((t: any) => t.state === 'ELIMINATED' && (t.tab_warning_count || 0) >= 3).length,
+          totalQuestionRetries: (retries || []).length,
+          totalPointsDeducted: feed.reduce((s, f) => s + Math.abs(f.pointsDelta), 0),
+        },
+        feed,
+      });
+    }
+
+    // Access code management
+    if (path === '/access-code') {
+      if (req.method === 'GET') {
+        const plain = await decryptServerSecret(ev.common_access_code_encrypted);
+        return jsonResponse(req, 200, {
+          accessCode: plain,
+          configured: Boolean(plain),
+          version: ev.common_access_code_version || 1,
+          updatedAt: ev.common_access_code_updated_at,
+          lockedByEventStart: ev.status === 'RUNNING' || ev.status === 'PAUSED' || ev.status === 'ENDED',
+        });
+      }
+      if (req.method === 'PUT') {
+        const body = await req.json().catch(() => ({}));
+        const started = ev.status === 'RUNNING' || ev.status === 'PAUSED' || ev.status === 'ENDED';
+        if (started && !body.emergencyOverride) {
+          return jsonResponse(req, 409, { error: 'Emergency override required after competition start.', code: 'OVERRIDE_REQUIRED' });
+        }
+        const nextCode = body.generate ? generateFourDigitCode() : String(body.accessCode || '').trim();
+        if (!/^\d{4}$/.test(nextCode)) {
+          return jsonResponse(req, 400, { error: 'Access code must be strictly 4 digits.', code: 'INVALID_CODE_FORMAT' });
+        }
+        const nextVersion = Number(ev.common_access_code_version || 1) + 1;
+        const hash = await hashSecret(nextCode);
+        const enc = await encryptServerSecret(nextCode);
+        const now = new Date().toISOString();
+        await sb.from('events').update({
+          common_access_code_hash: hash,
+          common_access_code_encrypted: enc,
+          common_access_code_version: nextVersion,
+          common_access_code_updated_at: now,
+          updated_at: now,
+        }).eq('id', ev.id);
+        await sb.from('event_access_codes').update({ is_active: false }).eq('event_id', ev.id);
+        await sb.from('event_access_codes').insert({
+          event_id: ev.id,
+          version_number: nextVersion,
+          code_hash: hash,
+          code_ciphertext: enc,
+          is_active: true,
+          created_by: staff.id,
+          reason: body.reason || 'Admin code update',
+          emergency_override: Boolean(body.emergencyOverride),
+        });
+        await recordAudit(sb, {
+          eventId: ev.id,
+          actorId: staff.id,
+          actorRole: staff.role,
+          actorName: staff.display_name,
+          action: body.emergencyOverride ? 'EMERGENCY_ACCESS_CODE_ROTATED' : 'ACCESS_CODE_ROTATED',
+          reason: body.reason || null,
+          afterState: { version: nextVersion },
+        });
+        return jsonResponse(req, 200, { ok: true, accessCode: nextCode, version: nextVersion, updatedAt: now });
+      }
+    }
+
+    // Event lifecycle controls
+    const evActionMatch = path.match(/^\/event\/(start|pause|resume|end|reset|confirm-winner)$/);
+    if (req.method === 'POST' && evActionMatch) {
+      const action = evActionMatch[1];
+      const body = await req.json().catch(() => ({}));
+      const now = new Date().toISOString();
+      if (action === 'start') {
+        await sb.from('events').update({ status: 'RUNNING', started_at: ev.started_at || now, paused_at: null, config_frozen: true, updated_at: now }).eq('id', ev.id);
+        await sb.from('teams').update({ state: 'UNLOCK_ACTIVE', unlock_started_at: now, updated_at: now }).eq('event_id', ev.id).eq('state', 'REGISTERED');
+        await recordActivity(sb, ev.id, null, 'EVENT_STARTED', 'FULL HOUSE event started by administrator.');
+      } else if (action === 'pause' && ev.status === 'RUNNING') {
+        await sb.from('events').update({ status: 'PAUSED', paused_at: now, updated_at: now }).eq('id', ev.id);
+        await recordActivity(sb, ev.id, null, 'EVENT_PAUSED', 'Event paused by administrator.');
+      } else if (action === 'resume' && ev.status === 'PAUSED') {
+        const pausedMs = ev.paused_at ? Date.now() - new Date(ev.paused_at).getTime() : 0;
+        await sb.from('events').update({ status: 'RUNNING', paused_at: null, total_paused_ms: Number(ev.total_paused_ms || 0) + Math.max(0, pausedMs), updated_at: now }).eq('id', ev.id);
+        await recordActivity(sb, ev.id, null, 'EVENT_RESUMED', 'Event resumed by administrator.');
+      } else if (action === 'end') {
+        await sb.from('events').update({ status: 'ENDED', ended_at: now, updated_at: now }).eq('id', ev.id);
+        await recordActivity(sb, ev.id, null, 'EVENT_ENDED', 'Event marked completed.');
+      } else if (action === 'confirm-winner' && body.teamId) {
+        await sb.from('events').update({ winner_team_id: body.teamId, won_at: ev.won_at || now, winner_confirmed_by_host: true, updated_at: now }).eq('id', ev.id);
+        await broadcastRealtime(sb, 'winner:declared', { teamId: body.teamId });
+      } else if (action === 'reset') {
+        const { data: teams } = await sb.from('teams').select('id').eq('event_id', ev.id);
+        const ids = (teams || []).map((t: any) => t.id);
+        if (ids.length > 0) {
+          await sb.from('unlock_attempts').delete().in('team_id', ids);
+          await sb.from('task_attempts').delete().in('team_id', ids);
+          await sb.from('task_completions').delete().in('team_id', ids);
+          await sb.from('fragment_unlocks').delete().in('team_id', ids);
+          await sb.from('puzzle_placements').delete().in('team_id', ids);
+          await sb.from('team_tab_warnings').delete().in('team_id', ids);
+          await sb.from('feedback_responses').delete().in('team_id', ids);
+          await sb.from('point_ledger').delete().eq('event_id', ev.id);
+          await sb.from('teams').update({
+            state: 'REGISTERED',
+            round1_ready: false,
+            round1_ready_at: null,
+            unlock_started_at: null,
+            unlock_completed_at: null,
+            checkpoint_reached_at: null,
+            checkpoint_rank: null,
+            qualification_status: 'PENDING',
+            checkpoint2_reached_at: null,
+            checkpoint2_rank: null,
+            checkpoint2_status: 'PENDING',
+            tab_warning_count: 0,
+            elimination_reason: null,
+            eliminated_at: null,
+            finished_at: null,
+            updated_at: now,
+          }).in('id', ids);
+        }
+        await sb.from('events').update({
+          status: 'READY',
+          checkpoint_status: 'OPEN',
+          checkpoint2_status: 'OPEN',
+          started_at: null,
+          paused_at: null,
+          total_paused_ms: 0,
+          ended_at: null,
+          winner_team_id: null,
+          won_at: null,
+          winner_confirmed_by_host: false,
+          config_frozen: false,
+          updated_at: now,
+        }).eq('id', ev.id);
+      }
+      await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: `EVENT_${action.toUpperCase()}`, reason: body.reason || null });
+      await broadcastRealtime(sb, 'event:status', { action });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    // Teams CRUD, test-team generation & bulk-delete
+    if (req.method === 'GET' && path === '/teams') {
+      const { data: teams } = await sb.from('teams').select('*').eq('event_id', ev.id).order('created_at', { ascending: true });
+      return jsonResponse(req, 200, { teams: teams || [] });
+    }
+
+    if (req.method === 'POST' && path === '/teams') {
+      const body = await req.json().catch(() => ({}));
+      const name = String(body.name || '').trim();
+      const email = String(body.leaderEmail || '').trim().toLowerCase();
+      if (!name || !email) return jsonResponse(req, 400, { error: 'Team name and leaderEmail are required', code: 'INVALID_INPUT' });
+      const teamCode = body.teamCode || `FH-${Math.floor(100 + Math.random() * 900)}`;
+      const { data: created, error } = await sb.from('teams').insert({
+        event_id: ev.id,
+        team_code: teamCode,
+        name,
+        leader_email: email,
+        members_json: Array.isArray(body.members) ? body.members : [],
+        unlock_set_number: Number(body.unlockSetNumber || 1),
+        state: ev.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED',
+      }).select('*').single();
+      if (error) return jsonResponse(req, 409, { error: error.message, code: 'CONFLICT' });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 201, { team: { id: created.id, teamCode: created.team_code, name: created.name, leaderEmail: created.leader_email, unlockSetNumber: created.unlock_set_number } });
+    }
+
+    if (req.method === 'POST' && path === '/teams/generate-test-teams') {
+      const { data: existing } = await sb.from('teams').select('name, leader_email').eq('event_id', ev.id);
+      const existingNames = new Set((existing || []).map((t: any) => String(t.name).toLowerCase()));
+      const created: any[] = [];
+      for (let i = 0; i < 30; i++) {
+        const suffix = testTeamSuffix(i);
+        const name = `Team ${suffix}`;
+        if (existingNames.has(name.toLowerCase())) continue;
+        const email = `team.${suffix.toLowerCase()}@test.fullhouse.local`;
+        const { data: row } = await sb.from('teams').insert({
+          event_id: ev.id,
+          team_code: `TST-${String(i + 1).padStart(2, '0')}`,
+          name,
+          leader_email: email,
+          is_demo: false,
+          state: ev.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED',
+          unlock_set_number: (i % 3) + 1,
+        }).select('id, name, leader_email').maybeSingle();
+        if (row) created.push(row);
+      }
+      await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: 'GENERATE_TEST_TEAMS', afterState: { count: created.length } });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true, createdCount: created.length, teams: created });
+    }
+
+    if (req.method === 'POST' && path === '/teams/bulk-delete') {
+      const body = await req.json().catch(() => ({}));
+      const ids = Array.isArray(body.teamIds) ? body.teamIds.map(String) : [];
+      if (ids.length === 0) return jsonResponse(req, 400, { error: 'Select at least one team.', code: 'INVALID_INPUT' });
+      const { error } = await sb.from('teams').delete().eq('event_id', ev.id).in('id', ids);
+      if (error) return jsonResponse(req, 500, { error: error.message, code: 'DELETE_FAILED' });
+      await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: 'BULK_DELETE_TEAMS', reason: body.reason || null, afterState: { deletedIds: ids } });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true, deletedCount: ids.length });
+    }
+
+    const singleTeamMatch = path.match(/^\/teams\/([^/]+)$/);
+    if (singleTeamMatch) {
+      const tid = decodeURIComponent(singleTeamMatch[1]);
+      if (req.method === 'DELETE') {
+        await sb.from('teams').delete().eq('id', tid).eq('event_id', ev.id);
+        await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+        return jsonResponse(req, 200, { ok: true });
+      }
+      if (req.method === 'GET') {
+        const [{ data: team }, { data: ledger }, { data: snaps }, { data: completions }] = await Promise.all([
+          sb.from('teams').select('*').eq('id', tid).eq('event_id', ev.id).single(),
+          sb.from('point_ledger').select('*').eq('team_id', tid).order('created_at', { ascending: false }),
+          sb.from('recovery_snapshots').select('*').eq('team_id', tid).order('created_at', { ascending: false }).limit(10),
+          sb.from('task_completions').select('*, tasks(code, title)').eq('team_id', tid).eq('revoked', false),
+        ]);
+        return jsonResponse(req, 200, { team, ledger: ledger || [], snapshots: snaps || [], completions: completions || [] });
+      }
+    }
+
+    // Export CSV
+    const exportMatch = path.match(/^\/export\/(teams|completions|checkpoints)$/);
+    if (req.method === 'GET' && exportMatch) {
+      const type = exportMatch[1];
+      const lb = await buildLeaderboard(sb);
+      const lines = ['Rank,Team,State,Tasks,Points,Qualification'];
+      for (const t of lb.teams) {
+        lines.push(`${t.rank},"${t.teamName.replace(/"/g, '""')}",${t.state},${t.tasksCompleted},${t.points},${t.qualificationStatus}`);
+      }
+      return new Response(lines.join('\n'), {
+        status: 200,
+        headers: {
+          ...buildCorsHeaders(req),
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="fullhouse-${type}.csv"`,
+        },
+      });
+    }
+
+    // Settings, Stations, Staff, Volunteers, Tasks, Questions, Audit, Activity
+    if (path === '/settings') {
+      if (req.method === 'GET') return jsonResponse(req, 200, { event: { id: ev.id, name: ev.name }, settings });
+      if (req.method === 'PUT') {
+        const body = await req.json().catch(() => ({}));
+        await sb.from('event_settings').upsert({
+          event_id: ev.id,
+          branding_json: body.branding ?? settings.branding,
+          timers_json: body.timers ?? settings.timers,
+          gameplay_json: body.gameplay ?? settings.gameplay,
+          feedback_json: body.feedback ?? settings.feedback,
+          scoring_mode: body.scoringMode ?? settings.scoringMode,
+          scoring_rules_json: body.scoringRules ?? settings.scoringRules,
+          tech_warz_enabled: body.techWarzEnabled ?? settings.techWarzEnabled,
+          tech_warz_config_json: body.techWarzConfig ?? settings.techWarzConfig,
+          leaderboard_visible: body.leaderboardVisible ?? settings.leaderboardVisible,
+          updated_at: new Date().toISOString(),
+        });
+        await broadcastRealtime(sb, 'event:status', { settingsUpdated: true });
+        await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+        return jsonResponse(req, 200, { ok: true, settings: await getEventSettings(sb, ev.id) });
+      }
+    }
+
+    if (req.method === 'GET' && path === '/activity') {
+      const { data: rows } = await sb.from('team_activity').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100);
+      return jsonResponse(req, 200, { activity: rows || [] });
+    }
+    if (req.method === 'GET' && path === '/audit') {
+      const { data: rows } = await sb.from('audit_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100);
+      return jsonResponse(req, 200, { audit: rows || [] });
+    }
+    if (req.method === 'GET' && path === '/unlock-questions') {
+      const { data: rows } = await sb.from('unlock_questions').select('*').eq('event_id', ev.id).order('set_number', { ascending: true }).order('question_order', { ascending: true });
+      return jsonResponse(req, 200, { questions: rows || [] });
+    }
+    if (req.method === 'GET' && path === '/tasks') {
+      const { data: rows } = await sb.from('tasks').select('*').eq('event_id', ev.id).order('cell_index', { ascending: true });
+      return jsonResponse(req, 200, { configFrozen: Boolean(ev.config_frozen), tasks: rows || [] });
+    }
+    if (req.method === 'GET' && path === '/stations') {
+      const [{ data: stations }, { data: staffRows }] = await Promise.all([
+        sb.from('stations').select('*').eq('event_id', ev.id).order('code', { ascending: true }),
+        sb.from('staff_users').select('id, username, display_name, role, assigned_station_id, active').eq('event_id', ev.id).is('deleted_at', null),
+      ]);
+      return jsonResponse(req, 200, { stations: stations || [], staff: staffRows || [] });
+    }
+    if (req.method === 'GET' && path === '/volunteers/scan-history') {
+      const { data: scans } = await sb.from('volunteer_scan_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100);
+      return jsonResponse(req, 200, { scans: scans || [] });
+    }
+    if (req.method === 'GET' && path === '/fragments') {
+      const { data: fragments } = await sb.from('fragments').select('*').eq('event_id', ev.id).order('correct_slot', { ascending: true });
+      return jsonResponse(req, 200, { fragments: fragments || [] });
+    }
+    if (req.method === 'GET' && path === '/tech-warz') {
+      return jsonResponse(req, 200, { standings: [] });
+    }
+    if (req.method === 'POST' && path === '/poster/upload') {
+      const form = await req.formData().catch(() => null);
+      const file = form?.get('poster');
+      if (!(file instanceof File)) return jsonResponse(req, 400, { error: 'Poster image file required.', code: 'INVALID_INPUT' });
+      const ext = file.name.split('.').pop() || 'png';
+      const storagePath = `posters/${ev.id}/poster-${Date.now()}.${ext}`;
+      const { error: upErr } = await sb.storage.from('poster-fragments').upload(storagePath, file, { upsert: true, contentType: file.type || 'image/png' });
+      if (upErr) return jsonResponse(req, 500, { error: upErr.message, code: 'UPLOAD_FAILED' });
+      await sb.from('event_settings').update({ poster_path: storagePath }).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true, posterPath: storagePath });
+    }
+
+    if (req.method === 'POST' && path === '/teams/import-structured') {
+      const body = await req.json().catch(() => ({}));
+      const rows = Array.isArray(body.teams) ? body.teams : [];
+      let inserted = 0;
+      const errors: Array<{ row: number; reason: string }> = [];
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const name = String(r.name || '').trim();
+        const email = String(r.leaderEmail || '').trim().toLowerCase();
+        if (!name || !email) {
+          errors.push({ row: i + 1, reason: 'Missing name or leaderEmail' });
+          continue;
+        }
+        const { error } = await sb.from('teams').insert({
+          event_id: ev.id,
+          team_code: r.teamCode || `IMP-${String(i + 1).padStart(3, '0')}`,
+          name,
+          leader_email: email,
+          members_json: Array.isArray(r.members) ? r.members : [],
+          unlock_set_number: ((inserted % 3) + 1),
+          state: ev.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED',
+        });
+        if (error) errors.push({ row: i + 1, reason: error.message });
+        else inserted++;
+      }
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true, importedCount: inserted, errors });
+    }
+
+    if (req.method === 'POST' && path === '/stations') {
+      const body = await req.json().catch(() => ({}));
+      const { data: st, error } = await sb.from('stations').insert({
+        event_id: ev.id,
+        code: String(body.code || `ST-${Math.floor(10 + Math.random() * 89)}`),
+        name: String(body.name || 'Verification Station'),
+        location_label: String(body.location || body.locationLabel || 'Main Hall'),
+        description: body.description ? String(body.description) : null,
+      }).select('*').single();
+      if (error) return jsonResponse(req, 409, { error: error.message, code: 'CONFLICT' });
+      return jsonResponse(req, 201, { station: st });
+    }
+
+    if (req.method === 'POST' && (path === '/volunteers' || path === '/staff')) {
+      const body = await req.json().catch(() => ({}));
+      const plainCode = String(body.accessCode || body.password || generateFourDigitCode() + generateFourDigitCode()).trim();
+      const { data: created, error } = await sb.from('staff_users').insert({
+        event_id: ev.id,
+        username: String(body.username || `vol-${Date.now()}`),
+        display_name: String(body.displayName || 'Station Volunteer'),
+        role: path === '/volunteers' ? 'STATION_VOLUNTEER' : String(body.role || 'EVENT_ADMIN'),
+        password_hash: await hashSecret(plainCode),
+        assigned_station_id: body.assignedStationId || null,
+        active: true,
+      }).select('id, username, display_name, role, assigned_station_id, active').single();
+      if (error) return jsonResponse(req, 409, { error: error.message, code: 'CONFLICT' });
+      return jsonResponse(req, 201, { staff: created, accessCode: plainCode });
+    }
+
+    const regenVolMatch = path.match(/^\/volunteers\/([^/]+)\/regenerate-code$/);
+    if (req.method === 'POST' && regenVolMatch) {
+      const vid = decodeURIComponent(regenVolMatch[1]);
+      const nextCode = `VOL-${generateFourDigitCode()}`;
+      await sb.from('staff_users').update({ password_hash: await hashSecret(nextCode) }).eq('id', vid).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true, accessCode: nextCode });
+    }
+
+    const delVolMatch = path.match(/^\/volunteers\/([^/]+)$/);
+    if (req.method === 'DELETE' && delVolMatch) {
+      const vid = decodeURIComponent(delVolMatch[1]);
+      await sb.from('staff_users').update({ active: false, deleted_at: new Date().toISOString() }).eq('id', vid).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    const staffPutMatch = path.match(/^\/staff\/([^/]+)$/);
+    if (req.method === 'PUT' && staffPutMatch) {
+      const sid = decodeURIComponent(staffPutMatch[1]);
+      const body = await req.json().catch(() => ({}));
+      const upd: Record<string, unknown> = {};
+      if (body.displayName !== undefined) upd.display_name = body.displayName;
+      if (body.active !== undefined) upd.active = Boolean(body.active);
+      if (body.assignedStationId !== undefined) upd.assigned_station_id = body.assignedStationId;
+      await sb.from('staff_users').update(upd).eq('id', sid).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    const uqPutMatch = path.match(/^\/unlock-questions\/([^/]+)$/);
+    if (req.method === 'PUT' && uqPutMatch) {
+      const qid = decodeURIComponent(uqPutMatch[1]);
+      const body = await req.json().catch(() => ({}));
+      await sb.from('unlock_questions').update({
+        title: body.title,
+        prompt: body.prompt,
+        hint: body.hint,
+        accepted_answers_json: body.acceptedAnswers,
+        code_character: body.codeCharacter,
+      }).eq('id', qid).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    const taskPutMatch = path.match(/^\/tasks\/([^/]+)$/);
+    if (req.method === 'PUT' && taskPutMatch) {
+      const tid = decodeURIComponent(taskPutMatch[1]);
+      const body = await req.json().catch(() => ({}));
+      await sb.from('tasks').update({
+        title: body.title,
+        prompt: body.prompt,
+        code_snippet: body.codeSnippet ?? null,
+        accepted_answers_json: body.acceptedAnswers ?? [],
+        options_json: body.options ?? [],
+      }).eq('id', tid).eq('event_id', ev.id);
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && path === '/scoring/adjust') {
+      const body = await req.json().catch(() => ({}));
+      const delta = Number(body.delta || 0);
+      if (!body.teamId || !delta) return jsonResponse(req, 400, { error: 'teamId and non-zero delta required', code: 'INVALID_INPUT' });
+      await sb.from('point_ledger').insert({
+        event_id: ev.id,
+        team_id: body.teamId,
+        delta,
+        reason_type: 'ADMIN_ADJUSTMENT',
+        actor_id: staff.id,
+        notes: body.reason || 'Manual point adjustment',
+      });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && (path === '/checkpoint/preview' || path === '/checkpoint2/preview')) {
+      const lb = await buildLeaderboard(sb);
+      const elimCount = Number(path.includes('checkpoint2') ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount);
+      return jsonResponse(req, 200, {
+        checkpointStatus: path.includes('checkpoint2') ? ev.checkpoint2_status : ev.checkpoint_status,
+        eliminationCount: elimCount,
+        rankedTeams: lb.teams,
+      });
+    }
+
+    if (req.method === 'POST' && (path === '/checkpoint/finalize' || path === '/checkpoint2/finalize')) {
+      const body = await req.json().catch(() => ({}));
+      const isCp2 = path.includes('checkpoint2');
+      const lb = await buildLeaderboard(sb);
+      const activeTeams = lb.teams.filter((t) => t.state !== 'ELIMINATED' && t.state !== 'EXPIRED');
+      const elimCount = Math.max(0, Number(body.eliminationCount ?? (isCp2 ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount)));
+      const cutoffIdx = Math.max(0, activeTeams.length - elimCount);
+      const now = new Date().toISOString();
+      for (let i = 0; i < activeTeams.length; i++) {
+        const t = activeTeams[i];
+        const eliminated = i >= cutoffIdx;
+        if (!isCp2) {
+          await sb.from('teams').update({
+            checkpoint_rank: i + 1,
+            qualification_status: eliminated ? 'ELIMINATED' : 'QUALIFIED',
+            state: eliminated ? 'ELIMINATED' : 'BINGO_OPEN',
+            elimination_reason: eliminated ? 'Eliminated at Checkpoint 1 cutoff.' : null,
+            eliminated_at: eliminated ? now : null,
+            updated_at: now,
+          }).eq('id', t.teamId);
+        } else {
+          await sb.from('teams').update({
+            checkpoint2_rank: i + 1,
+            checkpoint2_status: eliminated ? 'ELIMINATED' : 'QUALIFIED',
+            state: eliminated ? 'ELIMINATED' : 'REVEAL_ACTIVE',
+            elimination_reason: eliminated ? 'Eliminated at Checkpoint 2 cutoff.' : null,
+            eliminated_at: eliminated ? now : null,
+            updated_at: now,
+          }).eq('id', t.teamId);
+        }
+      }
+      await sb.from('events').update(isCp2 ? { checkpoint2_status: 'FINALIZED' } : { checkpoint_status: 'FINALIZED' }).eq('id', ev.id);
+      await sb.from('checkpoints').insert({
+        event_id: ev.id,
+        checkpoint_number: isCp2 ? 2 : 1,
+        finalized_by: staff.id,
+        elimination_count: elimCount,
+        snapshot_json: { totalActive: activeTeams.length, eliminationCount: elimCount },
+      });
+      await broadcastRealtime(sb, 'event:status', { checkpointFinalized: isCp2 ? 2 : 1 });
+      await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+      return jsonResponse(req, 200, { ok: true, eliminatedCount: elimCount });
+    }
+
+    return jsonResponse(req, 404, { error: `Unknown admin route: ${path}`, code: 'NOT_FOUND' });
+  } catch (err) {
+    return jsonResponse(req, 500, { error: (err as Error).message || 'Admin Edge error', code: 'INTERNAL_ERROR' });
+  }
+});

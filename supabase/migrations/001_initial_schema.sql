@@ -10,13 +10,20 @@ CREATE TABLE IF NOT EXISTS events (
   name TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'READY', 'RUNNING', 'PAUSED', 'ENDED')),
   checkpoint_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (checkpoint_status IN ('OPEN', 'FINALIZED')),
+  checkpoint2_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (checkpoint2_status IN ('OPEN', 'FINALIZED')),
   started_at TIMESTAMPTZ,
   paused_at TIMESTAMPTZ,
   total_paused_ms BIGINT NOT NULL DEFAULT 0,
   ended_at TIMESTAMPTZ,
   checkpoint_deadline_at TIMESTAMPTZ,
   winner_team_id UUID,
+  winner_confirmed_by_host BOOLEAN NOT NULL DEFAULT FALSE,
   won_at TIMESTAMPTZ,
+  is_demo BOOLEAN NOT NULL DEFAULT FALSE,
+  common_access_code_hash TEXT,
+  common_access_code_encrypted TEXT,
+  common_access_code_version INTEGER NOT NULL DEFAULT 1,
+  common_access_code_updated_at TIMESTAMPTZ,
   config_frozen BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -45,8 +52,10 @@ CREATE TABLE IF NOT EXISTS staff_users (
   display_name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('SUPER_ADMIN', 'EVENT_ADMIN', 'STATION_VOLUNTEER')),
   password_hash TEXT NOT NULL,
+  access_code_hmac TEXT,
   assigned_station_id UUID,
   active BOOLEAN NOT NULL DEFAULT TRUE,
+  deleted_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -56,18 +65,32 @@ CREATE TABLE IF NOT EXISTS teams (
   event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
   team_code TEXT UNIQUE NOT NULL,
   name TEXT NOT NULL,
-  pin_hash TEXT NOT NULL,
+  leader_email TEXT,
+  pin_hash TEXT NOT NULL DEFAULT '',
+  pin_hmac TEXT,
+  is_demo BOOLEAN NOT NULL DEFAULT FALSE,
   state TEXT NOT NULL DEFAULT 'REGISTERED' CHECK (state IN (
     'REGISTERED', 'UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'CHECKPOINT_WAIT',
-    'BINGO_OPEN', 'REVEAL_ACTIVE', 'FINISHED', 'ELIMINATED', 'EXPIRED'
+    'BINGO_OPEN', 'CHECKPOINT_2_WAIT', 'REVEAL_ACTIVE', 'FINISHED', 'ELIMINATED', 'EXPIRED'
   )),
   members_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  unlock_set_number INTEGER NOT NULL DEFAULT 1 CHECK (unlock_set_number BETWEEN 1 AND 3),
+  round1_ready BOOLEAN NOT NULL DEFAULT FALSE,
+  round1_ready_at TIMESTAMPTZ,
+  logged_in_at TIMESTAMPTZ,
+  last_activity_at TIMESTAMPTZ,
   unlock_started_at TIMESTAMPTZ,
   unlock_completed_at TIMESTAMPTZ,
   checkpoint_reached_at TIMESTAMPTZ,
   checkpoint_tx_seq BIGINT,
   checkpoint_rank INTEGER,
   qualification_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (qualification_status IN ('PENDING', 'QUALIFIED', 'ELIMINATED')),
+  checkpoint2_reached_at TIMESTAMPTZ,
+  checkpoint2_rank INTEGER,
+  checkpoint2_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (checkpoint2_status IN ('PENDING', 'QUALIFIED', 'ELIMINATED')),
+  tab_warning_count INTEGER NOT NULL DEFAULT 0,
+  elimination_reason TEXT,
+  eliminated_at TIMESTAMPTZ,
   finished_at TIMESTAMPTZ,
   time_extension_ms BIGINT NOT NULL DEFAULT 0,
   last_heartbeat_at TIMESTAMPTZ,
@@ -91,19 +114,21 @@ CREATE TABLE IF NOT EXISTS team_sessions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 6. Round 1 Unlock Questions
+-- 6. Round 1 Unlock Questions (3 balanced riddle sets)
 CREATE TABLE IF NOT EXISTS unlock_questions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  set_number INTEGER NOT NULL DEFAULT 1 CHECK (set_number BETWEEN 1 AND 3),
   question_order INTEGER NOT NULL CHECK (question_order BETWEEN 1 AND 5),
   title TEXT NOT NULL,
   prompt TEXT NOT NULL,
+  hint TEXT,
   dossier_tag TEXT NOT NULL,
   accepted_answers_json JSONB NOT NULL,
   normalization_json JSONB NOT NULL DEFAULT '{"trim":true,"caseInsensitive":true}'::jsonb,
   code_character TEXT NOT NULL,
   max_retries INTEGER NOT NULL DEFAULT 10,
-  UNIQUE (event_id, question_order)
+  UNIQUE (event_id, set_number, question_order)
 );
 
 -- 7. Round 1 Unlock Attempts
@@ -185,9 +210,41 @@ CREATE TABLE IF NOT EXISTS volunteer_approvals (
   task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   station_id UUID REFERENCES stations(id) ON DELETE SET NULL,
   volunteer_id UUID NOT NULL REFERENCES staff_users(id) ON DELETE RESTRICT,
+  volunteer_name_snapshot TEXT,
   decision TEXT NOT NULL CHECK (decision IN ('APPROVED', 'REJECTED', 'REVOKED')),
   notes TEXT,
+  qr_token_id UUID,
   idempotency_key TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 11b. QR Verification Tokens & Volunteer Scan Audit Logs
+CREATE TABLE IF NOT EXISTS qr_verification_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  station_id UUID REFERENCES stations(id) ON DELETE SET NULL,
+  token_jti TEXT UNIQUE NOT NULL,
+  token_hash TEXT UNIQUE NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  consumed_by_volunteer_id UUID REFERENCES staff_users(id) ON DELETE SET NULL,
+  revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS volunteer_scan_logs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  volunteer_id UUID NOT NULL REFERENCES staff_users(id) ON DELETE RESTRICT,
+  volunteer_name_snapshot TEXT NOT NULL,
+  station_id UUID REFERENCES stations(id) ON DELETE SET NULL,
+  team_id UUID REFERENCES teams(id) ON DELETE SET NULL,
+  task_id UUID REFERENCES tasks(id) ON DELETE SET NULL,
+  qr_token_id UUID REFERENCES qr_verification_tokens(id) ON DELETE SET NULL,
+  scan_outcome TEXT NOT NULL,
+  message TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -228,8 +285,10 @@ CREATE TABLE IF NOT EXISTS puzzle_placements (
 CREATE TABLE IF NOT EXISTS checkpoints (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  checkpoint_number INTEGER NOT NULL DEFAULT 1,
   finalized_by UUID REFERENCES staff_users(id) ON DELETE SET NULL,
   elimination_count INTEGER NOT NULL,
+  policy_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   snapshot_json JSONB NOT NULL,
   finalized_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -248,10 +307,60 @@ CREATE TABLE IF NOT EXISTS point_ledger (
   team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   delta INTEGER NOT NULL,
   reason_type TEXT NOT NULL,
+  penalty_type TEXT,
+  activity_ref TEXT,
+  previous_score INTEGER,
+  new_score INTEGER,
   reference_id TEXT,
   notes TEXT,
   actor_id UUID REFERENCES staff_users(id) ON DELETE SET NULL,
   reversed_entry_id UUID REFERENCES point_ledger(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS event_access_codes (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  version_number INTEGER NOT NULL,
+  code_hash TEXT NOT NULL,
+  code_ciphertext TEXT NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_by UUID REFERENCES staff_users(id) ON DELETE SET NULL,
+  reason TEXT,
+  emergency_override BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS team_tab_warnings (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  session_id UUID,
+  warning_number INTEGER NOT NULL CHECK (warning_number BETWEEN 1 AND 3),
+  detection_type TEXT NOT NULL DEFAULT 'VISIBILITY_HIDDEN',
+  relevant_round TEXT NOT NULL,
+  penalty_applied INTEGER NOT NULL DEFAULT 0,
+  resulting_warning_count INTEGER NOT NULL,
+  previous_score INTEGER NOT NULL DEFAULT 0,
+  new_score INTEGER NOT NULL DEFAULT 0,
+  idempotency_key TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (team_id, warning_number)
+);
+
+CREATE TABLE IF NOT EXISTS question_retry_events (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id UUID NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  attempt_id TEXT NOT NULL,
+  source_type TEXT NOT NULL CHECK (source_type IN ('ROUND1_UNLOCK', 'ROUND2_TASK')),
+  question_id TEXT NOT NULL,
+  question_label TEXT NOT NULL,
+  retry_number INTEGER NOT NULL,
+  penalty_applied INTEGER NOT NULL DEFAULT 0,
+  previous_score INTEGER NOT NULL DEFAULT 0,
+  new_score INTEGER NOT NULL DEFAULT 0,
+  idempotency_key TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

@@ -1,48 +1,87 @@
 import { db } from './db.js';
 import { config } from './config.js';
-import { hashSecret, randomId } from './security.js';
+import { encryptServerSecret, hashSecret, hmacLookup, randomId } from './security.js';
 import { generateDefaultPosterBuffer, splitPosterIntoFragments } from './poster.js';
 
-export async function seedInitialEventIfEmpty(): Promise<string> {
-  const existing = db.prepare('SELECT id FROM events LIMIT 1').get() as { id: string } | undefined;
-  if (existing) {
-    return existing.id;
-  }
-
+async function createEventInstance(opts: {
+  isDemo: boolean;
+  slug: string;
+  name: string;
+  includeStaff: boolean;
+}): Promise<string> {
   const now = new Date().toISOString();
-  const eventId = randomId('evt_');
+  const eventId = randomId(opts.isDemo ? 'evt_demo_' : 'evt_');
+  const commonCode = opts.isDemo ? config.defaultDemoTeamAccessCode : config.defaultCommonTeamAccessCode;
+  const codeHash = hashSecret(commonCode);
+  const codeEncrypted = encryptServerSecret(commonCode);
 
   db.prepare(`
-    INSERT INTO events (id, slug, name, status, checkpoint_status, config_frozen, tx_counter, created_at, updated_at)
-    VALUES (?, ?, ?, 'READY', 'OPEN', 0, 0, ?, ?)
-  `).run(eventId, 'full-house-2026', 'FULL HOUSE // THE LAST BYTE', now, now);
+    INSERT INTO events (
+      id, slug, name, status, checkpoint_status, checkpoint2_status,
+      is_demo, common_access_code_hash, common_access_code_encrypted, common_access_code_version, common_access_code_updated_at,
+      config_frozen, tx_counter, created_at, updated_at
+    ) VALUES (?, ?, ?, 'READY', 'OPEN', 'OPEN', ?, ?, ?, 1, ?, 0, 0, ?, ?)
+  `).run(
+    eventId,
+    opts.slug,
+    opts.name,
+    opts.isDemo ? 1 : 0,
+    codeHash,
+    codeEncrypted,
+    now,
+    now,
+    now
+  );
+
+  db.prepare(`
+    INSERT INTO event_access_codes (
+      id, event_id, version_number, code_hash, code_ciphertext, is_active, created_by, reason, emergency_override, created_at
+    ) VALUES (?, ?, 1, ?, ?, 1, NULL, 'Initial event 4-digit common access code', 0, ?)
+  `).run(randomId('eac_'), eventId, codeHash, codeEncrypted, now);
 
   const branding = {
-    title: 'THE LAST BYTE',
-    subtitle: 'The Missing Piece — Full House Competition',
-    department: 'Department of Computer Science & Engineering, DBIT',
-    association: 'In Association with AWS Academy',
-    eventDate: '2026-10-01',
-    coordinator: 'Mrs. Champa C H',
+    title: 'FULL HOUSE',
+    tagline: 'FILL EVERY BOX TO CLAIM THE HOUSE!',
+    supportingTagline: 'THREE ROUNDS. ONE MYSTERY POSTER.',
+    subtitle: 'Christmas Fest 2026',
+    institution: 'Don Bosco Institute of Technology',
+    department: 'Department of Computer Science and Engineering',
+    association: 'AWS Student Builder Group, DBIT',
+    eventDate: 'Thursday, 10 December 2026',
+    startTime: '9:30 AM',
+    scheduleSummary: '9:30 AM – 2:00 PM',
+    venue: 'Seminar Hall A-001',
+    workingVenueNote: 'Technical tasks take place in Seminar Hall A-001 / SH001 as confirmed by the host.',
+    coordinator: 'Mrs. Champa C H & Mrs. Shambhavi',
     incidentBriefing:
-      'Project X, a high-value prototype, vanished from the innovation lab just hours before demonstration. Navigate the digital case file, conquer sequential and physical challenges, collect hidden schematic fragments, and reconstruct the missing prototype before rival units call BINGO!',
+      'FULL HOUSE is a three-round team challenge built around technical problem-solving, physical campus challenges, and puzzle reconstruction. Unlock your 5×5 Bingo card in Round 1, complete all 25 tasks across Round 2 to collect hidden poster fragments, and race to reconstruct the mystery poster in Round 3.',
     rulesSummary: [
-      'Round 1 (The Unlock): Solve 5 investigative dossiers to assemble your 5-character team unlock code.',
-      'Round 2 (Bingo Mayhem): 5×5 grid with 13 technical and 12 physical tasks. First 10 technical tasks unlock sequentially.',
-      'Checkpoint: After T10, rankings freeze at the checkpoint deadline. Bottom 5 teams are eliminated per configured policy.',
-      'All 25 tasks are mandatory for Round 3. Row/column/diagonal lines do NOT win the game.',
-      'Round 3 (Reveal): Reconstruct all 16 poster fragments in the 4×4 board. First server-validated BINGO wins!'
+      'Round 1 (Unlock): Solve five sequential questions one at a time to obtain your 5-character unlock code.',
+      'Round 2 (Bingo Mayhem): 5×5 card with 13 technical and 12 physical tasks. First 10 technical tasks unlock sequentially.',
+      'Checkpoint 1: After completing T10, rankings freeze at Checkpoint 1 and five teams are eliminated.',
+      'Physical Tasks: Generate a single-use task QR on your phone and have a Station Volunteer scan it for automatic approval.',
+      'Round 3 (Reveal): Complete all 25 tasks to unseal the 16th fragment, drag-and-drop all 16 pieces into place, and call BINGO!',
     ],
     timezone: 'Asia/Kolkata',
+    schedule: [
+      { time: '9:30 – 9:50 AM', activity: 'Settling down & registrations', notes: 'Participant check-in, team IDs and website sign-in.' },
+      { time: '9:50 – 10:00 AM', activity: 'Introduction to Full House', notes: 'Briefing on the three rounds, rules and station procedures.' },
+      { time: '10:00 – 10:30 AM', activity: 'Round 01: Unlock (30 min)', notes: 'Solve five questions to obtain the five-character code and unlock the 5 × 5 card.' },
+      { time: '10:30 – 11:15 AM', activity: 'Round 02: Bingo Mayhem (45 min)', notes: 'Complete the first ten technical tasks sequentially. Bingo pauses at Checkpoint 1.' },
+      { time: '11:15 – 11:30 AM', activity: 'Checkpoint 1: Elimination (15 min)', notes: 'Pause gameplay, verify the time leaderboard, eliminate five teams and announce qualifiers.' },
+      { time: '11:30 AM onwards', activity: 'Round 02: Bingo Mayhem resumes', notes: 'All remaining 15 tasks open together: 3 technical and 12 fun tasks. Continue until all 25 are verified.' },
+      { time: 'On completing 25/25', activity: 'Round 03: Reveal', notes: 'Automatically unlock the final fragment for each team. Rebuild the 4 × 4 poster and call "Bingo!"' },
+      { time: '1:45 – 2:00 PM', activity: 'Winner announcement & prizes', notes: 'Verify the winning submission, announce results and distribute prizes.' },
+    ],
   };
 
   const timers = {
-    totalDurationMinutes: 60,
-    checkpointDeadlineMinutes: 30,
-    round1LabelDurationMin: 15,
-    round2LabelDurationMin: 30,
-    round3LabelDurationMin: 15,
-    scheduledStartAt: null as string | null,
+    totalDurationMinutes: 240,
+    checkpointDeadlineMinutes: 75,
+    round1LabelDurationMin: 30,
+    round2LabelDurationMin: 45,
+    round3LabelDurationMin: 45,
+    scheduledStartAt: '2026-12-10T04:30:00.000Z',
   };
 
   const gameplay = {
@@ -54,16 +93,36 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     stopSubmissionsAfterWinner: true,
     sequentialTechnicalCount: 10,
     sameFragmentMappingAllTeams: true,
+    winnerPolicyMode: 'DIGITAL_FIRST_VALID',
+    checkpoint2: {
+      enabled: false,
+      triggerMode: 'ON_25_COMPLETE',
+      rankingRule: 'ELAPSED_TIME_25',
+      eliminationCount: 5,
+      approvedByOrganizer: false,
+    },
+    penalties: {
+      tabSwitchPenaltyPoints: 2,
+      questionRetryPenaltyPoints: 1,
+      maxTabWarnings: 3,
+      allowNegativeScore: false,
+      penaltiesAffectPublicPoints: true,
+      tabMonitoringEnabled: true,
+      applyRetryPenaltyInRound1: true,
+      applyRetryPenaltyInRound2: true,
+      publicShowWarningCount: true,
+      penaltyPolicyConfirmed: true,
+    },
   };
 
   const feedback = {
     enabled: true,
     mandatory: false,
-    title: 'Checkpoint 1 — Field Operations Feedback',
+    title: 'Checkpoint 1 — Participant Feedback',
     questions: [
       { id: 'difficulty', label: 'How challenging were the first 10 technical tasks?', type: 'rating', required: true },
-      { id: 'clarity', label: 'Were the puzzle prompts and rules clear?', type: 'rating', required: true },
-      { id: 'notes', label: 'Any operational issues or remarks for organizers?', type: 'text', required: false },
+      { id: 'clarity', label: 'Were the task prompts and station instructions clear?', type: 'rating', required: true },
+      { id: 'notes', label: 'Any suggestions or notes for the organizers?', type: 'text', required: false },
     ],
   };
 
@@ -81,12 +140,7 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
 
   const techWarzConfig = {
     topQualifiersCount: 6,
-    stages: [
-      { key: 'SPEED_KILL', name: 'SPEED KILL', durationMin: 10, maxScore: 100, description: 'Rapid-fire technical, algorithmic, and logic sprint.' },
-      { key: 'DEBUG_OR_DIE', name: 'DEBUG OR DIE', durationMin: 10, maxScore: 100, description: 'Analyze corrupted security logs and repair broken snippets.' },
-      { key: 'REVEAL_DEFENSE', name: 'REVEAL DEFENSE', durationMin: 20, maxScore: 100, description: 'Present and defend the reconstructed Project X schematic.' },
-      { key: 'JUDGES', name: 'JUDGES EVALUATION', durationMin: 5, maxScore: 100, description: 'Final panel scoring and tie-resolution.' },
-    ],
+    stages: [],
   };
 
   db.prepare(`
@@ -106,14 +160,13 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     now
   );
 
-  // Seed Stations (from PDF page 4-5 notes, fully editable)
   const stationDefs = [
-    { code: 'SH001', name: 'SH001 Tech Arena', location_label: 'SH001', description: 'Primary technical verification & online lab hall' },
-    { code: 'A004', name: 'Station A004', location_label: 'Room A004', description: 'Physical challenge zone A004 (2 activities)' },
-    { code: 'SH-PHOTO', name: 'SH Photobooth & Memory', location_label: 'Seminar Hall', description: 'Photobooth and memory card station' },
-    { code: 'LIBRARY', name: 'Library Checkpoint', location_label: 'Central Library', description: 'Quiet deduction & word challenges' },
-    { code: 'SPORTS', name: 'Sports Zone', location_label: 'Sports Ground / Court', description: 'Dexterity and bottle-flip station' },
-    { code: 'CAFETERIA', name: 'Cafeteria Hub', location_label: 'Campus Cafeteria', description: 'Pitch, emoji, and rapid team games' },
+    { code: 'SH001', name: 'Seminar Hall A-001 / SH001', location_label: 'Seminar Hall A-001', description: 'Primary technical verification & online challenge hall' },
+    { code: 'A004', name: 'Station A004', location_label: 'Room A004', description: 'Physical challenge zone A004' },
+    { code: 'SH-PHOTO', name: 'Photobooth & Memory', location_label: 'Seminar Hall Foyer', description: 'Photobooth and memory card station' },
+    { code: 'LIBRARY', name: 'Library Checkpoint', location_label: 'Central Library', description: 'Word building and tongue twister station' },
+    { code: 'SPORTS', name: 'Sports Zone', location_label: 'Sports Court', description: 'Timer challenge and bottle flip station' },
+    { code: 'CAFETERIA', name: 'Cafeteria Hub', location_label: 'Campus Cafeteria', description: 'Pitch, emoji decode, and wrong answers only' },
   ];
 
   const stationIdByCode = new Map<string, string>();
@@ -126,104 +179,226 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     `).run(id, eventId, st.code, st.name, st.location_label, st.description);
   }
 
-  // Seed Staff Users (Super Admin, Event Admin, Station Volunteers)
-  const staffDefs = [
-    { username: config.defaultSuperAdminUser, displayName: 'Chief Organizer (Super Admin)', role: 'SUPER_ADMIN', pass: config.defaultSuperAdminPass, stationCode: null },
-    { username: config.defaultEventAdminUser, displayName: 'Event Controller (Admin)', role: 'EVENT_ADMIN', pass: config.defaultEventAdminPass, stationCode: null },
-    { username: 'vol_a004', displayName: 'Volunteer — A004', role: 'STATION_VOLUNTEER', pass: config.defaultVolunteerPass, stationCode: 'A004' },
-    { username: 'vol_sh', displayName: 'Volunteer — SH Photobooth', role: 'STATION_VOLUNTEER', pass: config.defaultVolunteerPass, stationCode: 'SH-PHOTO' },
-    { username: 'vol_library', displayName: 'Volunteer — Library', role: 'STATION_VOLUNTEER', pass: config.defaultVolunteerPass, stationCode: 'LIBRARY' },
-    { username: 'vol_sports', displayName: 'Volunteer — Sports', role: 'STATION_VOLUNTEER', pass: config.defaultVolunteerPass, stationCode: 'SPORTS' },
-    { username: 'vol_cafeteria', displayName: 'Volunteer — Cafeteria', role: 'STATION_VOLUNTEER', pass: config.defaultVolunteerPass, stationCode: 'CAFETERIA' },
-  ];
+  // Staff Accounts with single-field access codes (seeded on live event only)
+  if (opts.includeStaff) {
+    const staffDefs = [
+      { username: 'superadmin', displayName: 'Super Administrator', role: 'SUPER_ADMIN', accessCode: config.defaultSuperAdminAccessCode, stationCode: null },
+      { username: 'admin', displayName: 'Event Administrator', role: 'EVENT_ADMIN', accessCode: config.defaultAdminAccessCode, stationCode: null },
+      { username: 'vol_a004', displayName: 'Volunteer — Station A004', role: 'STATION_VOLUNTEER', accessCode: 'VOL-A004', stationCode: 'A004' },
+      { username: 'vol_sh', displayName: 'Volunteer — Photobooth', role: 'STATION_VOLUNTEER', accessCode: 'VOL-SH01', stationCode: 'SH-PHOTO' },
+      { username: 'vol_library', displayName: 'Volunteer — Library', role: 'STATION_VOLUNTEER', accessCode: 'VOL-LIB1', stationCode: 'LIBRARY' },
+      { username: 'vol_sports', displayName: 'Volunteer — Sports Zone', role: 'STATION_VOLUNTEER', accessCode: 'VOL-SPT1', stationCode: 'SPORTS' },
+      { username: 'vol_cafeteria', displayName: 'Volunteer — Cafeteria', role: 'STATION_VOLUNTEER', accessCode: 'VOL-CAF1', stationCode: 'CAFETERIA' },
+      { username: 'vol_roaming', displayName: 'Roaming Volunteer (All Stations)', role: 'STATION_VOLUNTEER', accessCode: 'VOL-ROAM', stationCode: null },
+    ];
 
-  for (const s of staffDefs) {
-    db.prepare(`
-      INSERT INTO staff_users (id, event_id, username, display_name, role, password_hash, assigned_station_id, active, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-    `).run(
-      randomId('usr_'),
-      eventId,
-      s.username,
-      s.displayName,
-      s.role,
-      hashSecret(s.pass),
-      s.stationCode ? stationIdByCode.get(s.stationCode) || null : null,
-      now
-    );
+    for (const s of staffDefs) {
+      db.prepare(`
+        INSERT INTO staff_users (id, event_id, username, display_name, role, password_hash, access_code_hmac, assigned_station_id, active, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      `).run(
+        `usr_${s.username}`,
+        eventId,
+        s.username,
+        s.displayName,
+        s.role,
+        hashSecret(s.accessCode),
+        hmacLookup(`staff_code:${s.accessCode}`),
+        s.stationCode ? stationIdByCode.get(s.stationCode) || null : null,
+        now
+      );
+    }
   }
 
-  // Seed Round 1 Unlock Questions (5 dossiers producing 5-char code: "B7X4K")
-  const unlockDefs = [
+  // Round 1 Unlock Questions — Three Balanced Riddle Code Game Sets (FISH9, BEAR2, KITE5)
+  const unlockDefs: Array<{
+    setNumber: 1 | 2 | 3;
+    order: number;
+    dossierTag: string;
+    title: string;
+    prompt: string;
+    hint: string | null;
+    acceptedAnswers: string[];
+    codeCharacter: string;
+  }> = [
+    // SET 1 — FISH9
     {
+      setNumber: 1,
       order: 1,
-      dossierTag: 'DOSSIER #01 // CIPHER',
-      title: 'Decode an Encrypted Message',
-      prompt: 'An intercepted lab hex packet reads: 42 59 54 45. Convert the ASCII hex sequence into a 4-letter word to reveal key segment #1.',
-      acceptedAnswers: ['BYTE'],
+      dossierTag: 'SET 1 // RIDDLE 01',
+      title: 'Riddle Code Game — Question 1',
+      prompt: "I'm not alive, but I grow. I have no lungs, but I need air. I have no mouth, but water kills me. What am I?",
+      hint: "Think of something that needs air but isn't alive.",
+      acceptedAnswers: ['FIRE'],
+      codeCharacter: 'F',
+    },
+    {
+      setNumber: 1,
+      order: 2,
+      dossierTag: 'SET 1 // RIDDLE 02',
+      title: 'Riddle Code Game — Question 2',
+      prompt: "I'm a solid when I'm cold and a puddle when I'm warm. What am I?",
+      hint: null,
+      acceptedAnswers: ['ICE'],
+      codeCharacter: 'I',
+    },
+    {
+      setNumber: 1,
+      order: 3,
+      dossierTag: 'SET 1 // RIDDLE 03',
+      title: 'Riddle Code Game — Question 3',
+      prompt: "I'm full of holes, yet I can still hold water. What am I?",
+      hint: null,
+      acceptedAnswers: ['SPONGE'],
+      codeCharacter: 'S',
+    },
+    {
+      setNumber: 1,
+      order: 4,
+      dossierTag: 'SET 1 // RIDDLE 04',
+      title: 'Riddle Code Game — Question 4',
+      prompt: 'What is 2 + 2 × 3? Turn your answer into a letter (1 = A, 2 = B, and so on).',
+      hint: 'Remember the order of operations.',
+      acceptedAnswers: ['H'],
+      codeCharacter: 'H',
+    },
+    {
+      setNumber: 1,
+      order: 5,
+      dossierTag: 'SET 1 // RIDDLE 05',
+      title: 'Riddle Code Game — Question 5',
+      prompt: 'A farmer has 17 sheep. All but 9 run away. How many sheep are left?',
+      hint: 'Read the wording slowly. Every word matters.',
+      acceptedAnswers: ['9', 'NINE'],
+      codeCharacter: '9',
+    },
+    // SET 2 — BEAR2
+    {
+      setNumber: 2,
+      order: 1,
+      dossierTag: 'SET 2 // RIDDLE 01',
+      title: 'Riddle Code Game — Question 1',
+      prompt: 'I have a neck but no head, and a cap but no hair. What am I?',
+      hint: 'Think of something you drink from.',
+      acceptedAnswers: ['BOTTLE'],
       codeCharacter: 'B',
     },
     {
+      setNumber: 2,
       order: 2,
-      dossierTag: 'DOSSIER #02 // SECURITY LOG',
-      title: 'Analyze a Security Log',
-      prompt: 'Lab terminal logs show failed SSH attempts at 02:14, 02:19, and a successful root breach 5 minutes after 02:19. How many total minutes elapsed from the first attempt (02:14) to the breach?',
-      acceptedAnswers: ['10', '10 minutes', 'ten'],
-      codeCharacter: '7',
+      dossierTag: 'SET 2 // RIDDLE 02',
+      title: 'Riddle Code Game — Question 2',
+      prompt: 'I have no doors or windows, but something golden hides inside me. What am I?',
+      hint: null,
+      acceptedAnswers: ['EGG'],
+      codeCharacter: 'E',
     },
     {
+      setNumber: 2,
       order: 3,
-      dossierTag: 'DOSSIER #03 // WITNESS STATEMENTS',
-      title: 'Compare Witness Statements',
-      prompt: 'Witness A says the server room light was OFF at 02:20. Witness B says they printed schematic logs inside the dark server room at 02:20. Witness C says the main breaker tripped at 02:15 cutting all printer power. Which witness statement is impossible (A, B, or C)?',
-      acceptedAnswers: ['B', 'WITNESS B'],
-      codeCharacter: 'X',
+      dossierTag: 'SET 2 // RIDDLE 03',
+      title: 'Riddle Code Game — Question 3',
+      prompt: "I'm red or green, crunchy, and said to keep the doctor away. What am I?",
+      hint: null,
+      acceptedAnswers: ['APPLE'],
+      codeCharacter: 'A',
     },
     {
+      setNumber: 2,
       order: 4,
-      dossierTag: 'DOSSIER #04 // LOGIC DEDUCTION',
-      title: 'Solve a Logic Puzzle',
-      prompt: 'Four lockers (1, 2, 3, 4) hold hardware keys. Locker 1 is empty. The cipher key is in an even-numbered locker greater than 2. Which locker number contains the key?',
-      acceptedAnswers: ['4', 'LOCKER 4', 'FOUR'],
-      codeCharacter: '4',
+      dossierTag: 'SET 2 // RIDDLE 04',
+      title: 'Riddle Code Game — Question 4',
+      prompt: 'What is 20 - 4 ÷ 2? Turn your answer into a letter (1 = A, 2 = B, and so on).',
+      hint: 'Remember the order of operations.',
+      acceptedAnswers: ['R'],
+      codeCharacter: 'R',
     },
     {
+      setNumber: 2,
       order: 5,
-      dossierTag: 'DOSSIER #05 // MASTER KEY',
-      title: 'Find the Hidden Password',
-      prompt: 'In the innovation lab schematic, the protocol prefix is the 3-letter cloud provider partnered with DBIT CSE for this mission. Enter the 3-letter abbreviation.',
-      acceptedAnswers: ['AWS'],
+      dossierTag: 'SET 2 // RIDDLE 05',
+      title: 'Riddle Code Game — Question 5',
+      prompt: 'You have 3 apples and you take away 2. How many apples do you have?',
+      hint: 'Check carefully who the question is asking about.',
+      acceptedAnswers: ['2', 'TWO'],
+      codeCharacter: '2',
+    },
+    // SET 3 — KITE5
+    {
+      setNumber: 3,
+      order: 1,
+      dossierTag: 'SET 3 // RIDDLE 01',
+      title: 'Riddle Code Game — Question 1',
+      prompt: "I have keys but open no locks, and space but no room. You can enter, but you can't go outside. What am I?",
+      hint: 'You use it with your fingers every day.',
+      acceptedAnswers: ['KEYBOARD'],
       codeCharacter: 'K',
+    },
+    {
+      setNumber: 3,
+      order: 2,
+      dossierTag: 'SET 3 // RIDDLE 02',
+      title: 'Riddle Code Game — Question 2',
+      prompt: "I'm black or blue, and a pen can't work without me. What am I?",
+      hint: null,
+      acceptedAnswers: ['INK'],
+      codeCharacter: 'I',
+    },
+    {
+      setNumber: 3,
+      order: 3,
+      dossierTag: 'SET 3 // RIDDLE 03',
+      title: 'Riddle Code Game — Question 3',
+      prompt: "I have leaves but I'm not a book, and a trunk but no suitcase. What am I?",
+      hint: null,
+      acceptedAnswers: ['TREE'],
+      codeCharacter: 'T',
+    },
+    {
+      setNumber: 3,
+      order: 4,
+      dossierTag: 'SET 3 // RIDDLE 04',
+      title: 'Riddle Code Game — Question 4',
+      prompt: 'What is 2 + 6 ÷ 2? Turn your answer into a letter (1 = A, 2 = B, and so on).',
+      hint: 'Remember the order of operations.',
+      acceptedAnswers: ['E'],
+      codeCharacter: 'E',
+    },
+    {
+      setNumber: 3,
+      order: 5,
+      dossierTag: 'SET 3 // RIDDLE 05',
+      title: 'Riddle Code Game — Question 5',
+      prompt: 'A mother has 4 daughters, and each daughter has exactly one brother. How many children does she have in total?',
+      hint: 'Does every daughter need a different brother?',
+      acceptedAnswers: ['5', 'FIVE'],
+      codeCharacter: '5',
     },
   ];
 
   for (const q of unlockDefs) {
     db.prepare(`
       INSERT INTO unlock_questions (
-        id, event_id, question_order, title, dossier_tag, prompt,
+        id, event_id, set_number, question_order, title, dossier_tag, prompt, hint,
         accepted_answers_json, normalization_json, code_character, max_retries
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 15)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 15)
     `).run(
       randomId('uq_'),
       eventId,
+      q.setNumber,
       q.order,
       q.title,
       q.dossierTag,
       q.prompt,
+      q.hint,
       JSON.stringify(q.acceptedAnswers),
       JSON.stringify({ trim: true, caseInsensitive: true }),
       q.codeCharacter
     );
   }
 
-  // Seed 25 Tasks from PDF pages 4-6 (Exact 5x5 cell layout from PDF page 6)
-  // Row 0: T01(0), F01(1), T02(2), F02(3), T03(4)
-  // Row 1: F03(5), T04(6), F04(7), T05(8), F05(9)
-  // Row 2: T06(10), F06(11), T07(12), F07(13), T08(14)
-  // Row 3: F08(15), T09(16), F09(17), T10(18), F10(19)
-  // Row 4: T11(20), F11(21), T12(22), F12(23), T13(24)
+  // 25 Tasks (13 Technical T01-T13 + 12 Fun/Physical F01-F12) in 5x5 layout
   const taskDefs = [
-    // Technical Tasks T01 - T13
     {
       code: 'T01', category: 'TECHNICAL', title: 'Predict Output 1 (Word Output)', cellIndex: 0, seq: 1,
       validationType: 'TEXT',
@@ -235,7 +410,7 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     {
       code: 'T02', category: 'TECHNICAL', title: 'Decode Encrypted Message', cellIndex: 2, seq: 2,
       validationType: 'TEXT',
-      prompt: 'Decode the Caesar cipher (shift +3 forward was used to encode it; shift back 3 to decode): "KHOOR"',
+      prompt: 'Decode the Caesar cipher (encoded with +3 shift forward; shift back 3 letters): "KHOOR"',
       codeSnippet: null,
       acceptedAnswers: ['HELLO'],
       stationCode: 'SH001',
@@ -292,7 +467,7 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     {
       code: 'T09', category: 'TECHNICAL', title: 'Guess Component / Logo', cellIndex: 16, seq: 9,
       validationType: 'TEXT',
-      prompt: 'Identify the fundamental non-volatile firmware interface initialized on PC boot before the OS kernel loads (4-letter acronym, successor to legacy BIOS).',
+      prompt: 'Identify the non-volatile firmware interface initialized on PC boot before the OS kernel loads (4-letter acronym, successor to legacy BIOS).',
       codeSnippet: '[ COMPONENT TAG: SYSTEM FIRMWARE // 4 LETTERS ]',
       acceptedAnswers: ['UEFI'],
       stationCode: 'SH001',
@@ -329,89 +504,87 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
       acceptedAnswers: ['30'],
       stationCode: 'SH001',
     },
-
-    // Fun / Physical Tasks F01 - F12 (Require Station Volunteer verification)
     {
       code: 'F01', category: 'FUN', title: 'Rock Paper Scissors', cellIndex: 1, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Report to Station A004 and defeat the station volunteer in Rock Paper Scissors (best of 3). Volunteer will verify completion on your team profile.',
+      prompt: 'Report to Station A004 and defeat the station volunteer in Rock Paper Scissors (best of 3). Tap Request Verification QR for the volunteer to scan.',
       acceptedAnswers: [],
       stationCode: 'A004',
     },
     {
       code: 'F02', category: 'FUN', title: 'Higher or Lower', cellIndex: 3, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Report to Station A004 and complete the Higher or Lower card prediction streak with the volunteer.',
+      prompt: 'Report to Station A004 and complete the Higher or Lower card prediction streak, then show your task QR to the volunteer.',
       acceptedAnswers: [],
       stationCode: 'A004',
     },
     {
-      code: 'F03', category: 'FUN', title: 'Timer', cellIndex: 5, seq: null,
+      code: 'F03', category: 'FUN', title: 'Timer Challenge', cellIndex: 5, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Report to Sports Zone and hit the target timing mark cleanly as instructed by the volunteer.',
+      prompt: 'Report to Sports Zone and hit the exact target timing mark as instructed by the volunteer, then present your task QR.',
       acceptedAnswers: [],
       stationCode: 'SPORTS',
     },
     {
       code: 'F04', category: 'FUN', title: 'Photobooth / Memory Cards', cellIndex: 7, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit the SH Photobooth station and complete the memory card / team pose challenge with the volunteer.',
+      prompt: 'Visit the Photobooth station and complete the memory cards or team photo challenge, then let the volunteer scan your task QR.',
       acceptedAnswers: [],
       stationCode: 'SH-PHOTO',
     },
     {
       code: 'F05', category: 'FUN', title: 'Decode the Emoji', cellIndex: 9, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit Cafeteria Hub and correctly decode the volunteer’s emoji sequence puzzle.',
+      prompt: 'Visit Cafeteria Hub and decode the volunteer’s emoji phrase puzzle, then show your verification QR.',
       acceptedAnswers: [],
       stationCode: 'CAFETERIA',
     },
     {
       code: 'F06', category: 'FUN', title: 'Bottle Flip', cellIndex: 11, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Report to Sports Zone and land the water bottle upright within the volunteer’s attempt limit.',
+      prompt: 'Report to Sports Zone and land the water bottle upright within the volunteer’s attempt limit, then show your task QR.',
       acceptedAnswers: [],
       stationCode: 'SPORTS',
     },
     {
       code: 'F07', category: 'FUN', title: 'Back-to-Back Drawing', cellIndex: 13, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit Station A004: one teammate describes the target technical icon while the other draws it back-to-back.',
+      prompt: 'Visit Station A004: one teammate describes the icon while another draws it back-to-back. Present your task QR once approved.',
       acceptedAnswers: [],
       stationCode: 'A004',
     },
     {
       code: 'F08', category: 'FUN', title: 'Pitch an Idea', cellIndex: 15, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit Cafeteria Hub and deliver a 30-second pitch for an everyday object reimagined as an AI/cloud product.',
+      prompt: 'Visit Cafeteria Hub and deliver a 1-minute tech idea pitch, then let the station volunteer scan your task QR.',
       acceptedAnswers: [],
       stationCode: 'CAFETERIA',
     },
     {
       code: 'F09', category: 'FUN', title: 'Tongue Twister', cellIndex: 17, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit the Library Checkpoint and recite the assigned tongue twister three times cleanly without stumbling.',
+      prompt: 'Visit Library Checkpoint and repeat the assigned tongue twister three times cleanly, then present your task QR.',
       acceptedAnswers: [],
       stationCode: 'LIBRARY',
     },
     {
       code: 'F10', category: 'FUN', title: 'Vision Board', cellIndex: 19, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit SH Photobooth / Seminar Hall and complete the assigned team vision board task.',
+      prompt: 'Visit Photobooth / Seminar Hall Foyer and complete the team vision board activity, then show your task QR.',
       acceptedAnswers: [],
       stationCode: 'SH-PHOTO',
     },
     {
       code: 'F11', category: 'FUN', title: 'Wrong Answers Only', cellIndex: 21, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit Cafeteria Hub and survive the volunteer’s rapid-fire Wrong Answers Only round.',
+      prompt: 'Visit Cafeteria Hub and complete the volunteer-led Wrong Answers Only rapid round, then show your task QR.',
       acceptedAnswers: [],
       stationCode: 'CAFETERIA',
     },
     {
       code: 'F12', category: 'FUN', title: 'Word Building', cellIndex: 23, seq: null,
       validationType: 'PHYSICAL',
-      prompt: 'Visit the Library Checkpoint and build the required words from the volunteer’s letter tiles.',
+      prompt: 'Visit Library Checkpoint and build the required words from the volunteer’s letter tiles, then show your task QR.',
       acceptedAnswers: [],
       stationCode: 'LIBRARY',
     },
@@ -445,20 +618,15 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
     );
   }
 
-  // Generate default high-res poster and split into 16 opaque fragments
   const defaultPosterBuf = await generateDefaultPosterBuffer();
-  const split = await splitPosterIntoFragments(defaultPosterBuf, 'full-house-2026');
-
+  const split = await splitPosterIntoFragments(defaultPosterBuf, opts.slug);
   db.prepare('UPDATE event_settings SET poster_path = ? WHERE event_id = ?').run(split.posterPath, eventId);
 
-  // Assign 16 fragments to 16 distinct task cells (leave 9 cells without a fragment).
-  // Use deterministic fair shared mapping across all teams; mark 1 fragment on a post-checkpoint task as final sealed.
   const fragmentTaskCodes = [
     'T01', 'T02', 'T04', 'T05', 'T07', 'T08', 'T10',
     'T11', 'T12', 'T13',
     'F01', 'F03', 'F05', 'F07', 'F09', 'F12',
   ];
-  // Shuffle slot assignment cleanly so cell order != poster slot order (deranged)
   const shuffledSlots = [5, 11, 0, 14, 3, 9, 1, 13, 6, 2, 15, 8, 12, 4, 10, 7];
 
   for (let i = 0; i < 16; i++) {
@@ -482,4 +650,75 @@ export async function seedInitialEventIfEmpty(): Promise<string> {
   }
 
   return eventId;
+}
+
+function ensureEncryptedAccessCode(eventId: string, defaultCode: string): void {
+  const row = db
+    .prepare('SELECT common_access_code_hash, common_access_code_encrypted, common_access_code_version FROM events WHERE id = ?')
+    .get(eventId) as
+    | { common_access_code_hash: string | null; common_access_code_encrypted: string | null; common_access_code_version: number | null }
+    | undefined;
+  if (!row) return;
+  if (!row.common_access_code_hash || !row.common_access_code_encrypted) {
+    const now = new Date().toISOString();
+    const codeHash = hashSecret(defaultCode);
+    const codeEncrypted = encryptServerSecret(defaultCode);
+    const ver = row.common_access_code_version || 1;
+    db.prepare(`
+      UPDATE events
+      SET common_access_code_hash = ?, common_access_code_encrypted = ?, common_access_code_version = ?, common_access_code_updated_at = ?
+      WHERE id = ?
+    `).run(codeHash, codeEncrypted, ver, now, eventId);
+    const hasCodeRow = db.prepare('SELECT id FROM event_access_codes WHERE event_id = ?').get(eventId);
+    if (!hasCodeRow) {
+      db.prepare(`
+        INSERT INTO event_access_codes (
+          id, event_id, version_number, code_hash, code_ciphertext, is_active, created_by, reason, emergency_override, created_at
+        ) VALUES (?, ?, ?, ?, ?, 1, NULL, 'Migrated 4-digit common access code', 0, ?)
+      `).run(randomId('eac_'), eventId, ver, codeHash, codeEncrypted, now);
+    }
+  }
+}
+
+export async function ensureDemoEvent(): Promise<string> {
+  const existingDemo = db.prepare('SELECT id FROM events WHERE is_demo = 1 LIMIT 1').get() as { id: string } | undefined;
+  if (existingDemo) {
+    ensureEncryptedAccessCode(existingDemo.id, config.defaultDemoTeamAccessCode);
+    return existingDemo.id;
+  }
+
+  return createEventInstance({
+    isDemo: true,
+    slug: 'full-house-demo-2026',
+    name: 'FULL HOUSE — Demo Environment',
+    includeStaff: false,
+  });
+}
+
+export async function seedInitialEventIfEmpty(): Promise<string> {
+  const existing = db.prepare('SELECT id FROM events WHERE is_demo = 0 LIMIT 1').get() as { id: string } | undefined;
+  if (existing) {
+    // Ensure existing staff rows have access_code_hmac populated if upgraded from older schema
+    const adminsMissingHmac = db
+      .prepare("SELECT id, role FROM staff_users WHERE access_code_hmac IS NULL AND role IN ('SUPER_ADMIN', 'EVENT_ADMIN')")
+      .all() as Array<{ id: string; role: string }>;
+    for (const a of adminsMissingHmac) {
+      const code = a.role === 'SUPER_ADMIN' ? config.defaultSuperAdminAccessCode : config.defaultAdminAccessCode;
+      db.prepare('UPDATE staff_users SET access_code_hmac = ?, password_hash = ? WHERE id = ?').run(
+        hmacLookup(`staff_code:${code}`),
+        hashSecret(code),
+        a.id
+      );
+    }
+    ensureEncryptedAccessCode(existing.id, config.defaultCommonTeamAccessCode);
+    return existing.id;
+  }
+
+  const liveId = await createEventInstance({
+    isDemo: false,
+    slug: 'full-house-2026',
+    name: 'FULL HOUSE — Christmas Fest 2026',
+    includeStaff: true,
+  });
+  return liveId;
 }

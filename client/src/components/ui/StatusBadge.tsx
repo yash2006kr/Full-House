@@ -5,41 +5,57 @@ export function StatusBadge({
   value: string;
   tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'error';
 }) {
+  const norm = value.toUpperCase();
   const autoTone =
     tone ||
-    (value === 'RUNNING' ||
-    value === 'QUALIFIED' ||
-    value === 'FINISHED' ||
-    value === 'COMPLETED' ||
-    value === 'APPROVED' ||
-    value === 'ONLINE' ||
-    value === 'FINALIZED'
+    (norm === 'RUNNING' ||
+    norm === 'QUALIFIED' ||
+    norm === 'FINISHED' ||
+    norm === 'COMPLETED' ||
+    norm === 'APPROVED' ||
+    norm === 'ONLINE' ||
+    norm === 'READY' ||
+    norm === 'FINALIZED'
       ? 'success'
-      : value === 'PAUSED' ||
-          value === 'CHECKPOINT_WAIT' ||
-          value === 'PENDING_VERIFICATION' ||
-          value === 'PENDING' ||
-          value === 'OPEN'
+      : norm === 'PAUSED' ||
+          norm === 'CHECKPOINT_WAIT' ||
+          norm === 'CHECKPOINT_2_WAIT' ||
+          norm === 'WAITING AT CHECKPOINT' ||
+          norm === 'PENDING_VERIFICATION' ||
+          norm === 'PENDING' ||
+          norm === 'NOT READY' ||
+          norm === 'RECONNECTING' ||
+          norm === 'UPCOMING' ||
+          norm === 'READY TO START' ||
+          norm === 'OPEN'
         ? 'warning'
-        : value === 'ELIMINATED' || value === 'ENDED' || value === 'EXPIRED' || value === 'REJECTED' || value === 'OFFLINE'
+        : norm === 'ELIMINATED' || norm === 'ENDED' || norm === 'EXPIRED' || norm === 'REJECTED' || norm === 'OFFLINE'
           ? 'error'
-          : value === 'REVEAL_ACTIVE' || value === 'BINGO_OPEN' || value === 'BINGO_SEQUENTIAL' || value === 'UNLOCK_ACTIVE'
+          : norm === 'REVEAL_ACTIVE' ||
+              norm === 'BINGO_OPEN' ||
+              norm === 'BINGO_SEQUENTIAL' ||
+              norm === 'UNLOCK_ACTIVE' ||
+              norm === 'ACTIVE' ||
+              norm === 'LOGGED IN' ||
+              norm === 'REGISTRATION OPEN'
             ? 'accent'
-            : 'neutral');
+            : norm === 'EVENT NOT STARTED'
+              ? 'warning'
+              : 'neutral');
 
   const cls =
     autoTone === 'success'
-      ? 'bg-[#ECFDF5] text-[#15966B] border-[#15966B]/25'
+      ? 'bg-[#E8F5EF] text-[#1D5B4B] border-[#2E6F5E]/30'
       : autoTone === 'warning'
-        ? 'bg-[#FFFBEB] text-[#B47214] border-[#D99124]/25'
+        ? 'bg-[#FFF6DB] text-[#8F6510] border-[#D9AE39]/45'
         : autoTone === 'error'
-          ? 'bg-[#FEF2F2] text-[#D94B55] border-[#D94B55]/25'
+          ? 'bg-[#FEECEC] text-[#B4232C] border-[#B4232C]/25'
           : autoTone === 'accent'
-            ? 'bg-[#EEF2FF] text-[#4263EB] border-[#4263EB]/25'
-            : 'bg-[#F1F3F7] text-[#687386] border-[#E5E9F0]';
+            ? 'bg-[#E6F1F3] text-[#004B59] border-[#004B59]/25'
+            : 'bg-[#F4EFE4] text-[#4E6272] border-[#E3DCCB]';
 
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold tracking-tight ${cls}`}>
+    <span className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold tracking-tight whitespace-nowrap ${cls}`}>
       {value.replace(/_/g, ' ')}
     </span>
   );

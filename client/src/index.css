@@ -2,22 +2,21 @@
 
 @layer base {
   :root {
-    --bg: #F7F8FA;
-    --surface: #FFFFFF;
-    --surface-subtle: #F1F3F7;
-    --border: #E5E9F0;
-    --text-primary: #172033;
-    --text-secondary: #687386;
-    --accent: #4263EB;
-    --accent-hover: #3651C9;
-    --success: #15966B;
-    --warning: #D99124;
-    --error: #D94B55;
+    --fh-teal: #004B59;
+    --fh-teal-dark: #003A48;
+    --fh-cream: #FFF4DF;
+    --fh-cream-soft: #FFF9EE;
+    --fh-gold: #D9AE39;
+    --fh-gold-deep: #B88B1E;
+    --fh-navy: #17364C;
+    --fh-green: #2E6F5E;
+    --fh-white: #FFFFFF;
+    --fh-border: #E8DCC0;
   }
 
   html, body {
-    background-color: var(--bg);
-    color: var(--text-primary);
+    background-color: var(--fh-cream);
+    color: var(--fh-navy);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     overflow-x: hidden;
     min-height: 100vh;
@@ -25,7 +24,7 @@
   }
 
   *:focus-visible {
-    outline: 2px solid #4263EB;
+    outline: 2px solid #D9AE39;
     outline-offset: 2px;
   }
 }
@@ -38,24 +37,146 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Festive FULL HOUSE surfaces */
+.fh-card {
+  background-color: #FFFFFF;
+  border: 1px solid #E8DCC0;
+  border-radius: 1rem;
+  box-shadow: 0 2px 10px rgba(0, 58, 72, 0.06);
+}
+
+.fh-cream-card {
+  background-color: #FFF9EE;
+  border: 1px solid rgba(217, 174, 57, 0.45);
+  border-radius: 1.125rem;
+  box-shadow: 0 4px 16px rgba(0, 58, 72, 0.08);
+}
+
+.fh-teal-hero {
+  background: radial-gradient(circle at 85% 15%, rgba(217, 174, 57, 0.14), transparent 45%),
+              linear-gradient(155deg, #004B59 0%, #003A48 65%, #002D38 100%);
+}
+
+/* SaaS compatibility surfaces used in admin dashboard */
 .saas-card {
   background-color: #FFFFFF;
-  border: 1px solid #E5E9F0;
+  border: 1px solid #E3DCCB;
   border-radius: 0.75rem;
-  box-shadow: 0 1px 2px rgba(23, 32, 51, 0.04);
+  box-shadow: 0 1px 3px rgba(23, 54, 76, 0.05);
 }
 
 .saas-card-interactive {
   background-color: #FFFFFF;
-  border: 1px solid #E5E9F0;
+  border: 1px solid #E3DCCB;
   border-radius: 0.75rem;
-  box-shadow: 0 1px 2px rgba(23, 32, 51, 0.04);
+  box-shadow: 0 1px 3px rgba(23, 54, 76, 0.05);
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
 }
 
 .saas-card-interactive:hover {
-  border-color: #CBD3E1;
-  box-shadow: 0 4px 12px rgba(23, 32, 51, 0.06);
+  border-color: #D9AE39;
+  box-shadow: 0 6px 16px rgba(0, 75, 89, 0.08);
+}
+
+/* Subtle snowflake float & puzzle shimmer */
+@keyframes fh-snow-drift {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translateY(10px) rotate(15deg);
+    opacity: 0.75;
+  }
+}
+
+@keyframes fh-float-slow {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes fh-confetti-fall {
+  0% {
+    transform: translateY(-20px) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(420px) rotate(540deg);
+    opacity: 0;
+  }
+}
+
+@keyframes fh-hero-snowfall {
+  0% {
+    transform: translate3d(0, -14%, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(14px, 55%, 0) rotate(120deg);
+  }
+  100% {
+    transform: translate3d(-8px, 118%, 0) rotate(240deg);
+  }
+}
+
+.animate-fh-snow {
+  animation: fh-snow-drift 6s ease-in-out infinite;
+}
+
+.animate-fh-snowfall {
+  animation-name: fh-hero-snowfall;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+.animate-fh-float {
+  animation: fh-float-slow 5s ease-in-out infinite;
+}
+
+@keyframes fh-sleigh-glide {
+  0%, 100% {
+    transform: translateY(0px) translateX(0px);
+  }
+  50% {
+    transform: translateY(-3px) translateX(3px);
+  }
+}
+
+.animate-fh-sleigh {
+  animation: fh-sleigh-glide 6.5s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* 3D Card Flip for Poster Fragment Unlock */
+.flip-card {
+  perspective: 1100px;
+}
+
+.flip-card-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.flip-card.flipped .flip-card-inner {
+  transform: rotateY(180deg);
+}
+
+.flip-card-face {
+  position: absolute;
+  inset: 0;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flip-card-back {
+  transform: rotateY(180deg);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -72,12 +193,12 @@
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #F7F8FA;
+  background: #FFF4DF;
 }
 ::-webkit-scrollbar-thumb {
-  background: #D0D7E2;
+  background: #C9B990;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #9AA5B8;
+  background: #004B59;
 }
