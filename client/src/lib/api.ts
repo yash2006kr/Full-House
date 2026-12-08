@@ -1,4 +1,5 @@
 import { getEdgeFunctionsBaseUrl, isSupabaseConfigured, SUPABASE_PUBLISHABLE_KEY } from './supabase';
+import { recordDiagnostic } from './diagnostics';
 
 export class ApiError extends Error {
   status: number;
@@ -162,11 +163,22 @@ export async function apiRequest<T>(
   }
   const { url, headers } = prepareApiFetch(path, { authKind, tokenOverride, headers: extraHeaders });
 
-  const res = await fetch(url, {
-    method,
-    headers,
-    body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
+    });
+  } catch (networkErr) {
+    recordDiagnostic({
+      category: 'SUPABASE_API',
+      action: `${method} ${path}`,
+      message: networkErr instanceof Error ? networkErr.message : 'Network request failed',
+      error: networkErr,
+    });
+    throw new ApiError('Network connection issue. Please check your connection and try again.', 0, 'NETWORK_ERROR');
+  }
 
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -177,6 +189,13 @@ export async function apiRequest<T>(
   }
 
   if (!res.ok) {
+    if (res.status >= 500 || (res.status !== 401 && path !== '/api/auth/me')) {
+      recordDiagnostic({
+        category: 'SUPABASE_API',
+        action: `${method} ${path} -> ${res.status}`,
+        message: (parsed.error as string) || `HTTP ${res.status}`,
+      });
+    }
     if (
       authKind !== 'none' &&
       (res.status === 401 ||

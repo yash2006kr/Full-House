@@ -14,7 +14,7 @@ export async function handleRecoveryRoute(
 
   // POST /recovery/all-teams/round-restart
   if (req.method === 'POST' && subPath === '/all-teams/round-restart') {
-    const roundNumber = Number(body.roundNumber);
+    const roundNumber = Number(body.roundNumber ?? body.round);
     if (![1, 2, 3].includes(roundNumber)) {
       return jsonResponse(req, 400, { error: 'roundNumber must be 1, 2, or 3', code: 'INVALID_ROUND' });
     }
@@ -275,6 +275,40 @@ export async function handleRecoveryRoute(
       created_by: staff.id,
     }).select('*').single();
     return jsonResponse(req, 200, { ok: true, snapshot: snap });
+  }
+
+  if (action === 'task-unlock' || action === 'task-relock') {
+    if (action === 'task-unlock' && ['REGISTERED', 'UNLOCK_ACTIVE'].includes(team.state)) {
+      await sb.from('teams').update({ state: 'BINGO_OPEN', unlock_completed_at: team.unlock_completed_at || now, updated_at: now }).eq('id', team.id);
+    }
+    await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: `RECOVERY_${action.toUpperCase()}`, targetTeamId: team.id, reason });
+    await broadcastRealtime(sb, 'team:state', { teamId: team.id });
+    return jsonResponse(req, 200, { ok: true });
+  }
+
+  if (action === 'round-restart') {
+    const r = Number(body.roundNumber ?? body.round ?? 1);
+    if (r === 1) {
+      await sb.from('unlock_attempts').delete().eq('team_id', team.id);
+      await sb.from('task_attempts').delete().eq('team_id', team.id);
+      await sb.from('task_completions').delete().eq('team_id', team.id);
+      await sb.from('fragment_unlocks').delete().eq('team_id', team.id);
+      await sb.from('puzzle_placements').delete().eq('team_id', team.id);
+      await sb.from('teams').update({ state: ev.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED', unlock_completed_at: null, checkpoint_reached_at: null, checkpoint_rank: null, qualification_status: 'PENDING', finished_at: null, updated_at: now }).eq('id', team.id);
+    } else if (r === 2) {
+      await sb.from('task_attempts').delete().eq('team_id', team.id);
+      await sb.from('task_completions').delete().eq('team_id', team.id);
+      await sb.from('fragment_unlocks').delete().eq('team_id', team.id);
+      await sb.from('puzzle_placements').delete().eq('team_id', team.id);
+      await sb.from('teams').update({ state: 'BINGO_SEQUENTIAL', checkpoint_reached_at: null, checkpoint_rank: null, qualification_status: 'PENDING', finished_at: null, updated_at: now }).eq('id', team.id);
+    } else {
+      await sb.from('puzzle_placements').delete().eq('team_id', team.id);
+      await sb.from('teams').update({ state: 'REVEAL_ACTIVE', finished_at: null, updated_at: now }).eq('id', team.id);
+    }
+    await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: `RECOVERY_ROUND_${r}_RESTART`, targetTeamId: team.id, reason });
+    await broadcastRealtime(sb, 'team:state', { teamId: team.id });
+    await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
+    return jsonResponse(req, 200, { ok: true });
   }
 
   return jsonResponse(req, 404, { error: `Unknown recovery action: ${action}`, code: 'NOT_FOUND' });

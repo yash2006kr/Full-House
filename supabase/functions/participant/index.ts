@@ -221,6 +221,7 @@ Deno.serve(async (req: Request) => {
         idempotency_key: body.idempotencyKey || null,
       });
 
+      let penaltyApplied = 0;
       if (correct) {
         if (settings.scoringRules.unlockQuestionPoints > 0) {
           await sb.from('point_ledger').insert({
@@ -234,11 +235,11 @@ Deno.serve(async (req: Request) => {
         }
         await recordActivity(sb, ev.id, team.id, 'UNLOCK_SOLVED', `${team.name} cracked riddle #${q.question_order}.`);
       } else if (settings.gameplay.penalties.applyRetryPenaltyInRound1 && settings.gameplay.penalties.questionRetryPenaltyPoints > 0) {
-        const pen = settings.gameplay.penalties.questionRetryPenaltyPoints;
+        penaltyApplied = settings.gameplay.penalties.questionRetryPenaltyPoints;
         await sb.from('point_ledger').insert({
           event_id: ev.id,
           team_id: team.id,
-          delta: -pen,
+          delta: -penaltyApplied,
           reason_type: 'QUESTION_RETRY_PENALTY',
           penalty_type: 'RETRY',
           reference_id: q.id,
@@ -246,11 +247,19 @@ Deno.serve(async (req: Request) => {
         });
       }
 
+      const nextState = await buildTeamFullState(sb, team.id);
       await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
       return jsonResponse(req, 200, {
+        ok: true,
         correct,
         revealedChar: correct ? q.code_character : null,
-        state: await buildTeamFullState(sb, team.id),
+        nextQuestionOrder: nextState.round1.currentQuestionOrder,
+        allSolved: nextState.round1.allSolved,
+        isRetryPenalty: !correct && penaltyApplied > 0,
+        penaltyApplied,
+        newScore: nextState.team.points,
+        message: correct ? `Correct! Revealed character: ${q.code_character}` : 'Incorrect answer. Try again!',
+        state: nextState,
       });
     }
 
@@ -305,11 +314,17 @@ Deno.serve(async (req: Request) => {
         expires_at: expiresAt,
       });
 
+      const { data: station } = task.station_id
+        ? await sb.from('stations').select('code, name, location_label').eq('id', task.station_id).maybeSingle()
+        : { data: null };
+
       return jsonResponse(req, 200, {
         qrToken,
         expiresAt,
+        ttlSeconds: 180,
         taskCode: task.code,
-        stationName: null,
+        taskTitle: task.title,
+        station: station ? { code: station.code, name: station.name, location: station.location_label } : null,
       });
     }
 
@@ -338,6 +353,9 @@ Deno.serve(async (req: Request) => {
         idempotency_key: body.idempotencyKey || null,
       });
 
+      let releasedFragmentOpaqueId: string | null = null;
+      let penaltyApplied = 0;
+
       if (correct) {
         const now = new Date().toISOString();
         await sb.from('task_completions').upsert({
@@ -363,12 +381,13 @@ Deno.serve(async (req: Request) => {
         // Check if fragment unlocked
         const { data: frag } = await sb
           .from('fragments')
-          .select('id, is_final_sealed')
+          .select('id, opaque_id, is_final_sealed')
           .eq('event_id', ev.id)
           .eq('assigned_task_id', task.id)
           .maybeSingle();
         if (frag && !frag.is_final_sealed) {
           await sb.from('fragment_unlocks').upsert({ team_id: team.id, fragment_id: frag.id }, { onConflict: 'team_id,fragment_id' });
+          releasedFragmentOpaqueId = frag.opaque_id;
         }
 
         // Check checkpoint / 25-complete transition
@@ -394,7 +413,6 @@ Deno.serve(async (req: Request) => {
             checkpoint2_reached_at: team.checkpoint2_reached_at || now,
             updated_at: now,
           }).eq('id', team.id);
-          // Unlock remaining sealed fragments for Round 3
           const { data: sealedFrags } = await sb.from('fragments').select('id').eq('event_id', ev.id);
           for (const sf of sealedFrags || []) {
             await sb.from('fragment_unlocks').upsert({ team_id: team.id, fragment_id: sf.id }, { onConflict: 'team_id,fragment_id' });
@@ -402,11 +420,11 @@ Deno.serve(async (req: Request) => {
         }
         await recordActivity(sb, ev.id, team.id, 'TASK_COMPLETED', `${team.name} completed ${task.code}.`);
       } else if (settings.gameplay.penalties.applyRetryPenaltyInRound2 && settings.gameplay.penalties.questionRetryPenaltyPoints > 0) {
-        const pen = settings.gameplay.penalties.questionRetryPenaltyPoints;
+        penaltyApplied = settings.gameplay.penalties.questionRetryPenaltyPoints;
         await sb.from('point_ledger').insert({
           event_id: ev.id,
           team_id: team.id,
-          delta: -pen,
+          delta: -penaltyApplied,
           reason_type: 'QUESTION_RETRY_PENALTY',
           penalty_type: 'RETRY',
           reference_id: task.id,
@@ -414,11 +432,20 @@ Deno.serve(async (req: Request) => {
         });
       }
 
+      const nextState = await buildTeamFullState(sb, team.id);
+      const taskEntry = nextState.round2.tasks.find((t: any) => t.id === task.id);
       await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
       return jsonResponse(req, 200, {
+        ok: true,
         correct,
+        attemptsUsed: taskEntry?.attemptsUsed ?? 0,
+        maxRetries: task.max_retries,
+        isRetryPenalty: !correct && penaltyApplied > 0,
+        penaltyApplied,
+        newScore: nextState.team.points,
         message: correct ? `${task.code} verified & completed!` : 'Incorrect answer.',
-        state: await buildTeamFullState(sb, team.id),
+        sideEffects: { releasedFragmentOpaqueId },
+        state: nextState,
       });
     }
 
@@ -452,13 +479,18 @@ Deno.serve(async (req: Request) => {
       const { data: frags } = await sb.from('fragments').select('id, correct_slot').eq('event_id', ev.id);
       const slotMap = new Map((frags || []).map((f: any) => [f.id, Number(f.correct_slot)]));
       const allPlaced = (placements || []).length >= 16;
-      const allCorrect =
-        allPlaced &&
-        (placements || []).every(
-          (p: any) => slotMap.get(p.fragment_id) === Number(p.slot_index) && (p.rotation_deg % 360) === 0 && !p.mirror_h && !p.mirror_v
-        );
+      const correctCount = (placements || []).filter(
+        (p: any) => slotMap.get(p.fragment_id) === Number(p.slot_index) && (p.rotation_deg % 360) === 0 && !p.mirror_h && !p.mirror_v
+      ).length;
+      const allCorrect = allPlaced && correctCount === 16;
       if (!allCorrect) {
-        return jsonResponse(req, 200, { valid: false, message: 'Poster assembly does not match yet. Check tile positions.' });
+        return jsonResponse(req, 200, {
+          ok: true,
+          correct: false,
+          valid: false,
+          correctSlotsCount: correctCount,
+          message: 'Poster assembly does not match yet. Check tile positions.',
+        });
       }
       const now = new Date().toISOString();
       await sb.from('teams').update({ state: 'FINISHED', finished_at: team.finished_at || now, updated_at: now }).eq('id', team.id);
@@ -474,7 +506,14 @@ Deno.serve(async (req: Request) => {
       await recordActivity(sb, ev.id, team.id, 'POSTER_COMPLETED', `${team.name} completed the 16-fragment FULL HOUSE reveal!`);
       await broadcastRealtime(sb, 'winner:declared', { teamId: team.id, teamName: team.name });
       await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
-      return jsonResponse(req, 200, { valid: true, isWinner, state: await buildTeamFullState(sb, team.id) });
+      return jsonResponse(req, 200, {
+        ok: true,
+        correct: true,
+        valid: true,
+        isWinner,
+        correctSlotsCount: 16,
+        state: await buildTeamFullState(sb, team.id),
+      });
     }
 
     if (req.method === 'POST' && path === '/feedback') {

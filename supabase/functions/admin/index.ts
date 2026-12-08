@@ -520,13 +520,130 @@ Deno.serve(async (req: Request) => {
         return jsonResponse(req, 200, { ok: true });
       }
       if (req.method === 'GET') {
-        const [{ data: team }, { data: ledger }, { data: snaps }, { data: completions }] = await Promise.all([
-          sb.from('teams').select('*').eq('id', tid).eq('event_id', ev.id).single(),
+        const [
+          { data: team },
+          { data: sessions },
+          { data: tasks },
+          { data: completions },
+          { data: frags },
+          { data: snaps },
+          { data: ledger },
+          { data: warnings },
+          { data: retries },
+          { data: auditRows },
+          { data: activityRows },
+        ] = await Promise.all([
+          sb.from('teams').select('*').eq('id', tid).eq('event_id', ev.id).maybeSingle(),
+          sb.from('team_sessions').select('id, device_info, ip_address, revoked, last_seen_at').eq('team_id', tid).order('last_seen_at', { ascending: false }),
+          sb.from('tasks').select('id, code, category, title, cell_index').eq('event_id', ev.id).order('cell_index', { ascending: true }),
+          sb.from('task_completions').select('task_id, completed_at').eq('team_id', tid).eq('revoked', false),
+          sb.from('fragment_unlocks').select('id').eq('team_id', tid),
+          sb.from('recovery_snapshots').select('id, label, created_at').eq('team_id', tid).order('created_at', { ascending: false }).limit(10),
           sb.from('point_ledger').select('*').eq('team_id', tid).order('created_at', { ascending: false }),
-          sb.from('recovery_snapshots').select('*').eq('team_id', tid).order('created_at', { ascending: false }).limit(10),
-          sb.from('task_completions').select('*, tasks(code, title)').eq('team_id', tid).eq('revoked', false),
+          sb.from('team_tab_warnings').select('*').eq('team_id', tid).order('created_at', { ascending: false }),
+          sb.from('question_retry_events').select('*').eq('team_id', tid).order('created_at', { ascending: false }),
+          sb.from('audit_logs').select('id, action, actor_name, reason, rollback_data, created_at').eq('event_id', ev.id).eq('target_team_id', tid).order('created_at', { ascending: false }).limit(25),
+          sb.from('team_activity').select('id, event_type, summary, created_at').eq('team_id', tid).order('created_at', { ascending: false }).limit(25),
         ]);
-        return jsonResponse(req, 200, { team, ledger: ledger || [], snapshots: snaps || [], completions: completions || [] });
+        if (!team) return jsonResponse(req, 404, { error: 'Team not found', code: 'NOT_FOUND' });
+
+        const compMap = new Map((completions || []).map((c: any) => [c.task_id, c.completed_at]));
+        const allTasksAdmin = (tasks || []).map((t: any) => ({
+          id: t.id,
+          code: t.code,
+          category: t.category,
+          title: t.title,
+          completed_at: compMap.get(t.id) || null,
+        }));
+        const totalPtsRaw = (ledger || []).reduce((s: number, l: any) => s + Number(l.delta || 0), 0);
+        const totalPoints = settings.gameplay.penalties.allowNegativeScore ? totalPtsRaw : Math.max(0, totalPtsRaw);
+        const pointsDeducted = (ledger || [])
+          .filter((l: any) => Number(l.delta || 0) < 0 && (l.reason_type === 'TAB_SWITCH_PENALTY' || l.reason_type === 'QUESTION_RETRY_PENALTY'))
+          .reduce((s: number, l: any) => s + Math.abs(Number(l.delta || 0)), 0);
+        const incidents = [
+          ...(warnings || []).map((w: any) => ({
+            id: w.id,
+            kind: 'TAB_SWITCH',
+            teamId: team.id,
+            teamName: team.name,
+            teamCode: team.team_code,
+            incident: `Tab switch (${w.relevant_round})`,
+            warningLabel: `Warning ${w.warning_number}/3`,
+            warningNumber: w.warning_number,
+            pointsDelta: -Number(w.penalty_applied || 0),
+            previousScore: w.previous_score || 0,
+            newScore: w.new_score || 0,
+            teamState: team.state,
+            eliminationReason: team.elimination_reason,
+            createdAt: w.created_at,
+          })),
+          ...(retries || []).map((r: any) => ({
+            id: r.id,
+            kind: 'QUESTION_RETRY',
+            teamId: team.id,
+            teamName: team.name,
+            teamCode: team.team_code,
+            incident: `${r.question_label} retry #${r.retry_number}`,
+            warningLabel: `Retry #${r.retry_number}`,
+            warningNumber: null,
+            pointsDelta: -Number(r.penalty_applied || 0),
+            previousScore: r.previous_score || 0,
+            newScore: r.new_score || 0,
+            teamState: team.state,
+            eliminationReason: team.elimination_reason,
+            createdAt: r.created_at,
+          })),
+        ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+        return jsonResponse(req, 200, {
+          team: {
+            id: team.id,
+            teamCode: team.team_code,
+            name: team.name,
+            leaderEmail: team.leader_email,
+            state: team.state,
+            qualificationStatus: team.qualification_status,
+            checkpointReachedAt: team.checkpoint_reached_at,
+            checkpointRank: team.checkpoint_rank,
+            tabWarningCount: team.tab_warning_count || 0,
+            eliminationReason: team.elimination_reason,
+            points: totalPoints,
+            completedTasksCount: (completions || []).length,
+            fragmentsCount: (frags || []).length,
+          },
+          sessions: (sessions || []).map((s: any) => ({
+            id: s.id,
+            device_info: s.device_info || 'Web Browser',
+            ip_address: s.ip_address || 'Edge',
+            revoked: s.revoked ? 1 : 0,
+            last_seen_at: s.last_seen_at,
+          })),
+          allTasksAdmin,
+          snapshots: snaps || [],
+          interventions: (auditRows || []).map((a: any) => ({
+            id: a.id,
+            action: a.action,
+            actor_name: a.actor_name,
+            reason: a.reason,
+            created_at: a.created_at,
+            rollback_data: a.rollback_data ? JSON.stringify(a.rollback_data) : null,
+            rolled_back_at: null,
+          })),
+          activity: activityRows || [],
+          ledger: ledger || [],
+          completions: completions || [],
+          disciplinaryHistory: {
+            tabWarningCount: team.tab_warning_count || 0,
+            maxTabWarnings: 3,
+            retryCount: (retries || []).length,
+            pointsDeducted,
+            currentPoints: totalPoints,
+            state: team.state,
+            eliminationReason: team.elimination_reason,
+            eliminatedAt: team.eliminated_at,
+            incidents,
+          },
+        });
       }
     }
 
@@ -583,22 +700,56 @@ Deno.serve(async (req: Request) => {
     }
     if (req.method === 'GET' && path === '/unlock-questions') {
       const { data: rows } = await sb.from('unlock_questions').select('*').eq('event_id', ev.id).order('set_number', { ascending: true }).order('question_order', { ascending: true });
-      return jsonResponse(req, 200, { questions: rows || [] });
+      const normalized = (rows || []).map((q: any) => ({
+        ...q,
+        setNumber: q.set_number,
+        acceptedAnswers: Array.isArray(q.accepted_answers_json) ? q.accepted_answers_json : [],
+      }));
+      return jsonResponse(req, 200, { questions: normalized });
     }
     if (req.method === 'GET' && path === '/tasks') {
       const { data: rows } = await sb.from('tasks').select('*').eq('event_id', ev.id).order('cell_index', { ascending: true });
-      return jsonResponse(req, 200, { configFrozen: Boolean(ev.config_frozen), tasks: rows || [] });
+      const normalized = (rows || []).map((t: any) => ({
+        ...t,
+        acceptedAnswers: Array.isArray(t.accepted_answers_json) ? t.accepted_answers_json : [],
+        options: Array.isArray(t.options_json) ? t.options_json : [],
+      }));
+      return jsonResponse(req, 200, { configFrozen: Boolean(ev.config_frozen), tasks: normalized });
     }
     if (req.method === 'GET' && path === '/stations') {
       const [{ data: stations }, { data: staffRows }] = await Promise.all([
         sb.from('stations').select('*').eq('event_id', ev.id).order('code', { ascending: true }),
         sb.from('staff_users').select('id, username, display_name, role, assigned_station_id, active').eq('event_id', ev.id).is('deleted_at', null),
       ]);
-      return jsonResponse(req, 200, { stations: stations || [], staff: staffRows || [] });
+      return jsonResponse(req, 200, {
+        stations: stations || [],
+        staff: (staffRows || []).map((u: any) => ({ ...u, active: u.active ? 1 : 0 })),
+      });
     }
     if (req.method === 'GET' && path === '/volunteers/scan-history') {
-      const { data: scans } = await sb.from('volunteer_scan_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100);
-      return jsonResponse(req, 200, { scans: scans || [] });
+      const [{ data: scans }, { data: stations }] = await Promise.all([
+        sb.from('volunteer_scan_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100),
+        sb.from('stations').select('id, code, name').eq('event_id', ev.id),
+      ]);
+      const stMap = new Map((stations || []).map((s: any) => [s.id, s]));
+      return jsonResponse(req, 200, {
+        scans: (scans || []).map((s: any) => {
+          const st = s.station_id ? stMap.get(s.station_id) : null;
+          return {
+            id: s.id,
+            volunteer_id: s.volunteer_id,
+            volunteer_name: s.volunteer_name_snapshot || 'Volunteer',
+            station_name: st?.name || null,
+            station_code: st?.code || null,
+            team_name: s.team_name || null,
+            task_code: s.task_code || null,
+            task_title: s.task_title || null,
+            outcome: s.outcome || s.scan_outcome || 'APPROVED',
+            message: s.message,
+            created_at: s.created_at,
+          };
+        }),
+      });
     }
     if (req.method === 'GET' && path === '/fragments') {
       const { data: fragments } = await sb.from('fragments').select('*').eq('event_id', ev.id).order('correct_slot', { ascending: true });
@@ -726,7 +877,17 @@ Deno.serve(async (req: Request) => {
         active: true,
       }).select('id, username, display_name, role, assigned_station_id, active').single();
       if (error) return jsonResponse(req, 409, { error: error.message, code: 'CONFLICT' });
-      return jsonResponse(req, 201, { staff: created, accessCode: plainCode });
+      return jsonResponse(req, 201, {
+        ok: true,
+        volunteer: {
+          id: created.id,
+          displayName: created.display_name,
+          assignedStationId: created.assigned_station_id,
+          accessCode: plainCode,
+        },
+        staff: created,
+        accessCode: plainCode,
+      });
     }
 
     const regenVolMatch = path.match(/^\/volunteers\/([^/]+)\/regenerate-code$/);
@@ -801,12 +962,45 @@ Deno.serve(async (req: Request) => {
     }
 
     if (req.method === 'GET' && (path === '/checkpoint/preview' || path === '/checkpoint2/preview')) {
+      const isCp2 = path.includes('checkpoint2');
       const lb = await buildLeaderboard(sb);
-      const elimCount = Number(path.includes('checkpoint2') ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount);
+      const elimCount = Number(isCp2 ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount);
+      const activeTeams = lb.teams.filter((t) => t.state !== 'ELIMINATED' && t.state !== 'EXPIRED');
+      const cutoffIdx = Math.max(0, activeTeams.length - elimCount);
+      const activePos = new Map(activeTeams.map((t, idx) => [t.teamId, idx]));
+      const rankings = lb.teams.map((t, idx) => {
+        const pos = activePos.get(t.teamId);
+        const willEliminate = pos !== undefined && pos >= cutoffIdx;
+        return {
+          rank: t.rank || idx + 1,
+          teamId: t.teamId,
+          teamCode: t.teamName,
+          name: t.teamName,
+          state: t.state,
+          qualificationStatus: t.qualificationStatus,
+          checkpoint2Status: t.checkpoint2Status,
+          reachedCheckpoint: t.techCompleted >= 10 || t.state === 'CHECKPOINT_WAIT' || t.state === 'BINGO_OPEN' || t.state === 'REVEAL_ACTIVE' || t.state === 'FINISHED',
+          reached25: t.tasksCompleted >= 25 || t.state === 'CHECKPOINT_2_WAIT' || t.state === 'REVEAL_ACTIVE' || t.state === 'FINISHED',
+          techCompletedCount: t.techCompleted,
+          tasksCompletedCount: t.tasksCompleted,
+          elapsedMs: t.checkpointElapsedMs,
+          points: t.points,
+          willEliminate,
+        };
+      });
+      if (isCp2) {
+        return jsonResponse(req, 200, {
+          checkpoint2Status: ev.checkpoint2_status,
+          policy: settings.gameplay.checkpoint2,
+          rankings,
+        });
+      }
       return jsonResponse(req, 200, {
-        checkpointStatus: path.includes('checkpoint2') ? ev.checkpoint2_status : ev.checkpoint_status,
+        checkpointStatus: ev.checkpoint_status,
+        checkpointDeadlineAt: ev.checkpoint_deadline_at,
         eliminationCount: elimCount,
-        rankedTeams: lb.teams,
+        allowEliminationOverride: Boolean(settings.gameplay.allowEliminationOverride),
+        rankings,
       });
     }
 
@@ -815,7 +1009,10 @@ Deno.serve(async (req: Request) => {
       const isCp2 = path.includes('checkpoint2');
       const lb = await buildLeaderboard(sb);
       const activeTeams = lb.teams.filter((t) => t.state !== 'ELIMINATED' && t.state !== 'EXPIRED');
-      const elimCount = Math.max(0, Number(body.eliminationCount ?? (isCp2 ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount)));
+      const elimCount = Math.max(
+        0,
+        Number(body.eliminationCountOverride ?? body.eliminationCount ?? (isCp2 ? settings.gameplay.checkpoint2.eliminationCount : settings.gameplay.eliminationCount))
+      );
       const cutoffIdx = Math.max(0, activeTeams.length - elimCount);
       const now = new Date().toISOString();
       for (let i = 0; i < activeTeams.length; i++) {

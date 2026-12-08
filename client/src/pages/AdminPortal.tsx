@@ -44,10 +44,12 @@ import {
 } from '../lib/time';
 import { useRealtime } from '../lib/useRealtime';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
+import { ErrorBoundary } from '../components/ui/ErrorBoundary';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { SkeletonCard } from '../components/ui/Skeleton';
 import { useToast } from '../components/ui/ToastProvider';
+import { recordDiagnostic } from '../lib/diagnostics';
 import type { EventViolationsSnapshot, LiveTeamMonitorPayload } from '../types';
 import { VolunteerManagerPanel } from '../components/admin/VolunteerManagerPanel';
 import { TeamImportWizard } from '../components/admin/TeamImportWizard';
@@ -411,10 +413,25 @@ export function AdminPortal() {
   }
 
   async function openTeamProfile(teamId: string) {
-    const res = await apiRequest<any>(`/api/admin/teams/${teamId}`, { authKind: 'staff' });
-    setSelectedProfile(res);
-    setReinstateReason('');
-    setReinstateWarningsTo(2);
+    try {
+      const res = await apiRequest<any>(`/api/admin/teams/${teamId}`, { authKind: 'staff' });
+      setSelectedProfile({
+        ...res,
+        sessions: Array.isArray(res?.sessions) ? res.sessions : [],
+        activity: Array.isArray(res?.activity) ? res.activity : [],
+      });
+      setReinstateReason('');
+      setReinstateWarningsTo(2);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Unable to open team profile.';
+      pushToast('error', msg);
+      recordDiagnostic({
+        category: 'ADMIN_ACTION',
+        action: `OpenTeamProfile:${teamId}`,
+        message: msg,
+        error: err,
+      });
+    }
   }
 
   async function handleReinstateTeam(teamId: string) {
@@ -731,12 +748,14 @@ export function AdminPortal() {
 
         <main className="p-3 sm:p-6 space-y-6 max-w-7xl w-full mx-auto">
           {section === 'monitor' && (
-            <LiveTeamMonitorPanel
-              monitor={monitor}
-              onRefresh={loadAdminData}
-              onStartEvent={async () => runEventAction('start')}
-              onInspectTeam={openTeamProfile}
-            />
+            <ErrorBoundary sectionName="Live Team Monitor" compact onResetSection={() => void loadAdminData()}>
+              <LiveTeamMonitorPanel
+                monitor={monitor}
+                onRefresh={loadAdminData}
+                onStartEvent={async () => runEventAction('start')}
+                onInspectTeam={openTeamProfile}
+              />
+            </ErrorBoundary>
           )}
           {/* OVERVIEW */}
           {section === 'overview' &&
@@ -1276,14 +1295,46 @@ export function AdminPortal() {
             );
           })()}
 
-          {section === 'recovery' && <AdminRecoveryPanel teams={teams} onRefreshGlobal={loadAdminData} />}
-          {section === 'checkpoint' && <CheckpointPanel monitor={monitor} onRefreshGlobal={loadAdminData} />}
-          {section === 'tasks' && <TasksPanel />}
-          {section === 'fragments' && <FragmentsPanel />}
-          {section === 'stations' && <StationsPanel />}
-          {section === 'volunteer' && <VolunteerManagerPanel />}
-          {section === 'settings' && <SettingsAndScoringPanel teams={teams} onRefreshGlobal={loadAdminData} />}
-          {section === 'logs' && <ActivityAndExportsPanel />}
+          {section === 'recovery' && (
+            <ErrorBoundary sectionName="Team Recovery" compact onResetSection={() => setSection('overview')}>
+              <AdminRecoveryPanel teams={teams} onRefreshGlobal={loadAdminData} />
+            </ErrorBoundary>
+          )}
+          {section === 'checkpoint' && (
+            <ErrorBoundary sectionName="Checkpoints" compact onResetSection={() => setSection('overview')}>
+              <CheckpointPanel monitor={monitor} onRefreshGlobal={loadAdminData} />
+            </ErrorBoundary>
+          )}
+          {section === 'tasks' && (
+            <ErrorBoundary sectionName="Tasks & Riddle Sets" compact onResetSection={() => setSection('overview')}>
+              <TasksPanel />
+            </ErrorBoundary>
+          )}
+          {section === 'fragments' && (
+            <ErrorBoundary sectionName="Poster & Fragments" compact onResetSection={() => setSection('overview')}>
+              <FragmentsPanel />
+            </ErrorBoundary>
+          )}
+          {section === 'stations' && (
+            <ErrorBoundary sectionName="Stations & Staff" compact onResetSection={() => setSection('overview')}>
+              <StationsPanel />
+            </ErrorBoundary>
+          )}
+          {section === 'volunteer' && (
+            <ErrorBoundary sectionName="Volunteers & QR Scans" compact onResetSection={() => setSection('overview')}>
+              <VolunteerManagerPanel />
+            </ErrorBoundary>
+          )}
+          {section === 'settings' && (
+            <ErrorBoundary sectionName="Settings & Scoring" compact onResetSection={() => setSection('overview')}>
+              <SettingsAndScoringPanel teams={teams} onRefreshGlobal={loadAdminData} />
+            </ErrorBoundary>
+          )}
+          {section === 'logs' && (
+            <ErrorBoundary sectionName="Activity & Exports" compact onResetSection={() => setSection('overview')}>
+              <ActivityAndExportsPanel />
+            </ErrorBoundary>
+          )}
         </main>
       </div>
 
@@ -1323,7 +1374,7 @@ export function AdminPortal() {
               </div>
               <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0]">
                 <div className="text-[#687386]">Sessions</div>
-                <div className="text-lg font-bold tabular-nums">{selectedProfile.sessions.length}</div>
+                <div className="text-lg font-bold tabular-nums">{(selectedProfile.sessions ?? []).length}</div>
               </div>
             </div>
 
@@ -1471,7 +1522,7 @@ export function AdminPortal() {
             <div className="space-y-2">
               <div className="text-xs font-semibold text-[#172033]">Recent Activity</div>
               <div className="space-y-1.5 max-h-56 overflow-y-auto text-xs">
-                {selectedProfile.activity.map((a: any) => (
+                {(selectedProfile.activity ?? []).map((a: any) => (
                   <div key={a.id} className="p-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] flex justify-between gap-2">
                     <span className="text-[#172033]">{a.summary}</span>
                     <span className="text-[#687386] shrink-0 tabular-nums">{formatLocalDateTime(a.created_at)}</span>

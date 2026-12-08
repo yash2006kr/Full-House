@@ -53,9 +53,10 @@ export function Round2Bingo({
   // 3D Flip-card fragment reveal modal state
   const [revealedFragment, setRevealedFragment] = useState<{ opaqueId: string; taskCode?: string | null; isFinal?: boolean } | null>(null);
   const [cardFlipped, setCardFlipped] = useState(false);
-  const prevFragIdsRef = useRef<Set<string>>(new Set(state.round3.fragments.map((f) => f.opaqueId)));
+  const initialFragments = Array.isArray(state.round3?.fragments) ? state.round3.fragments : [];
+  const prevFragIdsRef = useRef<Set<string>>(new Set(initialFragments.map((f) => f.opaqueId)));
 
-  const tasks = state.round2.tasks;
+  const tasks = Array.isArray(state.round2?.tasks) ? state.round2.tasks : [];
   const selectedTask = useMemo(() => tasks.find((t) => t.id === selectedTaskId) || null, [tasks, selectedTaskId]);
 
   const isRunning = state.event.status === 'RUNNING';
@@ -65,7 +66,7 @@ export function Round2Bingo({
   // Detect newly unlocked fragments (including from volunteer QR scan over WebSocket!)
   useEffect(() => {
     const prev = prevFragIdsRef.current;
-    const current = state.round3.fragments;
+    const current = Array.isArray(state.round3?.fragments) ? state.round3.fragments : [];
     if (current.length > prev.size) {
       const newlyAdded = current.find((f) => !prev.has(f.opaqueId)) || current[current.length - 1];
       if (newlyAdded) {

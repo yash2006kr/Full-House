@@ -31,8 +31,10 @@ import {
 import { computeAuthoritativeClock, formatCountdownBreakdown, formatDurationMs } from '../lib/time';
 import { useRealtime } from '../lib/useRealtime';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
+import { ErrorBoundary } from '../components/ui/ErrorBoundary';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/ToastProvider';
+import { recordDiagnostic } from '../lib/diagnostics';
 import { Round1Unlock } from '../components/participant/Round1Unlock';
 import { Round2Bingo } from '../components/participant/Round2Bingo';
 import { Round3Reveal } from '../components/participant/Round3Reveal';
@@ -85,6 +87,7 @@ export function ParticipantPortal() {
   const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
   const [teamState, setTeamState] = useState<TeamFullState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
 
@@ -130,11 +133,16 @@ export function ParticipantPortal() {
   const loadTeamState = useCallback(async () => {
     if (!getStoredToken('team')) {
       setTeamState(null);
+      setSyncError(null);
       setLoading(false);
       return;
     }
     try {
       const data = await apiRequest<TeamFullState>('/api/team/state', { authKind: 'team' });
+      if (!data || !data.team || !data.event || !data.round1) {
+        throw new Error('Incomplete workspace payload received from server.');
+      }
+      setSyncError(null);
       setTeamState(data);
       if (data.serverTime) {
         setServerOffsetMs(Date.now() - new Date(data.serverTime).getTime());
@@ -147,6 +155,16 @@ export function ParticipantPortal() {
         clearEntitySessionToken('team');
         setTeamToken(null);
         setTeamState(null);
+        setSyncError(null);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to sync team state.';
+        setSyncError(msg);
+        recordDiagnostic({
+          category: 'SUPABASE_API',
+          action: 'ParticipantPortal:loadTeamState',
+          message: msg,
+          error: err,
+        });
       }
     } finally {
       setLoading(false);
@@ -166,11 +184,20 @@ export function ParticipantPortal() {
   const connState = useRealtime(
     teamToken,
     (type, payload) => {
-      if (type === 'team:state' && payload) {
-        const next = payload as TeamFullState;
-        if (teamState?.team.id && next.team.id !== teamState.team.id) {
+      if (type === 'team:state' && payload && typeof payload === 'object') {
+        const raw = payload as Partial<TeamFullState> & { teamId?: string };
+        // Supabase Edge broadcasts lightweight { teamId } triggers; local WS sends full TeamFullState
+        if (!raw.team || !raw.event || !raw.round1) {
+          if (!raw.teamId || !teamState?.team?.id || raw.teamId === teamState.team.id) {
+            void loadTeamState();
+          }
           return;
         }
+        const next = raw as TeamFullState;
+        if (teamState?.team?.id && next.team.id !== teamState.team.id) {
+          return;
+        }
+        setSyncError(null);
         setTeamState(next);
         if (next.serverTime) {
           setServerOffsetMs(Date.now() - new Date(next.serverTime).getTime());
@@ -179,6 +206,8 @@ export function ParticipantPortal() {
         else if (next.team.state === 'REVEAL_ACTIVE' || next.team.state === 'FINISHED') setViewTab('ROUND3');
         else setViewTab('ROUND2');
       } else if (type === 'session:revoked') {
+        const rev = (payload || {}) as { teamId?: string };
+        if (rev.teamId && teamState?.team?.id && rev.teamId !== teamState.team.id) return;
         clearEntitySessionToken('team');
         setTeamToken(null);
         setTeamState(null);
@@ -1134,6 +1163,23 @@ export function ParticipantPortal() {
           </div>
         )}
 
+        {/* Recoverable Sync Error Banner (preserves confirmed workspace) */}
+        {syncError && (
+          <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/35 p-3.5 flex items-center justify-between gap-3 text-xs font-semibold text-[#B4232C]">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate">Sync warning: {syncError} (Confirmed progress preserved)</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadTeamState()}
+              className="px-3 py-1 rounded-lg bg-white border border-[#B4232C]/40 text-[#B4232C] hover:bg-[#FFFDF8] shrink-0 cursor-pointer"
+            >
+              Retry Sync
+            </button>
+          </div>
+        )}
+
         {/* Active Round View */}
         {loading ? (
           <div className="fh-card p-10 text-center text-sm text-[#5A6E7E]">Loading team workspace...</div>
@@ -1141,12 +1187,20 @@ export function ParticipantPortal() {
           t.state !== 'REGISTERED' &&
           t.state !== 'ELIMINATED' && (
             <>
-              {viewTab === 'ROUND1' && <Round1Unlock state={teamState} onRefresh={loadTeamState} />}
-              {viewTab === 'ROUND2' && teamState.round2.unlocked && (
-                <Round2Bingo state={teamState} onRefresh={loadTeamState} onEnterReveal={() => setViewTab('ROUND3')} />
+              {viewTab === 'ROUND1' && (
+                <ErrorBoundary sectionName="Round 1 Unlock" compact onResetSection={() => void loadTeamState()}>
+                  <Round1Unlock state={teamState} onRefresh={loadTeamState} />
+                </ErrorBoundary>
               )}
-              {viewTab === 'ROUND3' && teamState.round3.unlocked && (
-                <Round3Reveal state={teamState} onRefresh={loadTeamState} />
+              {viewTab === 'ROUND2' && teamState.round2?.unlocked && (
+                <ErrorBoundary sectionName="Round 2 Bingo Grid" compact onResetSection={() => void loadTeamState()}>
+                  <Round2Bingo state={teamState} onRefresh={loadTeamState} onEnterReveal={() => setViewTab('ROUND3')} />
+                </ErrorBoundary>
+              )}
+              {viewTab === 'ROUND3' && teamState.round3?.unlocked && (
+                <ErrorBoundary sectionName="Round 3 Poster Reveal" compact onResetSection={() => void loadTeamState()}>
+                  <Round3Reveal state={teamState} onRefresh={loadTeamState} />
+                </ErrorBoundary>
               )}
             </>
           )

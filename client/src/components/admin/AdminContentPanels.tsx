@@ -71,8 +71,29 @@ export function CheckpointPanel({
         apiRequest<typeof data>('/api/admin/checkpoint/preview', { authKind: 'staff' }),
         apiRequest<typeof cp2Data>('/api/admin/checkpoint2/preview', { authKind: 'staff' }),
       ]);
-      setData(cp1);
-      setCp2Data(cp2);
+      setData(
+        cp1
+          ? {
+              ...cp1,
+              rankings: Array.isArray(cp1.rankings) ? cp1.rankings : [],
+            }
+          : null
+      );
+      setCp2Data(
+        cp2
+          ? {
+              ...cp2,
+              policy: cp2.policy || {
+                enabled: false,
+                triggerMode: 'ON_25_COMPLETE',
+                rankingRule: 'ELAPSED_TIME_25',
+                eliminationCount: 5,
+                approvedByOrganizer: false,
+              },
+              rankings: Array.isArray(cp2.rankings) ? cp2.rankings : [],
+            }
+          : null
+      );
     } catch {}
   }, []);
 
@@ -461,10 +482,37 @@ export function TasksPanel() {
         apiRequest<{ configFrozen: boolean; tasks: Array<Record<string, unknown>> }>('/api/admin/tasks', { authKind: 'staff' }),
         apiRequest<{ stations: Array<{ id: string; code: string; name: string }> }>('/api/admin/stations', { authKind: 'staff' }),
       ]);
-      setQuestions(uq.questions);
-      setTasks(tk.tasks);
-      setConfigFrozen(tk.configFrozen);
-      setStations(st.stations);
+      setQuestions(
+        Array.isArray(uq?.questions)
+          ? uq.questions.map((q) => ({
+              ...q,
+              acceptedAnswers: Array.isArray(q.acceptedAnswers)
+                ? q.acceptedAnswers
+                : Array.isArray(q.accepted_answers_json)
+                  ? q.accepted_answers_json
+                  : [],
+            }))
+          : []
+      );
+      setTasks(
+        Array.isArray(tk?.tasks)
+          ? tk.tasks.map((t) => ({
+              ...t,
+              acceptedAnswers: Array.isArray(t.acceptedAnswers)
+                ? t.acceptedAnswers
+                : Array.isArray(t.accepted_answers_json)
+                  ? t.accepted_answers_json
+                  : [],
+              options: Array.isArray(t.options)
+                ? t.options
+                : Array.isArray(t.options_json)
+                  ? t.options_json
+                  : [],
+            }))
+          : []
+      );
+      setConfigFrozen(Boolean(tk?.configFrozen));
+      setStations(Array.isArray(st?.stations) ? st.stations : []);
     } catch {}
   }, []);
 
@@ -590,11 +638,16 @@ export function TasksPanel() {
                         <div className="text-[11px] italic text-[#2E6F5E] mt-1">Hint: {String(q.hint)}</div>
                       )}
                       <div className="text-[11px] font-mono text-[#5A6E7E] mt-1">
-                        Ans: {(q.acceptedAnswers as string[]).join(' / ')}
+                        Ans: {(Array.isArray(q.acceptedAnswers) ? (q.acceptedAnswers as string[]) : []).join(' / ')}
                       </div>
                     </div>
                     <button
-                      onClick={() => setEditingQ({ ...q, acceptedStr: (q.acceptedAnswers as string[]).join(', ') })}
+                      onClick={() =>
+                        setEditingQ({
+                          ...q,
+                          acceptedStr: (Array.isArray(q.acceptedAnswers) ? (q.acceptedAnswers as string[]) : []).join(', '),
+                        })
+                      }
                       className="w-full py-1.5 rounded-lg bg-[#FFF9EE] border border-[#D7C9AA] text-xs font-semibold text-[#17364C] hover:border-[#004B59] cursor-pointer"
                     >
                       Edit
@@ -627,8 +680,8 @@ export function TasksPanel() {
                 onClick={() =>
                   setEditingTask({
                     ...t,
-                    acceptedStr: (t.acceptedAnswers as string[]).join(', '),
-                    optionsStr: (t.options as string[]).join(', '),
+                    acceptedStr: (Array.isArray(t.acceptedAnswers) ? (t.acceptedAnswers as string[]) : []).join(', '),
+                    optionsStr: (Array.isArray(t.options) ? (t.options as string[]) : []).join(', '),
                   })
                 }
                 className="px-3 py-1.5 rounded-lg bg-white border border-[#E5E9F0] text-xs font-medium cursor-pointer shrink-0"
@@ -669,8 +722,8 @@ export function TasksPanel() {
                       onClick={() =>
                         setEditingTask({
                           ...t,
-                          acceptedStr: (t.acceptedAnswers as string[]).join(', '),
-                          optionsStr: (t.options as string[]).join(', '),
+                          acceptedStr: (Array.isArray(t.acceptedAnswers) ? (t.acceptedAnswers as string[]) : []).join(', '),
+                          optionsStr: (Array.isArray(t.options) ? (t.options as string[]) : []).join(', '),
                         })
                       }
                       className="px-2.5 py-1 rounded-md bg-white border border-[#E5E9F0] text-xs font-medium hover:border-[#4263EB] cursor-pointer"

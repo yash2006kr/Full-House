@@ -34,7 +34,9 @@ export function Round3Reveal({
   onRefresh: () => Promise<void>;
 }) {
   const { pushToast } = useToast();
-  const [placements, setPlacements] = useState<PuzzlePlacement[]>(state.round3.placements);
+  const safePlacements = Array.isArray(state.round3?.placements) ? state.round3.placements : [];
+  const safeFragments = Array.isArray(state.round3?.fragments) ? state.round3.fragments : [];
+  const [placements, setPlacements] = useState<PuzzlePlacement[]>(safePlacements);
   const [saving, setSaving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [lastCheckHint, setLastCheckHint] = useState<number | null>(null);
@@ -58,9 +60,9 @@ export function Round3Reveal({
   // Sync placements from server unless currently dragging
   useEffect(() => {
     if (!dragRef.current?.active) {
-      setPlacements(state.round3.placements);
+      setPlacements(Array.isArray(state.round3?.placements) ? state.round3.placements : []);
     }
-  }, [state.round3.placements]);
+  }, [state.round3?.placements]);
 
   const placementBySlot = useMemo(() => {
     const map = new Map<number, PuzzlePlacement>();
@@ -70,8 +72,8 @@ export function Round3Reveal({
 
   const placedOpaqueSet = useMemo(() => new Set(placements.map((p) => p.opaqueId)), [placements]);
   const trayFragments = useMemo(
-    () => state.round3.fragments.filter((f) => !placedOpaqueSet.has(f.opaqueId)),
-    [state.round3.fragments, placedOpaqueSet]
+    () => safeFragments.filter((f) => !placedOpaqueSet.has(f.opaqueId)),
+    [safeFragments, placedOpaqueSet]
   );
 
   async function persistPlacements(next: PuzzlePlacement[]) {

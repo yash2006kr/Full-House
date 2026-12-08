@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { getSupabaseClient, isSupabaseConfigured } from './supabase';
+import { recordDiagnostic } from './diagnostics';
 
 export type ConnectionState = 'CONNECTED' | 'RECONNECTING' | 'OFFLINE';
 
@@ -103,6 +104,11 @@ export function useRealtime(
             stopFallbackPolling();
             onReconnectRef.current?.();
           } else if (subStatus === 'CLOSED' || subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+            recordDiagnostic({
+              category: 'REALTIME',
+              action: `SupabaseRealtime:${subStatus}`,
+              message: `Realtime channel transitioned to ${subStatus}; enabling fallback sync`,
+            });
             setStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'OFFLINE' : 'RECONNECTING');
             startFallbackPolling();
           }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ShieldCheck, Undo2, Wrench } from 'lucide-react';
+import { AlertTriangle, RefreshCw, ShieldCheck, Undo2, Wrench } from 'lucide-react';
 import { apiRequest, ApiError } from '../../lib/api';
+import { recordDiagnostic } from '../../lib/diagnostics';
 import { formatLocalDateTime } from '../../lib/time';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusBadge } from '../ui/StatusBadge';
@@ -59,6 +60,8 @@ export function AdminRecoveryPanel({
   const { pushToast } = useToast();
   const [selectedTeamId, setSelectedTeamId] = useState<string>(teams[0]?.id || '');
   const [detail, setDetail] = useState<TeamProfileDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string>('');
   const [transferTargetTeamId, setTransferTargetTeamId] = useState<string>('');
   const [targetState, setTargetState] = useState<string>('BINGO_OPEN');
@@ -75,14 +78,38 @@ export function AdminRecoveryPanel({
   } | null>(null);
 
   const loadDetail = useCallback(async (teamId: string) => {
-    if (!teamId) return;
+    if (!teamId) {
+      setDetail(null);
+      setDetailError(null);
+      return;
+    }
+    setDetailLoading(true);
+    setDetailError(null);
     try {
       const res = await apiRequest<TeamProfileDetail>(`/api/admin/teams/${teamId}`, { authKind: 'staff' });
-      setDetail(res);
-      if (res.allTasksAdmin.length > 0) {
-        setSelectedTaskId((prev) => prev || res.allTasksAdmin[0].id);
+      const normalized: TeamProfileDetail = {
+        ...res,
+        sessions: Array.isArray(res?.sessions) ? res.sessions : [],
+        allTasksAdmin: Array.isArray(res?.allTasksAdmin) ? res.allTasksAdmin : [],
+        snapshots: Array.isArray(res?.snapshots) ? res.snapshots : [],
+        interventions: Array.isArray(res?.interventions) ? res.interventions : [],
+      };
+      setDetail(normalized);
+      if (normalized.allTasksAdmin.length > 0) {
+        setSelectedTaskId((prev) => prev || normalized.allTasksAdmin[0].id);
       }
-    } catch {}
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : 'Unable to load team recovery profile.';
+      setDetailError(msg);
+      recordDiagnostic({
+        category: 'ADMIN_ACTION',
+        action: `LoadRecoveryDetail:${teamId}`,
+        message: msg,
+        error: err,
+      });
+    } finally {
+      setDetailLoading(false);
+    }
   }, []);
 
   useEffect(() => {
@@ -208,6 +235,29 @@ export function AdminRecoveryPanel({
         />
       </div>
 
+      {teams.length === 0 && (
+        <div className="saas-card p-6 text-center text-xs sm:text-sm text-[#687386]">
+          No teams are registered yet. Register or generate teams in <strong>Teams &amp; Export</strong> to inspect per-team recovery actions.
+        </div>
+      )}
+
+      {detailError && (
+        <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/35 p-4 flex items-center justify-between gap-3 text-xs font-semibold text-[#B4232C]">
+          <span>Failed to load team recovery profile: {detailError}</span>
+          <button
+            type="button"
+            onClick={() => selectedTeamId && void loadDetail(selectedTeamId)}
+            className="px-3 py-1.5 rounded-lg bg-white border border-[#B4232C]/40 text-[#B4232C] inline-flex items-center gap-1 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Retry
+          </button>
+        </div>
+      )}
+
+      {detailLoading && !detail && (
+        <div className="saas-card p-6 text-xs text-[#687386]">Loading team recovery details...</div>
+      )}
+
       {detail && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* SAFE OPERATIONS COLUMN */}
@@ -232,7 +282,7 @@ export function AdminRecoveryPanel({
               </div>
 
               <div className="space-y-2 max-h-40 overflow-y-auto">
-                {detail.sessions.map((s) => (
+                {(detail.sessions ?? []).map((s) => (
                   <div
                     key={s.id}
                     className="p-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] flex items-center justify-between gap-2 text-xs"
@@ -287,7 +337,7 @@ export function AdminRecoveryPanel({
                 onChange={(e) => setSelectedTaskId(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] text-xs font-medium text-[#172033]"
               >
-                {detail.allTasksAdmin.map((t) => (
+                {(detail.allTasksAdmin ?? []).map((t) => (
                   <option key={t.id} value={t.id}>
                     {t.code} — {t.title} {t.completed_at ? '(Completed)' : '(Pending/Locked)'}
                   </option>
@@ -522,13 +572,13 @@ export function AdminRecoveryPanel({
                 </button>
               </div>
 
-              {detail.snapshots.length === 0 ? (
+              {(detail.snapshots ?? []).length === 0 ? (
                 <div className="text-xs text-[#687386] bg-[#F7F8FA] p-3 rounded-lg">
                   No snapshots yet. Snapshots are created automatically before destructive interventions.
                 </div>
               ) : (
                 <div className="space-y-2 max-h-36 overflow-y-auto">
-                  {detail.snapshots.map((sn) => (
+                  {(detail.snapshots ?? []).map((sn) => (
                     <div key={sn.id} className="p-2.5 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] flex items-center justify-between gap-2 text-xs">
                       <span className="text-[#172033] font-medium truncate">{sn.label}</span>
                       <button
@@ -670,11 +720,11 @@ export function AdminRecoveryPanel({
           <div className="flex items-center gap-2 text-sm font-semibold text-[#172033]">
             <Wrench className="w-4 h-4 text-[#4263EB]" /> Intervention History &amp; Rollback
           </div>
-          {detail.interventions.length === 0 ? (
+          {(detail.interventions ?? []).length === 0 ? (
             <div className="text-xs text-[#687386] py-3">No administrative interventions recorded for this team.</div>
           ) : (
             <div className="space-y-2 max-h-60 overflow-y-auto">
-              {detail.interventions.map((iv) => (
+              {(detail.interventions ?? []).map((iv) => (
                 <div
                   key={iv.id}
                   className="p-3 rounded-lg bg-[#F7F8FA] border border-[#E5E9F0] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"

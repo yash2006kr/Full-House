@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, History, KeyRound, Lock, Send, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, History, KeyRound, Lock, RefreshCw, Send, Sparkles } from 'lucide-react';
 import type { TeamFullState } from '../../types';
 import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
+import { recordDiagnostic } from '../../lib/diagnostics';
 import { formatLocalTime } from '../../lib/time';
 import { useToast } from '../ui/ToastProvider';
 
@@ -13,36 +14,64 @@ export function Round1Unlock({
   onRefresh: () => Promise<void>;
 }) {
   const { pushToast } = useToast();
-  const { dossiers, allSolved, currentQuestionOrder } = state.round1;
-  const tz = state.event.branding.timezone;
+  const dossiers = Array.isArray(state.round1?.dossiers) ? state.round1.dossiers : [];
+  const allSolved = Boolean(state.round1?.allSolved);
+  const currentQuestionOrder = Number(state.round1?.currentQuestionOrder || 1);
+  const tz = state.event?.branding?.timezone || 'Asia/Kolkata';
 
-  const [selectedOrder, setSelectedOrder] = useState<number>(currentQuestionOrder <= dossiers.length ? currentQuestionOrder : dossiers.length);
+  const clampOrder = (order: number) => {
+    if (dossiers.length === 0) return 1;
+    return Math.min(Math.max(1, order), dossiers.length);
+  };
+
+  const [selectedOrder, setSelectedOrder] = useState<number>(() => clampOrder(currentQuestionOrder));
   const [answerText, setAnswerText] = useState('');
   const [unlockCode, setUnlockCode] = useState('');
   const [busyAnswer, setBusyAnswer] = useState(false);
   const [busyCode, setBusyCode] = useState(false);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const submitLockRef = useRef(false);
 
   // Follow the active question automatically when a question is solved
   useEffect(() => {
-    if (currentQuestionOrder <= dossiers.length) {
-      setSelectedOrder(currentQuestionOrder);
-      setAnswerText('');
-    } else if (dossiers.length > 0) {
-      setSelectedOrder(dossiers.length);
-    }
+    if (dossiers.length === 0) return;
+    setSelectedOrder(clampOrder(currentQuestionOrder));
+    setAnswerText('');
   }, [currentQuestionOrder, dossiers.length]);
 
-  const isRunning = state.event.status === 'RUNNING';
-  const activeDossier = dossiers.find((d) => d.order === selectedOrder) || dossiers[0];
+  const isRunning = state.event?.status === 'RUNNING';
+  const activeDossier = dossiers.find((d) => d.order === selectedOrder) || dossiers[0] || null;
+  const activeAttempts = Array.isArray(activeDossier?.attempts) ? activeDossier.attempts : [];
+
+  function handleSelectQuestion(targetOrder: number) {
+    const safeOrder = clampOrder(targetOrder);
+    const target = dossiers.find((d) => d.order === safeOrder);
+    if (!target) return;
+    if (!target.unlocked) {
+      pushToast('info', `Solve Question ${Math.max(1, safeOrder - 1)} first to unlock Question ${safeOrder}.`);
+      return;
+    }
+    recordDiagnostic({
+      category: 'ROUND1_QUESTION',
+      action: `SelectQuestion:${safeOrder}`,
+      message: `Switched view to Q${safeOrder}`,
+      entityId: state.team?.id,
+    });
+    setInlineError(null);
+    setSelectedOrder(safeOrder);
+  }
 
   async function handleSubmitQuestion(e: React.FormEvent) {
     e.preventDefault();
+    if (submitLockRef.current || busyAnswer) return;
     if (!activeDossier || activeDossier.solved || !activeDossier.unlocked) return;
     if (!answerText.trim()) {
       pushToast('error', 'Enter an answer before submitting.');
       return;
     }
+    submitLockRef.current = true;
     setBusyAnswer(true);
+    setInlineError(null);
     try {
       const res = await apiRequest<{
         ok: boolean;
@@ -72,35 +101,87 @@ export function Round1Unlock({
               ? `Incorrect answer — -${res.penaltyApplied} pt retry penalty applied (Score: ${res.newScore ?? ''}).`
               : 'Incorrect answer. Try again!')
       );
-      setAnswerText('');
+      if (res.correct) {
+        setAnswerText('');
+        if (typeof res.nextQuestionOrder === 'number') {
+          setSelectedOrder(clampOrder(res.nextQuestionOrder));
+        }
+      }
       await onRefresh();
     } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Failed to submit answer');
+      const msg = err instanceof ApiError ? err.message : 'Failed to submit answer. Your progress is safe — please retry.';
+      setInlineError(msg);
+      pushToast('error', msg);
+      recordDiagnostic({
+        category: 'ROUND1_QUESTION',
+        action: `SubmitQ${activeDossier.order}`,
+        message: msg,
+        entityId: state.team?.id,
+        error: err,
+      });
     } finally {
+      submitLockRef.current = false;
       setBusyAnswer(false);
     }
   }
 
   async function handleVerifyCode(e: React.FormEvent) {
     e.preventDefault();
-    if (!unlockCode.trim()) return;
+    if (!unlockCode.trim() || busyCode) return;
     setBusyCode(true);
+    setInlineError(null);
     try {
       const res = await apiRequest<{ unlocked: boolean; message?: string }>('/api/unlock/code', {
         method: 'POST',
         authKind: 'team',
         body: { code: unlockCode.trim().toUpperCase(), idempotencyKey: newIdempotencyKey() },
       });
-      pushToast('success', res.message || 'Round 2 — BINGO MAYHEM unlocked!');
+      if (!res.unlocked) {
+        const msg = res.message || 'Passcode does not match your solved dossier sequence.';
+        setInlineError(msg);
+        pushToast('error', msg);
+      } else {
+        pushToast('success', res.message || 'Round 2 — BINGO MAYHEM unlocked!');
+      }
       await onRefresh();
     } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Invalid unlock code');
+      const msg = err instanceof ApiError ? err.message : 'Invalid unlock code';
+      setInlineError(msg);
+      pushToast('error', msg);
+      recordDiagnostic({
+        category: 'ROUND1_QUESTION',
+        action: 'VerifyUnlockCode',
+        message: msg,
+        entityId: state.team?.id,
+        error: err,
+      });
     } finally {
       setBusyCode(false);
     }
   }
 
   const solvedCount = dossiers.filter((d) => d.solved).length;
+  const nextDossier = activeDossier ? dossiers.find((d) => d.order === activeDossier.order + 1) : null;
+  const prevDossier = activeDossier ? dossiers.find((d) => d.order === activeDossier.order - 1) : null;
+
+  if (dossiers.length === 0) {
+    return (
+      <div className="fh-card p-6 sm:p-8 bg-white text-center space-y-3">
+        <KeyRound className="w-8 h-8 text-[#D9AE39] mx-auto" />
+        <h3 className="text-base font-extrabold text-[#17364C]">Round 1 Questions Loading</h3>
+        <p className="text-xs sm:text-sm text-[#4E6272]">
+          No Round 1 questions are available for this session yet. Tap below to resynchronize cleanly.
+        </p>
+        <button
+          type="button"
+          onClick={() => void onRefresh()}
+          className="px-4 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" /> Refresh Questions
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -125,7 +206,7 @@ export function Round1Unlock({
                 key={d.id}
                 type="button"
                 disabled={!d.unlocked}
-                onClick={() => d.unlocked && setSelectedOrder(d.order)}
+                onClick={() => handleSelectQuestion(d.order)}
                 title={d.unlocked ? `View Question ${d.order}` : `Question ${d.order} locked`}
                 className={`w-11 h-12 rounded-xl border-2 flex flex-col items-center justify-center transition-all ${
                   d.solved
@@ -183,6 +264,25 @@ export function Round1Unlock({
         </div>
       )}
 
+      {inlineError && (
+        <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/35 p-3.5 flex items-center justify-between gap-3 text-xs font-semibold text-[#B4232C]">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{inlineError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setInlineError(null);
+              void onRefresh();
+            }}
+            className="px-3 py-1 rounded-lg bg-white border border-[#B4232C]/35 text-[#B4232C] cursor-pointer shrink-0"
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
+
       {/* Active / Selected Sequential Question Card */}
       {activeDossier && (
         <div className="fh-card p-5 sm:p-6 bg-white space-y-5">
@@ -195,15 +295,37 @@ export function Round1Unlock({
                 {activeDossier.dossierTag}
               </span>
             </div>
-            {activeDossier.solved ? (
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E8F5EF] border border-[#2E6F5E]/30 text-[#1D5B4B] text-xs font-bold">
-                <CheckCircle2 className="w-3.5 h-3.5" /> Locked & Solved — Key: <span className="font-mono">{activeDossier.revealedChar}</span>
-              </span>
-            ) : (
-              <span className="text-xs font-semibold text-[#8F6510] bg-[#FFF6DB] px-2.5 py-1 rounded-full border border-[#D9AE39]/45">
-                Attempts: {activeDossier.attemptsUsed}/{activeDossier.maxRetries}
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {prevDossier && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectQuestion(prevDossier.order)}
+                  className="px-2.5 py-1 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-[11px] font-bold text-[#17364C] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                </button>
+              )}
+              {nextDossier && (
+                <button
+                  type="button"
+                  disabled={!nextDossier.unlocked}
+                  onClick={() => handleSelectQuestion(nextDossier.order)}
+                  title={nextDossier.unlocked ? `Next Question (Q${nextDossier.order})` : 'Solve current question to unlock next'}
+                  className="px-2.5 py-1 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-[11px] font-bold text-[#17364C] inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  Next Question <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {activeDossier.solved ? (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#E8F5EF] border border-[#2E6F5E]/30 text-[#1D5B4B] text-xs font-bold">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Locked &amp; Solved — Key: <span className="font-mono">{activeDossier.revealedChar}</span>
+                </span>
+              ) : (
+                <span className="text-xs font-semibold text-[#8F6510] bg-[#FFF6DB] px-2.5 py-1 rounded-full border border-[#D9AE39]/45">
+                  Attempts: {activeDossier.attemptsUsed}/{activeDossier.maxRetries}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="space-y-2.5">
@@ -256,13 +378,13 @@ export function Round1Unlock({
           )}
 
           {/* Read-only Submission History */}
-          {activeDossier.attempts.length > 0 && (
+          {activeAttempts.length > 0 && (
             <div className="pt-2 border-t border-[#EFE7D6] space-y-2">
               <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-[#5A6E7E]">
-                <History className="w-3.5 h-3.5" /> Submission History ({activeDossier.attempts.length})
+                <History className="w-3.5 h-3.5" /> Submission History ({activeAttempts.length})
               </div>
               <div className="space-y-1.5">
-                {activeDossier.attempts.map((att, idx) => (
+                {activeAttempts.map((att, idx) => (
                   <div
                     key={att.id}
                     className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-xs ${
@@ -294,7 +416,7 @@ export function Round1Unlock({
             key={d.id}
             type="button"
             disabled={!d.unlocked}
-            onClick={() => d.unlocked && setSelectedOrder(d.order)}
+            onClick={() => handleSelectQuestion(d.order)}
             className={`text-left p-3 rounded-xl border transition-all ${
               activeDossier?.order === d.order
                 ? 'bg-white border-[#004B59] ring-2 ring-[#004B59]/15'
