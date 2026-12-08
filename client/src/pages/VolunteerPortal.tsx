@@ -77,6 +77,16 @@ export function VolunteerPortal() {
   const scannerRef = useRef<Html5Qrcode | null>(null);
   const lastScannedRef = useRef<{ token: string; at: number } | null>(null);
   const busyScanRef = useRef(false);
+  const resumeTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+    };
+  }, []);
 
   const loadVolunteerData = useCallback(async () => {
     if (!getStoredToken('volunteer')) {
@@ -123,6 +133,10 @@ export function VolunteerPortal() {
   }, [token, volunteer, location.pathname, navigate]);
 
   const stopCamera = useCallback(async () => {
+    if (resumeTimerRef.current) {
+      clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
     const inst = scannerRef.current;
     scannerRef.current = null;
     setTorchOn(false);
@@ -144,12 +158,22 @@ export function VolunteerPortal() {
       if (!clean || busyScanRef.current) return;
 
       const now = Date.now();
-      if (lastScannedRef.current && lastScannedRef.current.token === clean && now - lastScannedRef.current.at < 3000) {
+      if (lastScannedRef.current && lastScannedRef.current.token === clean && now - lastScannedRef.current.at < 3500) {
         return;
       }
       lastScannedRef.current = { token: clean, at: now };
       busyScanRef.current = true;
       setProcessingScan(true);
+
+      // Pause active viewfinder decoding cleanly while validating with server
+      const inst = scannerRef.current;
+      if (inst) {
+        try {
+          inst.pause(true);
+        } catch {
+          // ignore if scanner state doesn't support pause
+        }
+      }
 
       try {
         const res = await apiRequest<{
@@ -167,7 +191,7 @@ export function VolunteerPortal() {
         });
 
         setLastResult({
-          outcome: res.outcome,
+          outcome: res.outcome || 'APPROVED',
           message: res.message,
           teamName: res.teamName,
           taskCode: res.taskCode,
@@ -184,8 +208,19 @@ export function VolunteerPortal() {
         pushToast('error', message);
         await loadVolunteerData();
       } finally {
-        busyScanRef.current = false;
         setProcessingScan(false);
+        if (resumeTimerRef.current) clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = window.setTimeout(() => {
+          busyScanRef.current = false;
+          const activeScanner = scannerRef.current;
+          if (mountedRef.current && activeScanner) {
+            try {
+              activeScanner.resume();
+            } catch {
+              // ignore if already running or stopped
+            }
+          }
+        }, 1200);
       }
     },
     [loadVolunteerData, pushToast]
@@ -200,11 +235,19 @@ export function VolunteerPortal() {
       if (!container) return;
 
       try {
-        const html5Qr = new Html5Qrcode('fh-qr-reader', false);
+        const html5Qr = new Html5Qrcode('fh-qr-reader', { verbose: false });
         scannerRef.current = html5Qr;
         await html5Qr.start(
           { facingMode: mode },
-          { fps: 10, qrbox: { width: 240, height: 240 }, aspectRatio: 1 },
+          {
+            fps: 12,
+            disableFlip: false,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
+              const size = Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.72);
+              const clamped = Math.max(180, Math.min(300, size));
+              return { width: clamped, height: clamped };
+            },
+          },
           (decodedText) => {
             void handleDecodedQr(decodedText);
           },
@@ -212,11 +255,49 @@ export function VolunteerPortal() {
             // frame scan miss is normal
           }
         );
+        if (!mountedRef.current) {
+          await stopCamera();
+          return;
+        }
         setScanning(true);
 
+        // Wait cleanly for video metadata & enforce Safari playsInline compatibility
+        const video = container.querySelector('video');
+        if (video) {
+          video.setAttribute('playsinline', 'true');
+          video.setAttribute('muted', 'true');
+          if (video.readyState < 2 || video.videoWidth === 0) {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                resolve();
+              };
+              const timer = window.setTimeout(finish, 1200);
+              video.addEventListener(
+                'loadedmetadata',
+                () => {
+                  clearTimeout(timer);
+                  finish();
+                },
+                { once: true }
+              );
+            });
+          }
+        }
+
         try {
-          const caps = html5Qr.getRunningTrackCapabilities() as { torch?: boolean };
+          const caps = html5Qr.getRunningTrackCapabilities() as {
+            torch?: boolean;
+            focusMode?: string[];
+          };
           setTorchSupported(Boolean(caps?.torch));
+          if (Array.isArray(caps?.focusMode) && caps.focusMode.includes('continuous')) {
+            await html5Qr.applyVideoConstraints({
+              advanced: [{ focusMode: 'continuous' } as unknown as MediaTrackConstraintSet],
+            });
+          }
         } catch {
           setTorchSupported(false);
         }
@@ -356,8 +437,8 @@ export function VolunteerPortal() {
   return (
     <div className="min-h-screen bg-[#FFF4DF] text-[#17364C] flex flex-col">
       <header className="sticky top-0 z-30 bg-[#003A48] text-[#FFF4DF] border-b-2 border-[#D9AE39]">
-        <div className="max-w-2xl mx-auto px-4 h-14 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="max-w-2xl mx-auto px-3 sm:px-4 min-h-14 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             <div className="w-8 h-8 rounded-lg bg-[#D9AE39] text-[#002D38] flex items-center justify-center shrink-0">
               <QrCode className="w-4 h-4" />
             </div>
@@ -371,12 +452,12 @@ export function VolunteerPortal() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ConnectivityBadge state={connState} />
             <button
               type="button"
               onClick={handleSignOut}
-              className="px-3 py-1.5 rounded-lg bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" /> Exit
             </button>
@@ -384,7 +465,7 @@ export function VolunteerPortal() {
         </div>
       </header>
 
-      <main className="max-w-2xl mx-auto w-full px-4 py-5 space-y-5 flex-1">
+      <main className="max-w-2xl mx-auto w-full px-3 sm:px-4 py-4 sm:py-5 space-y-4 sm:space-y-5 flex-1">
         {/* Station Assignment Pill */}
         <div className="fh-card p-3.5 bg-white flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-[#17364C]">
@@ -451,8 +532,8 @@ export function VolunteerPortal() {
             </div>
           </div>
 
-          <div className="relative rounded-2xl overflow-hidden bg-[#002D38] border-2 border-[#004B59] min-h-[280px] flex items-center justify-center">
-            <div id="fh-qr-reader" className="w-full" />
+          <div className="relative rounded-2xl overflow-hidden bg-[#002D38] border-2 border-[#004B59] min-h-[240px] sm:min-h-[280px] flex items-center justify-center">
+            <div id="fh-qr-reader" className="w-full max-w-full overflow-hidden" />
             {!scanning && !cameraError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center text-[#FFF4DF] p-6 text-center space-y-2 pointer-events-none">
                 <Camera className="w-10 h-10 text-[#D9AE39]" />

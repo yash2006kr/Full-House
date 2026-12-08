@@ -18,7 +18,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { BrandingConfig, PenaltyPolicyConfig, TeamFullState } from '../types';
+import type { TeamFullState } from '../types';
 import {
   ApiError,
   apiRequest,
@@ -28,6 +28,13 @@ import {
   prepareApiFetch,
   setEntitySessionToken,
 } from '../lib/api';
+import {
+  normalizeBranding,
+  resolveEventBranding,
+  validatePublicInfo,
+  validateTeamFullState,
+  type PublicInfo,
+} from '../lib/normalize';
 import { computeAuthoritativeClock, formatCountdownBreakdown, formatDurationMs } from '../lib/time';
 import { useRealtime } from '../lib/useRealtime';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
@@ -51,45 +58,19 @@ import {
   WinterBoundaryScene,
 } from '../components/FestiveArt';
 
-interface PublicInfo {
-  serverTime: string;
-  event: {
-    id: string;
-    name: string;
-    status: string;
-    displayStatus?: string;
-    countdownToStartMs?: number;
-    checkpointStatus: string;
-    checkpoint2Status: string;
-    startedAt: string | null;
-    pausedAt?: string | null;
-    totalPausedMs?: number;
-    elapsedMs?: number;
-    remainingMs: number;
-    winnerTeamId: string | null;
-    teamCount: number;
-    penalties?: PenaltyPolicyConfig;
-    branding: BrandingConfig;
-    timers: {
-      totalDurationMinutes: number;
-      checkpointDeadlineMinutes: number;
-      round1LabelDurationMin: number;
-      round2LabelDurationMin: number;
-      round3LabelDurationMin: number;
-      scheduledStartAt: string | null;
-    };
-  };
-}
-
 export function ParticipantPortal() {
   const { pushToast } = useToast();
   const [teamToken, setTeamToken] = useState<string | null>(() => getStoredToken('team'));
   const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
+  const [publicLoadError, setPublicLoadError] = useState<string | null>(null);
   const [teamState, setTeamState] = useState<TeamFullState | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const teamStateRef = useRef<TeamFullState | null>(null);
+  const prevTeamStageRef = useRef<string | null>(null);
+  teamStateRef.current = teamState;
 
   // Team login modal state (Team Leader Email + Common 4-Digit Team Access Code)
   const [showLoginModal, setShowLoginModal] = useState(false);
@@ -120,32 +101,46 @@ export function ParticipantPortal() {
 
   const loadPublic = useCallback(async () => {
     try {
-      const info = await apiRequest<PublicInfo>('/api/event/public-info');
+      const raw = await apiRequest<unknown>('/api/event/public-info');
+      const info = validatePublicInfo(raw);
+      if (!info) {
+        throw new Error('Incomplete event metadata returned by server.');
+      }
       setPublicInfo(info);
+      setPublicLoadError(null);
       if (info.serverTime) {
         setServerOffsetMs(Date.now() - new Date(info.serverTime).getTime());
       }
-    } catch {
-      // ignore initial offline error
+    } catch (err) {
+      setPublicLoadError(err instanceof Error ? err.message : 'Unable to reach event server.');
     }
   }, []);
 
   const loadTeamState = useCallback(async () => {
     if (!getStoredToken('team')) {
       setTeamState(null);
+      prevTeamStageRef.current = null;
       setSyncError(null);
       setLoading(false);
       return;
     }
     try {
-      const data = await apiRequest<TeamFullState>('/api/team/state', { authKind: 'team' });
-      if (!data || !data.team || !data.event || !data.round1) {
+      const raw = await apiRequest<unknown>('/api/team/state', { authKind: 'team' });
+      const data = validateTeamFullState(raw);
+      if (!data) {
         throw new Error('Incomplete workspace payload received from server.');
       }
+      const prevStage = prevTeamStageRef.current;
+      prevTeamStageRef.current = data.team.state;
       setSyncError(null);
       setTeamState(data);
       if (data.serverTime) {
         setServerOffsetMs(Date.now() - new Date(data.serverTime).getTime());
+      }
+      if (prevStage === 'CHECKPOINT_WAIT' && data.team.state === 'BINGO_OPEN') {
+        pushToast('success', 'Checkpoint 1 Passed — You Qualified! All remaining 15 tasks are now open.');
+      } else if (prevStage && prevStage !== 'ELIMINATED' && data.team.state === 'ELIMINATED') {
+        pushToast('error', 'Team eliminated at checkpoint.');
       }
       if (data.team.state === 'UNLOCK_ACTIVE' || data.team.state === 'REGISTERED') setViewTab('ROUND1');
       else if (data.team.state === 'REVEAL_ACTIVE' || data.team.state === 'FINISHED') setViewTab('ROUND3');
@@ -155,6 +150,7 @@ export function ParticipantPortal() {
         clearEntitySessionToken('team');
         setTeamToken(null);
         setTeamState(null);
+        prevTeamStageRef.current = null;
         setSyncError(null);
       } else {
         const msg = err instanceof Error ? err.message : 'Unable to sync team state.';
@@ -169,7 +165,7 @@ export function ParticipantPortal() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [pushToast]);
 
   useEffect(() => {
     void loadPublic();
@@ -181,57 +177,86 @@ export function ParticipantPortal() {
     return () => clearInterval(id);
   }, []);
 
+  // Adaptive backup sync while awaiting organizer checkpoint decision on unreliable mobile networks
+  const waitingAtCheckpoint =
+    teamState?.team?.state === 'CHECKPOINT_WAIT' || teamState?.team?.state === 'CHECKPOINT_2_WAIT';
+  useEffect(() => {
+    if (!teamToken || !waitingAtCheckpoint) return;
+    const id = window.setInterval(() => {
+      void loadTeamState();
+    }, 2500);
+    return () => clearInterval(id);
+  }, [teamToken, waitingAtCheckpoint, loadTeamState]);
+
   const connState = useRealtime(
     teamToken,
     (type, payload) => {
       if (type === 'team:state' && payload && typeof payload === 'object') {
-        const raw = payload as Partial<TeamFullState> & { teamId?: string };
+        const currentTeamId = teamStateRef.current?.team?.id;
+        const validated = validateTeamFullState(payload);
         // Supabase Edge broadcasts lightweight { teamId } triggers; local WS sends full TeamFullState
-        if (!raw.team || !raw.event || !raw.round1) {
-          if (!raw.teamId || !teamState?.team?.id || raw.teamId === teamState.team.id) {
+        if (!validated) {
+          const trigger = payload as { teamId?: string };
+          if (!trigger.teamId || !currentTeamId || trigger.teamId === currentTeamId) {
             void loadTeamState();
           }
           return;
         }
-        const next = raw as TeamFullState;
-        if (teamState?.team?.id && next.team.id !== teamState.team.id) {
+        if (currentTeamId && validated.team.id !== currentTeamId) {
           return;
         }
+        const prevStage = prevTeamStageRef.current;
+        prevTeamStageRef.current = validated.team.state;
         setSyncError(null);
-        setTeamState(next);
-        if (next.serverTime) {
-          setServerOffsetMs(Date.now() - new Date(next.serverTime).getTime());
+        setTeamState(validated);
+        if (validated.serverTime) {
+          setServerOffsetMs(Date.now() - new Date(validated.serverTime).getTime());
         }
-        if (next.team.state === 'UNLOCK_ACTIVE' || next.team.state === 'REGISTERED') setViewTab('ROUND1');
-        else if (next.team.state === 'REVEAL_ACTIVE' || next.team.state === 'FINISHED') setViewTab('ROUND3');
+        if (prevStage === 'CHECKPOINT_WAIT' && validated.team.state === 'BINGO_OPEN') {
+          pushToast('success', 'Checkpoint 1 Passed — You Qualified! All remaining 15 tasks are now open.');
+        }
+        if (validated.team.state === 'UNLOCK_ACTIVE' || validated.team.state === 'REGISTERED') setViewTab('ROUND1');
+        else if (validated.team.state === 'REVEAL_ACTIVE' || validated.team.state === 'FINISHED') setViewTab('ROUND3');
         else setViewTab('ROUND2');
       } else if (type === 'session:revoked') {
         const rev = (payload || {}) as { teamId?: string };
-        if (rev.teamId && teamState?.team?.id && rev.teamId !== teamState.team.id) return;
+        const currentTeamId = teamStateRef.current?.team?.id;
+        if (rev.teamId && currentTeamId && rev.teamId !== currentTeamId) return;
         clearEntitySessionToken('team');
         setTeamToken(null);
         setTeamState(null);
+        prevTeamStageRef.current = null;
         pushToast('info', 'This team session was signed out.');
-      } else if (type === 'leaderboard:update' || type === 'event:status' || type === 'winner:declared') {
+      } else if (
+        type === 'checkpoint:finalized' ||
+        type === 'leaderboard:update' ||
+        type === 'event:status' ||
+        type === 'winner:declared'
+      ) {
         void loadPublic();
-        if (teamToken) void loadTeamState();
+        if (getStoredToken('team')) void loadTeamState();
       }
     },
     () => {
       void loadPublic();
-      if (teamToken) void loadTeamState();
+      if (getStoredToken('team')) void loadTeamState();
     }
   );
 
   async function handleToggleReadiness(ready: boolean) {
     setReadyBusy(true);
     try {
-      const res = await apiRequest<{ ok: boolean; ready: boolean; state: TeamFullState }>('/api/team/readiness', {
+      const res = await apiRequest<{ ok: boolean; ready: boolean; state: unknown }>('/api/team/readiness', {
         method: 'POST',
         authKind: 'team',
         body: { ready },
       });
-      setTeamState(res.state);
+      const valid = validateTeamFullState(res.state);
+      if (valid) {
+        setTeamState(valid);
+      } else {
+        await loadTeamState();
+      }
       pushToast('success', ready ? 'Marked READY FOR ROUND 1!' : 'Readiness status reverted to Not Ready.');
     } catch (err) {
       pushToast('error', err instanceof ApiError ? err.message : 'Unable to update readiness status');
@@ -453,11 +478,11 @@ export function ParticipantPortal() {
 
   const scheduledParts = formatCountdownBreakdown(scheduledCountdownMs);
 
-  const b = teamState?.event.branding ?? publicInfo?.event.branding;
-  const eventStatus = teamState?.event.status ?? publicInfo?.event.status ?? 'READY';
+  const b = resolveEventBranding(teamState, publicInfo);
+  const eventStatus = teamState?.event?.status ?? publicInfo?.event?.status ?? 'READY';
   const eventDisplayStatus =
-    teamState?.event.displayStatus ??
-    publicInfo?.event.displayStatus ??
+    teamState?.event?.displayStatus ??
+    publicInfo?.event?.displayStatus ??
     (eventStatus === 'RUNNING'
       ? 'RUNNING'
       : eventStatus === 'PAUSED'
@@ -467,6 +492,46 @@ export function ParticipantPortal() {
           : scheduledCountdownMs > 0
             ? 'UPCOMING'
             : 'READY TO START');
+
+  // If authenticated but workspace failed to hydrate, show controlled recovery screen instead of partial/undefined rendering
+  if (teamToken && !teamState) {
+    return (
+      <div className="min-h-screen bg-[#FFF4DF] text-[#17364C] flex items-center justify-center p-4">
+        <div className="fh-card bg-white p-6 sm:p-8 max-w-md w-full text-center space-y-4">
+          <div className="text-xs font-extrabold uppercase tracking-[0.14em] text-[#004B59]">
+            {b.title}
+          </div>
+          <h1 className="text-xl font-extrabold text-[#17364C]">
+            {loading ? 'Restoring Your Team Workspace...' : 'Unable to Sync Team State'}
+          </h1>
+          <p className="text-xs sm:text-sm text-[#4E6272]">
+            {syncError
+              ? `${syncError} Your saved progress on the server is safe.`
+              : 'Connecting to the live event backend and verifying session state.'}
+          </p>
+          <div className="flex flex-col sm:flex-row gap-2.5 justify-center pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setLoading(true);
+                void loadTeamState();
+              }}
+              className="px-5 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wider cursor-pointer"
+            >
+              Retry Connection
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="px-4 py-2.5 rounded-xl border border-[#D7C9AA] bg-[#FFF9EE] text-[#17364C] text-xs font-bold cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // ==================== PUBLIC MOBILE-FIRST LANDING PAGE ====================
   if (!teamToken || !teamState) {
@@ -515,6 +580,20 @@ export function ParticipantPortal() {
             </div>
           </div>
         </header>
+
+        {/* Recoverable Public Metadata Banner if initial public-info fetch had a network issue */}
+        {publicLoadError && !publicInfo && (
+          <div className="bg-[#FFF6DB] border-b border-[#D9AE39] px-4 py-2.5 text-xs text-[#8F6510] flex flex-wrap items-center justify-center gap-2">
+            <span>Unable to refresh live event status ({publicLoadError}).</span>
+            <button
+              type="button"
+              onClick={() => void loadPublic()}
+              className="px-2.5 py-1 rounded bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Festive Deep Teal Mobile-First Hero */}
         <section className="fh-teal-hero relative overflow-hidden text-[#FFF4DF]">
@@ -1019,7 +1098,7 @@ export function ParticipantPortal() {
         {t.state === 'ELIMINATED' && (
           <div
             data-testid="participant-eliminated-screen"
-            className="rounded-2xl bg-[#FEECEC] border-2 border-[#B4232C]/50 p-6 text-center space-y-3"
+            className="rounded-2xl bg-[#FEECEC] border-2 border-[#B4232C]/50 p-5 sm:p-6 text-center space-y-4"
           >
             <ShieldAlert className="w-11 h-11 text-[#B4232C] mx-auto" />
             <h2 className="text-xl font-extrabold text-[#B4232C]">
@@ -1030,11 +1109,29 @@ export function ParticipantPortal() {
             <p className="text-sm text-[#4E6272] max-w-lg mx-auto">
               {t.eliminationReason === 'TAB_SWITCH_LIMIT_REACHED'
                 ? `Your team exceeded the maximum 3 allowed tab/window switches during active competition (Warnings: ${warnCount}/${maxWarns}, Total Penalty: -${penaltiesDeducted} pts). Further submissions are blocked unless reinstated by the Event Administrator.`
-                : 'Thank you for competing in FULL HOUSE! Watch the live auditorium leaderboard to see the remaining finalists battle for the Mystery Poster.'}
+                : 'Your team did not qualify for the next stage at Checkpoint cutoff. All completed tasks, scores, warnings, and event history remain preserved below.'}
             </p>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-w-xl mx-auto text-left">
+              <div className="rounded-xl bg-white/90 border border-[#E8DCC0] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Tasks Completed</div>
+                <div className="font-mono text-base font-extrabold text-[#004B59]">{t.completedTasksCount}/25</div>
+              </div>
+              <div className="rounded-xl bg-white/90 border border-[#E8DCC0] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Final Score</div>
+                <div className="font-mono text-base font-extrabold text-[#8F6510]">{t.points} pts</div>
+              </div>
+              <div className="rounded-xl bg-white/90 border border-[#E8DCC0] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Fragments</div>
+                <div className="font-mono text-base font-extrabold text-[#17364C]">{t.fragmentsCount}/16</div>
+              </div>
+              <div className="rounded-xl bg-white/90 border border-[#E8DCC0] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Tab Warnings</div>
+                <div className="font-mono text-base font-extrabold text-[#B4232C]">{warnCount}/{maxWarns}</div>
+              </div>
+            </div>
             <Link
               to="/leaderboard"
-              className="inline-flex items-center gap-1.5 mt-2 px-4 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
+              className="inline-flex items-center gap-1.5 mt-2 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
             >
               <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
             </Link>
@@ -1094,7 +1191,7 @@ export function ParticipantPortal() {
                 <p className="text-xs sm:text-sm text-[#344B5E]">
                   {t.round1Ready
                     ? `Confirmed for ${t.name}! Stay connected — Round 1 will open automatically when the administrator launches the event.`
-                    : `When your team members are seated inside ${ev.branding.venue} and ready, press the button below so organizers know you are set.`}
+                    : `When your team members are seated inside ${b.venue} and ready, press the button below so organizers know you are set.`}
                 </p>
               </div>
 
@@ -1128,7 +1225,7 @@ export function ParticipantPortal() {
                 <ul className="space-y-1.5 text-[#344B5E]">
                   <li>&bull; Team: <strong className="text-[#004B59]">{t.name}</strong> ({t.teamCode}) &bull; Riddle Set #{t.unlockSetNumber || 1}</li>
                   <li>&bull; Connection: <strong>{connState}</strong></li>
-                  <li>&bull; Venue: <strong>{ev.branding.venue}</strong></li>
+                  <li>&bull; Venue: <strong>{b.venue}</strong></li>
                 </ul>
               </div>
               <div className="rounded-xl bg-[#FFF6DB]/75 border border-[#D9AE39]/60 p-4 space-y-2">
@@ -1149,9 +1246,9 @@ export function ParticipantPortal() {
                 </ul>
               </div>
               <div className="rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] p-4 space-y-2">
-                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Official Schedule ({ev.branding.scheduleSummary})</div>
+                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Official Schedule ({b.scheduleSummary})</div>
                 <div className="space-y-1 max-h-32 overflow-y-auto text-[#344B5E]">
-                  {(ev.branding.schedule || []).slice(0, 5).map((slot, i) => (
+                  {(b.schedule || []).slice(0, 5).map((slot, i) => (
                     <div key={i} className="flex justify-between gap-2">
                       <span className="font-mono font-bold text-[#004B59] shrink-0">{slot.time}</span>
                       <span className="truncate">{slot.activity}</span>

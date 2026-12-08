@@ -255,6 +255,17 @@ export async function sha256Hex(value: string): Promise<string> {
   return bytesToHex(new Uint8Array(buf));
 }
 
+const QR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateShortQrCode(length = 20): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = 'FH1:';
+  for (let i = 0; i < length; i++) {
+    out += QR_ALPHABET[bytes[i] % QR_ALPHABET.length];
+  }
+  return out;
+}
+
 export async function hashSecret(secret: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), 'PBKDF2', false, ['deriveBits']);
@@ -613,8 +624,37 @@ export async function recordAudit(
 
 export async function broadcastRealtime(sb: SupabaseClient, type: string, payload: Record<string, unknown> = {}) {
   try {
+    const supabaseUrl = (Deno.env.get('SUPABASE_URL') || '').replace(/\/+$/, '');
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+    if (supabaseUrl && serviceRoleKey) {
+      const resp = await fetch(`${supabaseUrl}/realtime/v1/api/broadcast`, {
+        method: 'POST',
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messages: [
+            {
+              topic: 'fullhouse:live',
+              event: type,
+              payload,
+              private: false,
+            },
+          ],
+        }),
+      });
+      await resp.body?.cancel();
+      if (resp.ok) return;
+    }
+
     const channel = sb.channel('fullhouse:live');
-    await channel.send({ type: 'broadcast', event: type, payload });
+    if (typeof (channel as unknown as { httpSend?: (e: string, p: Record<string, unknown>) => Promise<unknown> }).httpSend === 'function') {
+      await (channel as unknown as { httpSend: (e: string, p: Record<string, unknown>) => Promise<unknown> }).httpSend(type, payload);
+    } else {
+      await channel.send({ type: 'broadcast', event: type, payload });
+    }
     await sb.removeChannel(channel);
   } catch {
     // Non-fatal in Edge Runtime; postgres_changes + client reconnect still cover delivery

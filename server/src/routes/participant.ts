@@ -5,6 +5,7 @@ import { db, withTransaction } from '../db.js';
 import { config } from '../config.js';
 import {
   extractBearerToken,
+  generateShortQrCode,
   randomId,
   randomOpaqueToken,
   rateLimitMiddleware,
@@ -664,7 +665,7 @@ participantRouter.post('/tasks/:id/qr-token', requireTeamAuth, rateLimitMiddlewa
     return;
   }
 
-  const jti = randomOpaqueToken(12);
+  const qrToken = generateShortQrCode(20);
   const ttlSec = config.qrTokenTtlSeconds;
   const now = new Date();
   const expiresAt = new Date(now.getTime() + ttlSec * 1000).toISOString();
@@ -672,18 +673,7 @@ participantRouter.post('/tasks/:id/qr-token', requireTeamAuth, rateLimitMiddlewa
   db.prepare(`
     INSERT INTO qr_verification_tokens (id, event_id, team_id, task_id, token_jti, expires_at, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(randomId('qrt_'), gate.event.id, teamId, taskId, jti, expiresAt, now.toISOString());
-
-  const qrToken = signToken(
-    {
-      kind: 'qr_verify',
-      jti,
-      eventId: gate.event.id,
-      teamId,
-      taskId,
-    },
-    ttlSec
-  );
+  `).run(randomId('qrt_'), gate.event.id, teamId, taskId, qrToken, expiresAt, now.toISOString());
 
   res.json({
     qrToken,

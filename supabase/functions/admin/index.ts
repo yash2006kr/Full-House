@@ -1007,6 +1007,12 @@ Deno.serve(async (req: Request) => {
     if (req.method === 'POST' && (path === '/checkpoint/finalize' || path === '/checkpoint2/finalize')) {
       const body = await req.json().catch(() => ({}));
       const isCp2 = path.includes('checkpoint2');
+      if ((!isCp2 && ev.checkpoint_status === 'FINALIZED') || (isCp2 && ev.checkpoint2_status === 'FINALIZED')) {
+        return jsonResponse(req, 409, {
+          error: isCp2 ? 'Checkpoint 2 has already been finalized.' : 'Checkpoint 1 has already been finalized.',
+          code: 'ALREADY_FINALIZED',
+        });
+      }
       const lb = await buildLeaderboard(sb);
       const activeTeams = lb.teams.filter((t) => t.state !== 'ELIMINATED' && t.state !== 'EXPIRED');
       const elimCount = Math.max(
@@ -1015,20 +1021,20 @@ Deno.serve(async (req: Request) => {
       );
       const cutoffIdx = Math.max(0, activeTeams.length - elimCount);
       const now = new Date().toISOString();
-      for (let i = 0; i < activeTeams.length; i++) {
-        const t = activeTeams[i];
-        const eliminated = i >= cutoffIdx;
-        if (!isCp2) {
-          await sb.from('teams').update({
-            checkpoint_rank: i + 1,
-            qualification_status: eliminated ? 'ELIMINATED' : 'QUALIFIED',
-            state: eliminated ? 'ELIMINATED' : 'BINGO_OPEN',
-            elimination_reason: eliminated ? 'Eliminated at Checkpoint 1 cutoff.' : null,
-            eliminated_at: eliminated ? now : null,
-            updated_at: now,
-          }).eq('id', t.teamId);
-        } else {
-          await sb.from('teams').update({
+      await Promise.all(
+        activeTeams.map((t, i) => {
+          const eliminated = i >= cutoffIdx;
+          if (!isCp2) {
+            return sb.from('teams').update({
+              checkpoint_rank: i + 1,
+              qualification_status: eliminated ? 'ELIMINATED' : 'QUALIFIED',
+              state: eliminated ? 'ELIMINATED' : 'BINGO_OPEN',
+              elimination_reason: eliminated ? 'Eliminated at Checkpoint 1 cutoff.' : null,
+              eliminated_at: eliminated ? now : null,
+              updated_at: now,
+            }).eq('id', t.teamId);
+          }
+          return sb.from('teams').update({
             checkpoint2_rank: i + 1,
             checkpoint2_status: eliminated ? 'ELIMINATED' : 'QUALIFIED',
             state: eliminated ? 'ELIMINATED' : 'REVEAL_ACTIVE',
@@ -1036,17 +1042,22 @@ Deno.serve(async (req: Request) => {
             eliminated_at: eliminated ? now : null,
             updated_at: now,
           }).eq('id', t.teamId);
-        }
-      }
-      await sb.from('events').update(isCp2 ? { checkpoint2_status: 'FINALIZED' } : { checkpoint_status: 'FINALIZED' }).eq('id', ev.id);
+        })
+      );
+      await sb.from('events').update(
+        isCp2
+          ? { checkpoint2_status: 'FINALIZED', updated_at: now }
+          : { checkpoint_status: 'FINALIZED', updated_at: now }
+      ).eq('id', ev.id);
       await sb.from('checkpoints').insert({
         event_id: ev.id,
         checkpoint_number: isCp2 ? 2 : 1,
         finalized_by: staff.id,
         elimination_count: elimCount,
-        snapshot_json: { totalActive: activeTeams.length, eliminationCount: elimCount },
+        snapshot_json: { totalActive: activeTeams.length, eliminationCount: elimCount, finalizedAt: now },
       });
-      await broadcastRealtime(sb, 'event:status', { checkpointFinalized: isCp2 ? 2 : 1 });
+      await broadcastRealtime(sb, 'checkpoint:finalized', { checkpointNumber: isCp2 ? 2 : 1, finalizedAt: now });
+      await broadcastRealtime(sb, 'event:status', { checkpointFinalized: isCp2 ? 2 : 1, finalizedAt: now });
       await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
       return jsonResponse(req, 200, { ok: true, eliminatedCount: elimCount });
     }

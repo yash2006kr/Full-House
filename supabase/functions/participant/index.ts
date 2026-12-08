@@ -5,6 +5,7 @@ import {
   buildPublicInfo,
   computeTeamPoints,
   ensureDefaultEvent,
+  generateShortQrCode,
   getAdminClient,
   getEventSettings,
   getRoutePath,
@@ -295,24 +296,50 @@ Deno.serve(async (req: Request) => {
 
     const qrMatch = path.match(/^\/tasks\/([^/]+)\/qr-token$/);
     if (req.method === 'POST' && qrMatch) {
+      if (ev.status !== 'RUNNING') {
+        return jsonResponse(req, 409, { error: 'Event is not running.', code: 'EVENT_NOT_RUNNING' });
+      }
+      if (team.state === 'ELIMINATED' || team.state === 'EXPIRED') {
+        return jsonResponse(req, 403, { error: 'Team is eliminated or expired.', code: 'TEAM_INACTIVE' });
+      }
+
       const taskId = decodeURIComponent(qrMatch[1]);
       const { data: task } = await sb.from('tasks').select('*').eq('id', taskId).eq('event_id', ev.id).maybeSingle();
       if (!task) return jsonResponse(req, 404, { error: 'Task not found', code: 'NOT_FOUND' });
+      if (task.validation_type !== 'PHYSICAL') {
+        return jsonResponse(req, 400, { error: 'QR verification is only for physical/fun tasks.', code: 'NOT_PHYSICAL_TASK' });
+      }
+      if (!['BINGO_OPEN', 'REVEAL_ACTIVE', 'FINISHED'].includes(team.state)) {
+        return jsonResponse(req, 409, { error: 'This task is locked until Checkpoint 1 completes.', code: 'TASK_LOCKED' });
+      }
 
-      const jti = crypto.randomUUID();
-      const qrToken = await signToken({ kind: 'qr_verify', jti, eventId: ev.id, teamId: team.id, taskId: task.id }, 180);
+      const { data: existingComp } = await sb
+        .from('task_completions')
+        .select('id')
+        .eq('team_id', team.id)
+        .eq('task_id', task.id)
+        .eq('revoked', false)
+        .maybeSingle();
+      if (existingComp) {
+        return jsonResponse(req, 409, { error: 'This task is already verified and completed.', code: 'ALREADY_COMPLETED' });
+      }
+
+      const qrToken = generateShortQrCode(20);
       const tokenHash = await sha256Hex(qrToken);
       const expiresAt = new Date(Date.now() + 180_000).toISOString();
 
-      await sb.from('qr_verification_tokens').insert({
+      const { error: qrInsertErr } = await sb.from('qr_verification_tokens').insert({
         event_id: ev.id,
         team_id: team.id,
         task_id: task.id,
         station_id: task.station_id,
-        token_jti: jti,
+        token_jti: qrToken,
         token_hash: tokenHash,
         expires_at: expiresAt,
       });
+      if (qrInsertErr) {
+        return jsonResponse(req, 500, { error: qrInsertErr.message || 'Unable to store verification QR token', code: 'QR_CREATE_FAILED' });
+      }
 
       const { data: station } = task.station_id
         ? await sb.from('stations').select('code, name, location_label').eq('id', task.station_id).maybeSingle()
