@@ -522,6 +522,58 @@ Deno.serve(async (req: Request) => {
       const { data: fragments } = await sb.from('fragments').select('*').eq('event_id', ev.id).order('correct_slot', { ascending: true });
       return jsonResponse(req, 200, { fragments: fragments || [] });
     }
+    if (req.method === 'GET' && path === '/poster/preview') {
+      const storagePath = settings.posterPath;
+      if (!storagePath) return jsonResponse(req, 404, { error: 'No poster uploaded yet', code: 'NOT_FOUND' });
+      const { data: fileBlob, error: dlErr } = await sb.storage.from('poster-fragments').download(storagePath);
+      if (dlErr || !fileBlob) return jsonResponse(req, 404, { error: 'Poster not found in storage', code: 'NOT_FOUND' });
+      return new Response(fileBlob, {
+        status: 200,
+        headers: { ...buildCorsHeaders(req), 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=60' },
+      });
+    }
+    if (req.method === 'POST' && path === '/poster/seed-fragments') {
+      const body = await req.json().catch(() => ({}));
+      const posterBase64 = String(body.posterBase64 || '');
+      const items = Array.isArray(body.fragments) ? body.fragments : [];
+      if (!posterBase64 || items.length !== 16) {
+        return jsonResponse(req, 400, { error: 'posterBase64 and 16 fragments are required', code: 'INVALID_INPUT' });
+      }
+      const decodeB64 = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const posterPath = `posters/${ev.id}/default-poster.png`;
+      const { error: upPosterErr } = await sb.storage.from('poster-fragments').upload(posterPath, decodeB64(posterBase64), { upsert: true, contentType: 'image/png' });
+      if (upPosterErr) return jsonResponse(req, 500, { error: upPosterErr.message, code: 'UPLOAD_FAILED' });
+      await sb.from('event_settings').update({ poster_path: posterPath }).eq('event_id', ev.id);
+
+      const { data: tasks } = await sb.from('tasks').select('id, code').eq('event_id', ev.id);
+      const taskByCode = new Map((tasks || []).map((t: any) => [t.code, t.id]));
+
+      for (const item of items) {
+        const assetPath = `fragments/${ev.id}/${item.opaqueId}.png`;
+        const { error: upErr } = await sb.storage.from('poster-fragments').upload(assetPath, decodeB64(item.fileBase64), { upsert: true, contentType: 'image/png' });
+        if (upErr) return jsonResponse(req, 500, { error: upErr.message, code: 'UPLOAD_FAILED' });
+        await sb.from('fragments').upsert({
+          event_id: ev.id,
+          opaque_id: item.opaqueId,
+          correct_slot: Number(item.slotIndex),
+          assigned_task_id: taskByCode.get(item.assignedTaskCode) || null,
+          is_final_sealed: Boolean(item.isFinalSealed),
+          asset_path: assetPath,
+        }, { onConflict: 'event_id,correct_slot' });
+      }
+      return jsonResponse(req, 200, { ok: true, posterPath, fragmentsCount: items.length });
+    }
+    if (req.method === 'PUT' && path === '/fragments/assign') {
+      const body = await req.json().catch(() => ({}));
+      const list = Array.isArray(body.assignments) ? body.assignments : [];
+      for (const a of list) {
+        await sb.from('fragments').update({
+          assigned_task_id: a.assignedTaskId || null,
+          is_final_sealed: Boolean(a.isFinalSealed),
+        }).eq('id', a.fragmentId).eq('event_id', ev.id);
+      }
+      return jsonResponse(req, 200, { ok: true });
+    }
     if (req.method === 'GET' && path === '/tech-warz') {
       return jsonResponse(req, 200, { standings: [] });
     }
