@@ -1232,7 +1232,7 @@ export function SettingsAndScoringPanel({
                 <input
                   value={settings.branding?.venue || ''}
                   onChange={(e) => setSettings({ ...settings, branding: { ...settings.branding, venue: e.target.value } })}
-                  placeholder="Seminar Hall A-001"
+                  placeholder="SH001"
                   className="w-full px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
                 />
               </div>

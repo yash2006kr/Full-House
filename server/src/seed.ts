@@ -50,8 +50,8 @@ async function createEventInstance(opts: {
     eventDate: 'Thursday, 10 December 2026',
     startTime: '9:30 AM',
     scheduleSummary: '9:30 AM – 2:00 PM',
-    venue: 'Seminar Hall A-001',
-    workingVenueNote: 'Technical tasks take place in Seminar Hall A-001 / SH001 as confirmed by the host.',
+    venue: 'SH001',
+    workingVenueNote: 'Technical tasks take place in SH001 as confirmed by the host.',
     coordinator: 'Mrs. Champa C H & Mrs. Shambhavi',
     incidentBriefing:
       'FULL HOUSE is a three-round team challenge built around technical problem-solving, physical campus challenges, and puzzle reconstruction. Unlock your 5×5 Bingo card in Round 1, complete all 25 tasks across Round 2 to collect hidden poster fragments, and race to reconstruct the mystery poster in Round 3.',
@@ -161,7 +161,7 @@ async function createEventInstance(opts: {
   );
 
   const stationDefs = [
-    { code: 'SH001', name: 'Seminar Hall A-001 / SH001', location_label: 'Seminar Hall A-001', description: 'Primary technical verification & online challenge hall' },
+    { code: 'SH001', name: 'SH001', location_label: 'SH001', description: 'Primary technical verification & online challenge hall' },
     { code: 'A004', name: 'Station A004', location_label: 'Room A004', description: 'Physical challenge zone A004' },
     { code: 'SH-PHOTO', name: 'Photobooth & Memory', location_label: 'Seminar Hall Foyer', description: 'Photobooth and memory card station' },
     { code: 'LIBRARY', name: 'Library Checkpoint', location_label: 'Central Library', description: 'Word building and tongue twister station' },

@@ -538,7 +538,7 @@ export function ParticipantPortal() {
     const schedule = b?.schedule?.length
       ? b.schedule
       : [
-          { time: '9:30 AM – 9:45 AM', activity: 'Welcome & Game Rules Briefing', notes: 'Opening welcome inside Seminar Hall A-001' },
+          { time: '9:30 AM – 9:45 AM', activity: 'Welcome & Game Rules Briefing', notes: 'Opening welcome inside SH001' },
           { time: '9:45 AM – 10:15 AM', activity: 'Round 1: UNLOCK — Puzzle Entry', notes: '5 sequential clues revealing the 5-character master code' },
           { time: '10:15 AM – 12:30 PM', activity: 'Round 2: BINGO MAYHEM (Grid + Stations)', notes: 'T01–T10 sequential, Checkpoint 1 elimination, remaining 15 grid challenges' },
           { time: '12:30 PM – 1:15 PM', activity: 'Round 3: REVEAL (4×4 Mystery Poster)', notes: '16 fragments unlocked — drag & drop reconstruction to shout BINGO!' },
@@ -706,7 +706,7 @@ export function ParticipantPortal() {
                 <MapPin className="w-4 h-4 text-[#D9AE39] shrink-0" />
                 <div>
                   <div className="text-[10px] uppercase tracking-wider text-[#FFF4DF]/65 font-semibold">Venue</div>
-                  <div className="font-bold text-white">{b?.venue || 'Seminar Hall A-001'}</div>
+                  <div className="font-bold text-white">{b?.venue || 'SH001'}</div>
                 </div>
               </div>
               <div className="rounded-xl bg-[#002D38]/75 border border-[#FFF4DF]/15 px-3.5 py-2.5 flex items-center gap-2.5 text-xs">

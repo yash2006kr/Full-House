@@ -55,7 +55,7 @@ export const DEFAULT_BRANDING = {
   eventDate: '10 December 2026',
   startTime: '10:00 AM IST',
   scheduleSummary: '10 December 2026 | 10:00 AM – 01:00 PM IST',
-  venue: 'Main Seminar Hall & Engineering Quadrangle',
+  venue: 'SH001',
   workingVenueNote: 'Keep this portal open on your primary device. Do not switch tabs during active rounds.',
   coordinator: 'Department Event Committee',
   incidentBriefing: 'Solve Round 1 riddles to unlock the 5×5 Bingo board, complete technical & station tasks, and reassemble the 16-fragment poster!',

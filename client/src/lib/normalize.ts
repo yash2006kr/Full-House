@@ -11,7 +11,7 @@ export const DEFAULT_BRANDING: BrandingConfig = {
   eventDate: 'Thursday, 10 December 2026',
   startTime: '10:00 AM IST',
   scheduleSummary: '9:30 AM – 2:00 PM',
-  venue: 'Seminar Hall A-001',
+  venue: 'SH001',
   workingVenueNote: 'Keep this portal open on your primary device. Do not switch tabs during active rounds.',
   coordinator: 'Department Event Committee',
   incidentBriefing:
