@@ -34,7 +34,7 @@ npx supabase status
 Push the production schema, RLS policies, Realtime publication, and private `poster-fragments` bucket:
 
 ```powershell
-npx supabase db push
+npx supabase db push --remote
 ```
 
 Verified migration files in order:
@@ -67,11 +67,7 @@ npx supabase secrets set `
 Deploy all five functions with gateway JWT verification disabled (our functions verify custom `x-fh-token` HMAC session tokens and staff/team roles internally while verifying Supabase `apikey`):
 
 ```powershell
-npx supabase functions deploy auth --no-verify-jwt
-npx supabase functions deploy participant --no-verify-jwt
-npx supabase functions deploy volunteer --no-verify-jwt
-npx supabase functions deploy admin --no-verify-jwt
-npx supabase functions deploy leaderboard --no-verify-jwt
+npx supabase functions deploy --use-api --no-verify-jwt
 ```
 
 Verify deployed functions in Supabase Dashboard -> **Edge Functions**.
