@@ -148,7 +148,7 @@ Deno.serve(async (req: Request) => {
     // POST /admin — Staff Admin / Super Admin login
     if (req.method === 'POST' && path === '/admin') {
       const body = await req.json().catch(() => ({}));
-      const code = String(body.code ?? body.password ?? '').trim();
+      const code = String(body.accessCode ?? body.code ?? body.password ?? '').trim();
       const roleHint = String(body.role ?? '').trim().toUpperCase();
       if (!code) {
         return jsonResponse(req, 400, { error: 'Administrator passcode required.', code: 'INVALID_INPUT' });

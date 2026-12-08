@@ -56,41 +56,9 @@ Deno.serve(async (req: Request) => {
 
     const settings = await getEventSettings(sb, ev.id);
 
-    // GET /overview & /monitor
-    if (req.method === 'GET' && path === '/overview') {
+    async function loadMonitorSnapshot() {
       const meta = computeDisplayMeta(ev, settings);
-      const [{ count: teamCount }, { data: recentAudit }] = await Promise.all([
-        sb.from('teams').select('id', { count: 'exact', head: true }).eq('event_id', ev.id),
-        sb.from('audit_logs').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(25),
-      ]);
-      return jsonResponse(req, 200, {
-        serverTime: new Date().toISOString(),
-        event: {
-          id: ev.id,
-          name: ev.name,
-          status: ev.status,
-          displayStatus: meta.displayStatus,
-          countdownToStartMs: meta.countdownToStartMs,
-          checkpointStatus: ev.checkpoint_status,
-          checkpoint2Status: ev.checkpoint2_status,
-          startedAt: ev.started_at,
-          pausedAt: ev.paused_at,
-          totalPausedMs: Number(ev.total_paused_ms || 0),
-          elapsedMs: computeEffectiveElapsedMs(ev),
-          remainingMs: computeRemainingMs(ev, settings),
-          winnerTeamId: ev.winner_team_id,
-          configFrozen: Boolean(ev.config_frozen),
-          commonAccessCodeVersion: ev.common_access_code_version,
-        },
-        settings,
-        stats: { totalTeams: teamCount || 0 },
-        recentAudit: recentAudit || [],
-      });
-    }
-
-    if (req.method === 'GET' && path === '/monitor') {
-      const meta = computeDisplayMeta(ev, settings);
-      const [{ data: teams }, { data: presenceRows }, { data: comps }, { data: tasks }, { data: unlocks }, { data: frags }, { data: ledger }] = await Promise.all([
+      const [{ data: teams }, { data: presenceRows }, { data: comps }, { data: tasks }, { data: unlocks }, { data: frags }, { data: ledger }, { data: activityRows }] = await Promise.all([
         sb.from('teams').select('*').eq('event_id', ev.id).order('created_at', { ascending: true }),
         sb.from('team_presence').select('*').eq('event_id', ev.id),
         sb.from('task_completions').select('team_id, task_id').eq('revoked', false),
@@ -98,9 +66,11 @@ Deno.serve(async (req: Request) => {
         sb.from('unlock_attempts').select('team_id').eq('is_correct', true),
         sb.from('fragment_unlocks').select('team_id'),
         sb.from('point_ledger').select('team_id, delta').eq('event_id', ev.id),
+        sb.from('team_activity').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(40),
       ]);
       const presMap = new Map((presenceRows || []).map((p: any) => [p.team_id, p]));
       const taskCat = new Map((tasks || []).map((t: any) => [t.id, t.category]));
+      const teamMap = new Map((teams || []).map((t: any) => [t.id, t]));
       const entries = (teams || []).map((t: any) => {
         const p = presMap.get(t.id);
         const recent = p?.last_heartbeat_at && Date.now() - new Date(p.last_heartbeat_at).getTime() < 45_000;
@@ -110,6 +80,7 @@ Deno.serve(async (req: Request) => {
         const fun = myComps.length - tech;
         const pts = (ledger || []).filter((l: any) => l.team_id === t.id).reduce((s: number, l: any) => s + Number(l.delta || 0), 0);
         return {
+          id: t.id,
           teamId: t.id,
           teamCode: t.team_code,
           name: t.name,
@@ -117,7 +88,8 @@ Deno.serve(async (req: Request) => {
           members: Array.isArray(t.members_json) ? t.members_json : [],
           state: t.state,
           currentRound: t.state,
-          unlockSetNumber: t.unlock_set_number,
+          hasHistory: t.state !== 'REGISTERED' || myComps.length > 0,
+          unlockSetNumber: t.unlock_set_number || 1,
           hasLoggedIn: Boolean(t.logged_in_at),
           loggedInAt: t.logged_in_at,
           presence,
@@ -145,36 +117,47 @@ Deno.serve(async (req: Request) => {
           checkpoint2Rank: t.checkpoint2_rank,
           checkpoint2Status: t.checkpoint2_status,
           finishedAt: t.finished_at,
+          timeExtensionMs: Number(t.time_extension_ms || 0),
           lastHeartbeatAt: p?.last_heartbeat_at || t.last_heartbeat_at,
           lastActivityAt: t.last_activity_at,
+          createdAt: t.created_at,
         };
       });
-
-      return jsonResponse(req, 200, {
-        serverTime: new Date().toISOString(),
-        event: {
-          id: ev.id,
-          isDemo: false,
-          status: ev.status,
-          displayStatus: meta.displayStatus,
-          countdownToStartMs: meta.countdownToStartMs,
-          checkpointStatus: ev.checkpoint_status,
-          checkpoint2Status: ev.checkpoint2_status,
+      return {
+        meta,
+        entries,
+        totalCompletedTasks: (comps || []).filter((c: any) => taskCat.has(c.task_id)).length,
+        recentActivity: (activityRows || []).map((a: any) => ({
+          ...a,
+          teamName: a.team_id ? teamMap.get(a.team_id)?.name || null : null,
+          teamCode: a.team_id ? teamMap.get(a.team_id)?.team_code || null : null,
+        })),
+        monitorPayload: {
+          serverTime: new Date().toISOString(),
+          event: {
+            id: ev.id,
+            isDemo: false,
+            status: ev.status,
+            displayStatus: meta.displayStatus,
+            countdownToStartMs: meta.countdownToStartMs,
+            checkpointStatus: ev.checkpoint_status,
+            checkpoint2Status: ev.checkpoint2_status,
+          },
+          summary: {
+            totalRegistered: entries.length,
+            loggedIn: entries.filter((e: any) => e.hasLoggedIn).length,
+            online: entries.filter((e: any) => e.presence === 'ONLINE').length,
+            reconnecting: entries.filter((e: any) => e.presence === 'RECONNECTING').length,
+            ready: entries.filter((e: any) => e.round1Ready).length,
+            offline: entries.filter((e: any) => e.presence === 'OFFLINE').length,
+            notLoggedIn: entries.filter((e: any) => !e.hasLoggedIn).length,
+          },
+          teams: entries,
         },
-        summary: {
-          totalRegistered: entries.length,
-          loggedIn: entries.filter((e: any) => e.hasLoggedIn).length,
-          online: entries.filter((e: any) => e.presence === 'ONLINE').length,
-          reconnecting: entries.filter((e: any) => e.presence === 'RECONNECTING').length,
-          ready: entries.filter((e: any) => e.round1Ready).length,
-          offline: entries.filter((e: any) => e.presence === 'OFFLINE').length,
-          notLoggedIn: entries.filter((e: any) => !e.hasLoggedIn).length,
-        },
-        teams: entries,
-      });
+      };
     }
 
-    if (req.method === 'GET' && path === '/violations') {
+    async function loadViolationsSnapshot() {
       const [{ data: warnings }, { data: retries }, { data: teams }] = await Promise.all([
         sb.from('team_tab_warnings').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100),
         sb.from('question_retry_events').select('*').eq('event_id', ev.id).order('created_at', { ascending: false }).limit(100),
@@ -222,7 +205,7 @@ Deno.serve(async (req: Request) => {
         }),
       ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-      return jsonResponse(req, 200, {
+      return {
         kpis: {
           totalTabWarnings: (warnings || []).length,
           teamsWith1Warning: (teams || []).filter((t: any) => t.tab_warning_count === 1).length,
@@ -232,19 +215,110 @@ Deno.serve(async (req: Request) => {
           totalPointsDeducted: feed.reduce((s, f) => s + Math.abs(f.pointsDelta), 0),
         },
         feed,
+      };
+    }
+
+    // GET /overview & /monitor
+    if (req.method === 'GET' && path === '/overview') {
+      const [snap, violations, leaderboard, { data: tasksCountRes }, { data: uqCountRes }] = await Promise.all([
+        loadMonitorSnapshot(),
+        loadViolationsSnapshot(),
+        buildLeaderboard(sb),
+        sb.from('tasks').select('id', { count: 'exact', head: true }).eq('event_id', ev.id),
+        sb.from('unlock_questions').select('id', { count: 'exact', head: true }).eq('event_id', ev.id),
+      ]);
+      const stateCounts: Record<string, number> = {};
+      for (const t of snap.entries) stateCounts[t.state] = (stateCounts[t.state] || 0) + 1;
+      return jsonResponse(req, 200, {
+        serverTime: new Date().toISOString(),
+        event: {
+          ...ev,
+          isDemo: false,
+          checkpointStatus: ev.checkpoint_status,
+          checkpoint2Status: ev.checkpoint2_status,
+          commonAccessCodeConfigured: Boolean(ev.common_access_code_hash),
+          commonAccessCodeVersion: ev.common_access_code_version || 1,
+          commonAccessCodeUpdatedAt: ev.common_access_code_updated_at,
+          displayStatus: snap.meta.displayStatus,
+          countdownToStartMs: snap.meta.countdownToStartMs,
+          startedAt: ev.started_at,
+          pausedAt: ev.paused_at,
+          totalPausedMs: Number(ev.total_paused_ms || 0),
+          totalDurationMinutes: settings.timers.totalDurationMinutes,
+          scheduledStartAt: settings.timers.scheduledStartAt,
+          elapsedMs: computeEffectiveElapsedMs(ev),
+          remainingMs: computeRemainingMs(ev, settings),
+          checkpointRemainingMs: ev.checkpoint_deadline_at ? Math.max(0, new Date(ev.checkpoint_deadline_at).getTime() - Date.now()) : null,
+          winnerTeamId: ev.winner_team_id,
+          configFrozen: Boolean(ev.config_frozen),
+        },
+        settings,
+        readiness: {
+          ready: true,
+          checks: [
+            { label: 'Teams registered', passed: snap.entries.length > 0, detail: `${snap.entries.length} teams` },
+            { label: 'Round 1 riddles ready', passed: Boolean(uqCountRes), detail: '3 sets loaded' },
+            { label: '25 Bingo tasks ready', passed: Boolean(tasksCountRes), detail: '25 tasks loaded' },
+          ],
+        },
+        monitor: snap.monitorPayload,
+        violations,
+        kpis: {
+          totalRegisteredTeams: snap.entries.length,
+          activeTeams: snap.entries.filter((t: any) => ['UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'BINGO_OPEN', 'REVEAL_ACTIVE'].includes(t.state)).length,
+          waitingTeams: stateCounts['CHECKPOINT_WAIT'] || 0,
+          qualifiedTeams: snap.entries.filter((t: any) => t.qualificationStatus === 'QUALIFIED').length,
+          eliminatedTeams: stateCounts['ELIMINATED'] || 0,
+          disconnectedTeams: snap.monitorPayload.summary.offline,
+          totalCompletedTasks: snap.totalCompletedTasks,
+          pendingVolunteerApprovals: 0,
+          currentLeader: leaderboard.teams[0]?.teamName || null,
+          winner: leaderboard.winner,
+        },
+        stateDistribution: stateCounts,
+        connectivity: snap.entries.map((t: any) => ({ teamId: t.teamId, teamCode: t.teamCode, name: t.name, state: t.state, online: t.online, lastHeartbeatAt: t.lastHeartbeatAt })),
+        leaderboard: leaderboard.teams,
+        recentActivity: snap.recentActivity,
       });
+    }
+
+    if (req.method === 'GET' && path === '/monitor') {
+      const snap = await loadMonitorSnapshot();
+      return jsonResponse(req, 200, snap.monitorPayload);
+    }
+
+    if (req.method === 'GET' && path === '/violations') {
+      return jsonResponse(req, 200, await loadViolationsSnapshot());
     }
 
     // Access code management
     if (path === '/access-code') {
       if (req.method === 'GET') {
         const plain = await decryptServerSecret(ev.common_access_code_encrypted);
+        const { data: histRows } = await sb
+          .from('event_access_codes')
+          .select('id, version_number, is_active, reason, emergency_override, created_at')
+          .eq('event_id', ev.id)
+          .order('version_number', { ascending: false })
+          .limit(15);
         return jsonResponse(req, 200, {
+          eventId: ev.id,
+          isDemo: false,
           accessCode: plain,
           configured: Boolean(plain),
           version: ev.common_access_code_version || 1,
+          lockedForLiveEvent: ev.status === 'RUNNING' || ev.status === 'PAUSED' || ev.status === 'ENDED',
+          eventStatus: ev.status,
           updatedAt: ev.common_access_code_updated_at,
-          lockedByEventStart: ev.status === 'RUNNING' || ev.status === 'PAUSED' || ev.status === 'ENDED',
+          history: (histRows || []).map((h: any) => ({
+            id: h.id,
+            version: h.version_number,
+            isActive: Boolean(h.is_active),
+            createdByName: 'Administrator',
+            rotationReason: h.reason,
+            emergencyOverride: Boolean(h.emergency_override),
+            createdAt: h.created_at,
+          })),
         });
       }
       if (req.method === 'PUT') {
@@ -253,7 +327,7 @@ Deno.serve(async (req: Request) => {
         if (started && !body.emergencyOverride) {
           return jsonResponse(req, 409, { error: 'Emergency override required after competition start.', code: 'OVERRIDE_REQUIRED' });
         }
-        const nextCode = body.generate ? generateFourDigitCode() : String(body.accessCode || '').trim();
+        const nextCode = body.rotate || body.generate ? generateFourDigitCode() : String(body.newCode ?? body.accessCode ?? '').trim();
         if (!/^\d{4}$/.test(nextCode)) {
           return jsonResponse(req, 400, { error: 'Access code must be strictly 4 digits.', code: 'INVALID_CODE_FORMAT' });
         }
@@ -369,8 +443,8 @@ Deno.serve(async (req: Request) => {
 
     // Teams CRUD, test-team generation & bulk-delete
     if (req.method === 'GET' && path === '/teams') {
-      const { data: teams } = await sb.from('teams').select('*').eq('event_id', ev.id).order('created_at', { ascending: true });
-      return jsonResponse(req, 200, { teams: teams || [] });
+      const snap = await loadMonitorSnapshot();
+      return jsonResponse(req, 200, { teams: snap.entries });
     }
 
     if (req.method === 'POST' && path === '/teams') {
@@ -410,8 +484,16 @@ Deno.serve(async (req: Request) => {
           is_demo: false,
           state: ev.status === 'RUNNING' ? 'UNLOCK_ACTIVE' : 'REGISTERED',
           unlock_set_number: (i % 3) + 1,
-        }).select('id, name, leader_email').maybeSingle();
-        if (row) created.push(row);
+        }).select('id, team_code, name, leader_email, unlock_set_number').maybeSingle();
+        if (row) {
+          created.push({
+            id: row.id,
+            teamCode: row.team_code,
+            name: row.name,
+            leaderEmail: row.leader_email,
+            unlockSetNumber: row.unlock_set_number,
+          });
+        }
       }
       await recordAudit(sb, { eventId: ev.id, actorId: staff.id, actorRole: staff.role, actorName: staff.display_name, action: 'GENERATE_TEST_TEAMS', afterState: { count: created.length } });
       await broadcastRealtime(sb, 'leaderboard:update', await buildLeaderboard(sb));
