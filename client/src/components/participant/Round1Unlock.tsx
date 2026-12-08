@@ -4,6 +4,7 @@ import type { TeamFullState } from '../../types';
 import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
 import { recordDiagnostic } from '../../lib/diagnostics';
 import { formatLocalTime } from '../../lib/time';
+import { normalizeBranding } from '../../lib/normalize';
 import { useToast } from '../ui/ToastProvider';
 
 export function Round1Unlock({
@@ -17,7 +18,7 @@ export function Round1Unlock({
   const dossiers = Array.isArray(state.round1?.dossiers) ? state.round1.dossiers : [];
   const allSolved = Boolean(state.round1?.allSolved);
   const currentQuestionOrder = Number(state.round1?.currentQuestionOrder || 1);
-  const tz = state.event?.branding?.timezone || 'Asia/Kolkata';
+  const tz = normalizeBranding(state.event?.branding).timezone;
 
   const clampOrder = (order: number) => {
     if (dossiers.length === 0) return 1;
@@ -200,7 +201,7 @@ export function Round1Unlock({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 self-start md:self-auto" aria-label="Collected code characters">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 self-start md:self-auto" aria-label="Collected code characters">
             {dossiers.map((d) => (
               <button
                 key={d.id}
@@ -208,7 +209,7 @@ export function Round1Unlock({
                 disabled={!d.unlocked}
                 onClick={() => handleSelectQuestion(d.order)}
                 title={d.unlocked ? `View Question ${d.order}` : `Question ${d.order} locked`}
-                className={`w-11 h-12 rounded-xl border-2 flex flex-col items-center justify-center transition-all ${
+                className={`w-10 h-11 sm:w-11 sm:h-12 rounded-xl border-2 flex flex-col items-center justify-center transition-all ${
                   d.solved
                     ? 'bg-[#004B59] border-[#D9AE39] text-[#FFF4DF] shadow-sm cursor-pointer'
                     : d.isCurrent
@@ -295,7 +296,7 @@ export function Round1Unlock({
                 {activeDossier.dossierTag}
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
               {prevDossier && (
                 <button
                   type="button"
@@ -328,13 +329,13 @@ export function Round1Unlock({
             </div>
           </div>
 
-          <div className="space-y-2.5">
-            <h3 className="text-lg font-bold text-[#17364C]">{activeDossier.title}</h3>
-            <p className="text-sm sm:text-base text-[#344B5E] leading-relaxed whitespace-pre-wrap">
+          <div className="space-y-2.5 min-w-0">
+            <h3 className="text-[clamp(1.05rem,2.5vw,1.25rem)] font-bold text-[#17364C] break-words">{activeDossier.title}</h3>
+            <p className="text-base text-[#344B5E] leading-relaxed whitespace-pre-wrap break-words">
               {activeDossier.prompt}
             </p>
             {activeDossier.hint && (
-              <div className="rounded-xl bg-[#FFF9EE] border border-[#D9AE39]/45 px-3.5 py-2.5 text-xs sm:text-sm text-[#8F6510] font-medium">
+              <div className="rounded-xl bg-[#FFF9EE] border border-[#D9AE39]/45 px-3.5 py-2.5 text-sm text-[#8F6510] font-medium break-words">
                 <strong className="font-bold">Hint:</strong> {activeDossier.hint}
               </div>
             )}
@@ -350,12 +351,12 @@ export function Round1Unlock({
                   placeholder="Type your answer..."
                   disabled={!isRunning || busyAnswer || activeDossier.attemptsUsed >= activeDossier.maxRetries}
                   aria-label={`Answer for Question ${activeDossier.order}`}
-                  className="flex-1 px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none disabled:opacity-50"
+                  className="w-full flex-1 px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none disabled:opacity-50"
                 />
                 <button
                   type="submit"
                   disabled={!isRunning || busyAnswer || !answerText.trim() || activeDossier.attemptsUsed >= activeDossier.maxRetries}
-                  className="px-5 py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors shrink-0"
+                  className="w-full sm:w-auto px-5 py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors shrink-0"
                 >
                   <Send className="w-4 h-4" />
                   {busyAnswer ? 'Checking...' : 'Submit Answer'}

@@ -7,6 +7,7 @@ import {
   ExternalLink,
   Flag,
   Lock,
+  Maximize2,
   Puzzle,
   QrCode,
   RefreshCw,
@@ -18,6 +19,7 @@ import {
 import type { GridTaskItem, TeamFullState } from '../../types';
 import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
 import { formatDurationMs, formatLocalTime } from '../../lib/time';
+import { normalizeBranding } from '../../lib/normalize';
 import { useToast } from '../ui/ToastProvider';
 import { FragmentImage } from '../FragmentImage';
 
@@ -26,7 +28,7 @@ interface GeneratedQrState {
   taskCode: string;
   taskTitle: string;
   qrToken: string;
-  qrDataUrl: string;
+  qrSvg: string;
   expiresAtMs: number;
   station: { code: string; name: string; location: string } | null;
 }
@@ -48,6 +50,7 @@ export function Round2Bingo({
   // Physical QR modal state
   const [qrState, setQrState] = useState<GeneratedQrState | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
+  const [enlargeQr, setEnlargeQr] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // 3D Flip-card fragment reveal modal state
@@ -72,6 +75,7 @@ export function Round2Bingo({
       if (newlyAdded) {
         triggerFragmentFlipModal(newlyAdded.opaqueId, newlyAdded.taskCode, newlyAdded.isFinalSealed);
         setQrState(null); // dismiss QR modal if volunteer just scanned it!
+        setEnlargeQr(false);
       }
     }
     prevFragIdsRef.current = new Set(current.map((f) => f.opaqueId));
@@ -94,6 +98,7 @@ export function Round2Bingo({
     setSelectedTaskId(task.id);
     setAnswerInput('');
     setQrState(null);
+    setEnlargeQr(false);
   }
 
   async function handleRequestQr(task: GridTaskItem) {
@@ -111,10 +116,11 @@ export function Round2Bingo({
         authKind: 'team',
       });
 
-      const qrDataUrl = await QRCode.toDataURL(res.qrToken, {
-        width: 280,
-        margin: 2,
-        color: { dark: '#003A48', light: '#FFFFFF' },
+      const qrSvg = await QRCode.toString(res.qrToken, {
+        type: 'svg',
+        errorCorrectionLevel: 'Q',
+        margin: 4,
+        color: { dark: '#000000', light: '#FFFFFF' },
       });
 
       setNowMs(Date.now());
@@ -123,7 +129,7 @@ export function Round2Bingo({
         taskCode: res.taskCode,
         taskTitle: res.taskTitle,
         qrToken: res.qrToken,
-        qrDataUrl,
+        qrSvg,
         expiresAtMs: new Date(res.expiresAt).getTime(),
         station: res.station,
       });
@@ -286,6 +292,34 @@ export function Round2Bingo({
         </div>
       )}
 
+      {/* Checkpoint 1 Qualified Celebration Banner */}
+      {state.team.state === 'BINGO_OPEN' && state.team.qualificationStatus === 'QUALIFIED' && !all25Complete && (
+        <div
+          data-testid="checkpoint1-qualified-banner"
+          className="rounded-2xl border-2 border-[#2E6F5E] bg-[#E8F5EF] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-white border border-[#2E6F5E]/40 text-[#1D5B4B] flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-extrabold text-[#1D5B4B]">
+                Checkpoint 1 Qualified — Phase 2 Open!
+              </h3>
+              <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
+                Your team cleared Checkpoint 1. All remaining 15 technical &amp; volunteer-verified station tasks on the 5×5 board are now unlocked!
+              </p>
+            </div>
+          </div>
+          {checkpointRankDisplay !== null && (
+            <div className="px-4 py-2 rounded-xl bg-white border border-[#2E6F5E]/35 text-center shrink-0">
+              <div className="text-[10px] font-bold uppercase text-[#4E6272]">CP1 Rank</div>
+              <div className="font-mono text-lg font-extrabold text-[#1D5B4B]">#{checkpointRankDisplay}</div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Checkpoint 2 Waiting Room Card */}
       {state.team.state === 'CHECKPOINT_2_WAIT' && (
         <div className="rounded-2xl border-2 border-[#D9AE39] bg-[#FFF9EE] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -311,14 +345,14 @@ export function Round2Bingo({
         </div>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 sm:gap-5 items-start">
         {/* 5×5 BINGO GRID */}
-        <div className="xl:col-span-8 fh-card p-3 sm:p-5 bg-white">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
+        <div className="xl:col-span-8 fh-card p-2.5 sm:p-5 bg-white">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <span className="text-xs font-bold uppercase tracking-wider text-[#17364C]">
               5×5 Competition Grid
             </span>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-[#4E6272]">
+            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 text-[11px] font-medium text-[#4E6272]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-sm bg-[#004B59]" /> Available
               </span>
@@ -334,7 +368,7 @@ export function Round2Bingo({
             </div>
           </div>
 
-          <div className="grid grid-cols-5 gap-1.5 sm:gap-2.5">
+          <div className="grid grid-cols-5 gap-1 sm:gap-2.5">
             {tasks.map((task) => {
               const isCompleted = task.status === 'COMPLETED';
               const isPendingVol = task.status === 'PENDING_VERIFICATION';
@@ -356,45 +390,45 @@ export function Round2Bingo({
                   key={task.id}
                   type="button"
                   onClick={() => openTask(task)}
-                  className={`relative rounded-xl border p-2 sm:p-3 text-left transition-all cursor-pointer flex flex-col justify-between min-h-[76px] sm:min-h-[96px] ${cardClasses}`}
+                  className={`relative rounded-lg sm:rounded-xl border p-1.5 sm:p-3 text-left transition-all cursor-pointer flex flex-col justify-between min-h-[66px] sm:min-h-[96px] min-w-0 overflow-hidden ${cardClasses}`}
                   aria-label={`Task ${task.code}: ${task.title}, status ${task.status}`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-mono text-[10px] sm:text-xs font-extrabold">{task.code}</span>
+                  <div className="flex items-center justify-between gap-0.5 sm:gap-1 min-w-0">
+                    <span className="font-mono text-[9px] sm:text-xs font-extrabold truncate">{task.code}</span>
                     {isCompleted ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#2E6F5E] shrink-0" />
+                      <CheckCircle2 className="w-3 h-3 sm:w-4 sm:h-4 text-[#2E6F5E] shrink-0" />
                     ) : isPendingVol ? (
-                      <QrCode className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#B88B1E] shrink-0" />
+                      <QrCode className="w-3 h-3 sm:w-4 sm:h-4 text-[#B88B1E] shrink-0" />
                     ) : isLocked ? (
-                      <Lock className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#9AA8B5] shrink-0" />
+                      <Lock className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-[#9AA8B5] shrink-0" />
                     ) : isFun ? (
-                      <Sparkles className="w-3.5 h-3.5 text-[#D9AE39] shrink-0" />
+                      <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#D9AE39] shrink-0" />
                     ) : (
-                      <Cpu className="w-3.5 h-3.5 text-[#004B59] shrink-0" />
+                      <Cpu className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#004B59] shrink-0" />
                     )}
                   </div>
 
-                  <div className="mt-1">
-                    <div className="text-[10px] sm:text-xs font-semibold leading-snug line-clamp-2">
-                      {isLocked ? (task.sequentialOrder ? `Seq #${task.sequentialOrder}` : 'Locked') : task.title}
+                  <div className="mt-0.5 sm:mt-1 min-w-0">
+                    <div className="text-[9px] sm:text-xs font-semibold leading-tight line-clamp-2 break-words">
+                      {isLocked ? (task.sequentialOrder ? `#${task.sequentialOrder}` : 'Locked') : task.title}
                     </div>
                   </div>
 
-                  <div className="mt-1 flex items-center justify-between gap-1 text-[9px] font-bold uppercase tracking-tight">
-                    <span>
+                  <div className="mt-0.5 sm:mt-1 flex items-center justify-between gap-0.5 text-[8px] sm:text-[9px] font-bold uppercase tracking-tight">
+                    <span className="truncate">
                       {isCompleted
                         ? 'Done'
                         : isPendingVol
-                          ? 'Scan QR'
+                          ? 'QR'
                           : isAvailable
                             ? task.inProgress
-                              ? 'In Prog'
+                              ? 'Prog'
                               : 'Open'
-                            : 'Locked'}
+                            : 'Lock'}
                     </span>
                     {task.hasFragment && (
                       <Puzzle
-                        className={`w-3 h-3 shrink-0 ${
+                        className={`w-2.5 h-2.5 sm:w-3 sm:h-3 shrink-0 ${
                           task.fragmentState === 'UNLOCKED'
                             ? 'text-[#2E6F5E]'
                             : task.fragmentState === 'SEALED'
@@ -462,7 +496,7 @@ export function Round2Bingo({
           <div
             role="dialog"
             aria-modal="true"
-            className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-[#D9AE39]/45 shadow-2xl p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+            className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-[#D9AE39]/45 shadow-2xl p-4 sm:p-6 space-y-4 max-h-[90dvh] overflow-y-auto"
           >
             <div className="flex items-start justify-between gap-3 border-b border-[#EFE7D6] pb-3">
               <div>
@@ -508,11 +542,11 @@ export function Round2Bingo({
             ) : (
               <>
                 {selectedTask.prompt && (
-                  <p className="text-sm text-[#344B5E] leading-relaxed whitespace-pre-wrap">{selectedTask.prompt}</p>
+                  <p className="text-base sm:text-sm text-[#344B5E] leading-relaxed whitespace-pre-wrap break-words">{selectedTask.prompt}</p>
                 )}
 
                 {selectedTask.codeSnippet && (
-                  <pre className="p-3.5 rounded-xl bg-[#002D38] text-[#FFF4DF] text-xs font-mono overflow-x-auto border border-[#004B59]">
+                  <pre className="max-w-full p-3.5 rounded-xl bg-[#002D38] text-[#FFF4DF] text-xs font-mono overflow-x-auto border border-[#004B59]">
                     {selectedTask.codeSnippet}
                   </pre>
                 )}
@@ -541,7 +575,7 @@ export function Round2Bingo({
                   <div className="rounded-xl bg-[#E8F5EF] border border-[#2E6F5E]/35 p-4 flex items-center gap-3 text-sm text-[#1D5B4B] font-semibold">
                     <CheckCircle2 className="w-5 h-5 shrink-0" />
                     <div>
-                      Completed at {formatLocalTime(selectedTask.completedAt, state.event.branding.timezone)}
+                      Completed at {formatLocalTime(selectedTask.completedAt, normalizeBranding(state.event?.branding).timezone)}
                       {selectedTask.fragmentOpaqueId && ' — Poster fragment unlocked!'}
                     </div>
                   </div>
@@ -564,11 +598,15 @@ export function Round2Bingo({
                           {qrBusy ? 'Generating Secure QR...' : 'Request Verification QR'}
                         </button>
                       ) : (
-                        <div className="bg-white rounded-xl border-2 border-[#004B59] p-4 flex flex-col items-center text-center space-y-3">
-                          <img
-                            src={qrState.qrDataUrl}
-                            alt={`Verification QR for ${qrState.taskCode}`}
-                            className="w-52 h-52 sm:w-56 sm:h-56 rounded-lg border border-[#E8DCC0] p-1 bg-white"
+                        <div className="bg-white rounded-2xl border-2 border-[#004B59] p-4 sm:p-5 flex flex-col items-center text-center space-y-3">
+                          <div className="text-xs sm:text-sm font-extrabold text-[#003A48]">
+                            Show this QR code to the volunteer.
+                          </div>
+                          <div
+                            data-testid="participant-qr-svg"
+                            aria-label={`Verification QR for ${qrState.taskCode}`}
+                            className="w-[min(300px,74vw)] aspect-square bg-white rounded-xl border border-[#E8DCC0] p-2 mx-auto [&>svg]:w-full [&>svg]:h-full [&>svg]:block"
+                            dangerouslySetInnerHTML={{ __html: qrState.qrSvg }}
                           />
                           <div className="flex items-center gap-2 text-xs font-mono font-bold">
                             <Clock className={`w-3.5 h-3.5 ${qrRemainingMs > 0 ? 'text-[#2E6F5E]' : 'text-[#B4232C]'}`} />
@@ -579,17 +617,27 @@ export function Round2Bingo({
                             )}
                           </div>
                           <p className="text-[11px] text-[#5A6E7E]">
-                            Single-use cryptographic QR bound to <strong>{state.team.name}</strong> &bull; Task{' '}
+                            Single-use verification QR bound to <strong>{state.team.name}</strong> &bull; Task{' '}
                             <strong>{qrState.taskCode}</strong>.
                           </p>
-                          <button
-                            type="button"
-                            onClick={() => handleRequestQr(selectedTask)}
-                            disabled={!isRunning || qrBusy}
-                            className="px-3.5 py-2 rounded-lg bg-[#FFF4DF] hover:bg-[#f6e5c3] border border-[#D9AE39]/50 text-[#003A48] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${qrBusy ? 'animate-spin' : ''}`} /> Refresh QR Code
-                          </button>
+                          <div className="flex flex-wrap items-center justify-center gap-2 w-full">
+                            <button
+                              type="button"
+                              onClick={() => setEnlargeQr(true)}
+                              className="px-4 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Maximize2 className="w-3.5 h-3.5 text-[#D9AE39]" /> Enlarge QR
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRequestQr(selectedTask)}
+                              disabled={!isRunning || qrBusy}
+                              className="px-4 py-2.5 rounded-xl bg-[#FFF4DF] hover:bg-[#f6e5c3] border border-[#D9AE39]/50 text-[#003A48] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${qrBusy ? 'animate-spin' : ''}`} />
+                              {qrRemainingMs <= 0 ? 'Generate New QR' : 'Refresh QR Code'}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -626,18 +674,18 @@ export function Round2Bingo({
                         onChange={(e) => setAnswerInput(e.target.value)}
                         placeholder={selectedTask.validationType === 'NUMERIC' ? 'Enter numeric answer...' : 'Enter exact answer...'}
                         disabled={!isRunning || busy || selectedTask.attemptsUsed >= selectedTask.maxRetries}
-                        className="w-full px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                        className="w-full px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                       />
                     )}
 
-                    <div className="flex items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
                       <span className="text-xs text-[#5A6E7E] font-medium">
                         Attempts: {selectedTask.attemptsUsed}/{selectedTask.maxRetries}
                       </span>
                       <button
                         type="submit"
                         disabled={!isRunning || busy || !answerInput.trim() || selectedTask.attemptsUsed >= selectedTask.maxRetries}
-                        className="px-5 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45 transition-colors"
+                        className="w-full sm:w-auto px-5 py-3 sm:py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors"
                       >
                         <Send className="w-4 h-4" />
                         {busy ? 'Submitting...' : 'Submit Answer'}
@@ -647,6 +695,58 @@ export function Round2Bingo({
                 )}
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Enlarged Distraction-Free White QR Modal for Easy Scanning */}
+      {enlargeQr && qrState && (
+        <div
+          data-testid="enlarged-qr-modal"
+          className="fixed inset-0 z-[70] bg-white flex flex-col items-center justify-center p-4 sm:p-6 text-center space-y-4 overflow-y-auto"
+        >
+          <div className="max-w-md w-full space-y-3">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wider">
+              {qrState.taskCode} &bull; {state.team.name}
+            </div>
+            <h3 className="text-lg font-extrabold text-[#17364C]">{qrState.taskTitle}</h3>
+            {qrState.station && (
+              <p className="text-xs font-semibold text-[#5A6E7E]">
+                Station: {qrState.station.name} ({qrState.station.location})
+              </p>
+            )}
+            <p className="text-sm font-bold text-[#003A48]">Show this QR code to the volunteer.</p>
+            <div
+              className="w-[min(360px,88vw)] aspect-square bg-white rounded-2xl border-2 border-[#17364C]/15 p-3 mx-auto [&>svg]:w-full [&>svg]:h-full [&>svg]:block shadow-sm"
+              dangerouslySetInnerHTML={{ __html: qrState.qrSvg }}
+            />
+            <div className="flex items-center justify-center gap-2 text-sm font-mono font-bold">
+              <Clock className={`w-4 h-4 ${qrRemainingMs > 0 ? 'text-[#2E6F5E]' : 'text-[#B4232C]'}`} />
+              {qrRemainingMs > 0 ? (
+                <span className="text-[#004B59]">Expires in {formatDurationMs(qrRemainingMs)}</span>
+              ) : (
+                <span className="text-[#B4232C]">QR Expired — generate a new QR</span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+              {selectedTask && (
+                <button
+                  type="button"
+                  disabled={!isRunning || qrBusy}
+                  onClick={() => handleRequestQr(selectedTask)}
+                  className="px-4 py-2.5 rounded-xl bg-[#FFF4DF] border border-[#D9AE39] text-[#003A48] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${qrBusy ? 'animate-spin' : ''}`} /> Refresh QR
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setEnlargeQr(false)}
+                className="px-6 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold cursor-pointer"
+              >
+                Close Fullscreen QR
+              </button>
+            </div>
           </div>
         </div>
       )}

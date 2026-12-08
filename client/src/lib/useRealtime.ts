@@ -70,7 +70,8 @@ export function useRealtime(
           { event: '*', schema: 'public', table: 'events' },
           (payload) => {
             if (closed) return;
-            onMessageRef.current('event:status', payload.new ?? {});
+            onMessageRef.current('event:status', { ...(payload.new as Record<string, unknown> || {}), source: 'postgres' });
+            onReconnectRef.current?.();
           }
         )
         .on(
@@ -78,15 +79,17 @@ export function useRealtime(
           { event: '*', schema: 'public', table: 'event_results' },
           () => {
             if (closed) return;
+            onMessageRef.current('winner:declared', { source: 'postgres' });
             onReconnectRef.current?.();
           }
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'checkpoints' },
-          () => {
+          (payload) => {
             if (closed) return;
-            onMessageRef.current('event:status', { checkpointUpdated: true });
+            onMessageRef.current('checkpoint:finalized', { ...(payload.new as Record<string, unknown> || {}), checkpointUpdated: true });
+            onReconnectRef.current?.();
           }
         )
         .on(

@@ -92,9 +92,35 @@ volunteerRouter.post('/scan', rateLimitMiddleware(60, 60_000, 'vol-scan'), (req,
     return;
   }
 
-  const decoded = verifyToken(qrToken.trim());
+  const rawQr = qrToken.trim();
+  const isCompact = rawQr.startsWith('FH1:');
+  const decodedRaw = isCompact ? null : verifyToken(rawQr);
+  const decoded = decodedRaw?.kind === 'qr_verify' ? decodedRaw : null;
+
+  let compactRow:
+    | {
+        id: string;
+        event_id: string;
+        team_id: string;
+        task_id: string;
+        expires_at: string;
+        consumed_at: string | null;
+      }
+    | undefined;
   let targetEvent: ReturnType<typeof getPrimaryEvent> | null = null;
-  if (decoded?.kind === 'qr_verify') {
+
+  if (isCompact) {
+    compactRow = db
+      .prepare('SELECT id, event_id, team_id, task_id, expires_at, consumed_at FROM qr_verification_tokens WHERE token_jti = ?')
+      .get(rawQr) as typeof compactRow;
+    if (compactRow) {
+      try {
+        targetEvent = getEventById(compactRow.event_id);
+      } catch {
+        targetEvent = null;
+      }
+    }
+  } else if (decoded) {
     try {
       targetEvent = getEventById(decoded.eventId);
     } catch {
@@ -102,20 +128,22 @@ volunteerRouter.post('/scan', rateLimitMiddleware(60, 60_000, 'vol-scan'), (req,
     }
   }
 
-  if (!decoded || decoded.kind !== 'qr_verify' || !targetEvent) {
+  if ((!isCompact && !decoded) || !targetEvent) {
     // Check if JWT expired vs tampered
     let outcome = 'INVALID_QR';
     let msg = 'Invalid or unrecognizable QR verification code.';
-    try {
-      const parts = qrToken.trim().split('.');
-      if (parts.length === 2) {
-        const raw = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { kind?: string; exp?: number };
-        if (raw.kind === 'qr_verify' && typeof raw.exp === 'number' && raw.exp < Math.floor(Date.now() / 1000)) {
-          outcome = 'EXPIRED_QR';
-          msg = 'QR code expired. Ask the team to tap Request Verification QR again.';
+    if (!isCompact) {
+      try {
+        const parts = rawQr.split('.');
+        if (parts.length === 2) {
+          const raw = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { kind?: string; exp?: number };
+          if (raw.kind === 'qr_verify' && typeof raw.exp === 'number' && raw.exp < Math.floor(Date.now() / 1000)) {
+            outcome = 'EXPIRED_QR';
+            msg = 'QR code expired. Ask the team to tap Request Verification QR again.';
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     logScanAttempt({
       eventId: liveEvent.id,
@@ -131,11 +159,14 @@ volunteerRouter.post('/scan', rateLimitMiddleware(60, 60_000, 'vol-scan'), (req,
 
   const event = targetEvent;
   const settings = getEventSettings(event.id);
+  const lookupJti = compactRow ? rawQr : decoded!.jti;
+  const resolvedTeamId = compactRow ? compactRow.team_id : decoded!.teamId;
+  const resolvedTaskId = compactRow ? compactRow.task_id : decoded!.taskId;
 
   const result = withTransaction(() => {
     const tokenRow = db
       .prepare('SELECT * FROM qr_verification_tokens WHERE token_jti = ?')
-      .get(decoded.jti) as
+      .get(lookupJti) as
       | {
           id: string;
           team_id: string;
@@ -147,11 +178,11 @@ volunteerRouter.post('/scan', rateLimitMiddleware(60, 60_000, 'vol-scan'), (req,
 
     const team = db
       .prepare('SELECT id, name, state FROM teams WHERE id = ? AND event_id = ?')
-      .get(decoded.teamId, event.id) as { id: string; name: string; state: string } | undefined;
+      .get(resolvedTeamId, event.id) as { id: string; name: string; state: string } | undefined;
 
     const task = db
       .prepare('SELECT id, code, title, validation_type, station_id FROM tasks WHERE id = ? AND event_id = ?')
-      .get(decoded.taskId, event.id) as { id: string; code: string; title: string; validation_type: string; station_id: string | null } | undefined;
+      .get(resolvedTaskId, event.id) as { id: string; code: string; title: string; validation_type: string; station_id: string | null } | undefined;
 
     if (!tokenRow || !team || !task || task.validation_type !== 'PHYSICAL') {
       logScanAttempt({

@@ -38,6 +38,17 @@ export interface QrTokenPayload {
 
 export type AuthTokenPayload = TeamTokenPayload | StaffTokenPayload | QrTokenPayload;
 
+const QR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export function generateShortQrCode(length = 20): string {
+  const bytes = crypto.randomBytes(length);
+  let out = 'FH1:';
+  for (let i = 0; i < length; i++) {
+    out += QR_ALPHABET[bytes[i] % QR_ALPHABET.length];
+  }
+  return out;
+}
+
 declare global {
   namespace Express {
     interface Request {

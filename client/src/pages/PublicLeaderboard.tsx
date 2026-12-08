@@ -20,25 +20,32 @@ import type { LeaderboardPayload } from '../types';
 import { apiRequest } from '../lib/api';
 import { computeAuthoritativeClock, formatDurationMs, formatIstTime, formatLocalTime } from '../lib/time';
 import { useRealtime } from '../lib/useRealtime';
+import { normalizeBranding, validateLeaderboardPayload } from '../lib/normalize';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { CandyCaneStripe, InstitutionalLogos, SnowflakeIcon } from '../components/FestiveArt';
 
 export function PublicLeaderboard() {
   const [data, setData] = useState<LeaderboardPayload | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [expandedTeamIds, setExpandedTeamIds] = useState<Record<string, boolean>>({});
 
   const loadLeaderboard = useCallback(async () => {
     try {
-      const res = await apiRequest<LeaderboardPayload>('/api/leaderboard');
-      setData(res);
-      if (res.serverTime) {
-        setServerOffsetMs(Date.now() - new Date(res.serverTime).getTime());
+      const res = await apiRequest<unknown>('/api/leaderboard');
+      const valid = validateLeaderboardPayload(res);
+      if (!valid) {
+        throw new Error('Incomplete leaderboard response received from server.');
       }
-    } catch {
-      // ignore transient offline error
+      setData(valid);
+      setLoadError(null);
+      if (valid.serverTime) {
+        setServerOffsetMs(Date.now() - new Date(valid.serverTime).getTime());
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to load leaderboard.');
     }
   }, []);
 
@@ -55,12 +62,17 @@ export function PublicLeaderboard() {
     null,
     useCallback((type, payload) => {
       if (type === 'leaderboard:update' && payload) {
-        const next = payload as LeaderboardPayload;
-        setData(next);
-        if (next.serverTime) {
-          setServerOffsetMs(Date.now() - new Date(next.serverTime).getTime());
+        const valid = validateLeaderboardPayload(payload);
+        if (valid) {
+          setData(valid);
+          setLoadError(null);
+          if (valid.serverTime) {
+            setServerOffsetMs(Date.now() - new Date(valid.serverTime).getTime());
+          }
+          return;
         }
-      } else if (type === 'event:status' || type === 'winner:declared') {
+        void loadLeaderboard();
+      } else if (type === 'event:status' || type === 'checkpoint:finalized' || type === 'team:state' || type === 'winner:declared') {
         void loadLeaderboard();
       }
     }, [loadLeaderboard]),
@@ -88,13 +100,28 @@ export function PublicLeaderboard() {
   if (!data) {
     return (
       <div className="min-h-screen bg-[#FFF4DF] flex items-center justify-center p-6">
-        <div className="fh-card p-6 bg-white text-sm font-semibold text-[#004B59]">
-          Loading FULL HOUSE Live Leaderboard...
+        <div className="fh-card p-6 bg-white text-center space-y-3 max-w-sm w-full">
+          <div className="text-sm font-semibold text-[#004B59]">
+            {loadError ? 'Unable to load Live Leaderboard' : 'Loading FULL HOUSE Live Leaderboard...'}
+          </div>
+          {loadError && (
+            <>
+              <p className="text-xs text-[#5A6E7E]">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => void loadLeaderboard()}
+                className="px-4 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+              >
+                Retry Connection
+              </button>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
+  const branding = normalizeBranding(data.event?.branding);
   const showPoints = data.event.scoringMode === 'POINTS_BASED';
   const revealFinalists = data.teams.filter((t) => t.state === 'REVEAL_ACTIVE').length;
   const activeCount = data.teams.filter((t) => !['ELIMINATED', 'EXPIRED', 'REGISTERED'].includes(t.state)).length;
@@ -104,27 +131,27 @@ export function PublicLeaderboard() {
       {/* Projector & Mobile Friendly Header — ZERO Admin/Volunteer links */}
       <header className="bg-[#003A48] text-[#FFF4DF] border-b-2 border-[#D9AE39] relative overflow-hidden">
         <SnowflakeIcon className="w-6 h-6 text-[#D9AE39]/25 absolute top-3 right-6 pointer-events-none" />
-        <div className="max-w-7xl mx-auto px-4 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-4">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 py-3 sm:py-4 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-4 min-w-0">
             <InstitutionalLogos variant="light" />
-            <div>
-              <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#D9AE39]">
-                {data.event.branding.department} &bull; {data.event.branding.association}
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#D9AE39] break-words">
+                {branding.department} &bull; {branding.association}
               </div>
-              <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white flex items-center gap-2">
-                {data.event.branding.title || 'FULL HOUSE'} — Live Standings
+              <h1 className="text-lg sm:text-2xl font-extrabold tracking-tight text-white flex items-center gap-2 break-words">
+                {branding.title} — Live Standings
               </h1>
-              <div className="text-xs text-[#FFF4DF]/80 inline-flex items-center gap-1.5 mt-0.5">
-                <MapPin className="w-3.5 h-3.5 text-[#D9AE39]" /> {data.event.branding.venue || 'Seminar Hall A-001'}
+              <div className="text-xs text-[#FFF4DF]/80 inline-flex items-center gap-1.5 mt-0.5 break-words">
+                <MapPin className="w-3.5 h-3.5 text-[#D9AE39] shrink-0" /> {branding.venue}
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
             {authClock.hasStarted ? (
               <div
                 data-testid="leaderboard-authoritative-clock"
-                className="px-3.5 py-2 rounded-xl bg-[#002D38] border border-[#D9AE39]/50 text-xs sm:text-sm text-white tabular-nums flex flex-wrap items-center gap-3"
+                className="px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl bg-[#002D38] border border-[#D9AE39]/50 text-xs sm:text-sm text-white tabular-nums flex flex-wrap items-center gap-2 sm:gap-3 max-w-full"
               >
                 <span className="inline-flex items-center gap-1.5 font-mono font-extrabold text-base sm:text-lg">
                   <Clock className="w-4 h-4 text-[#D9AE39]" />

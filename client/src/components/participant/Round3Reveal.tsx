@@ -13,6 +13,7 @@ import {
 import type { PuzzlePlacement, TeamFullState } from '../../types';
 import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
 import { formatLocalTime } from '../../lib/time';
+import { normalizeBranding } from '../../lib/normalize';
 import { useToast } from '../ui/ToastProvider';
 import { FragmentImage } from '../FragmentImage';
 
@@ -345,7 +346,7 @@ export function Round3Reveal({
                 Call out BINGO! to the event organizers now.
               </p>
               <p className="text-xs text-[#FFF4DF]/80">
-                Completed at {formatLocalTime(state.team.finishedAt, state.event.branding.timezone)}
+                Completed at {formatLocalTime(state.team.finishedAt, normalizeBranding(state.event?.branding).timezone)}
                 {state.event.winner?.teamId === state.team.id
                   ? state.event.winner.confirmedByHost
                     ? ' • Official Winner Confirmed by Host!'
@@ -395,8 +396,8 @@ export function Round3Reveal({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* 4×4 RECONSTRUCTION BOARD */}
-        <div className="lg:col-span-7 fh-card p-4 sm:p-5 bg-white space-y-4">
-          <div className="flex items-center justify-between">
+        <div className="lg:col-span-7 fh-card p-3 sm:p-5 bg-white space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-bold uppercase tracking-wider text-[#17364C] inline-flex items-center gap-1.5">
               <Move className="w-3.5 h-3.5 text-[#004B59]" /> Reconstruction Canvas (4×4)
             </span>
@@ -408,10 +409,10 @@ export function Round3Reveal({
           </div>
 
           <div
-            className={`grid grid-cols-4 mx-auto max-w-[480px] rounded-xl overflow-hidden border-2 transition-all ${
+            className={`grid grid-cols-4 mx-auto w-full max-w-[480px] rounded-xl overflow-hidden border-2 transition-all ${
               isFinished
                 ? 'gap-0 border-[#D9AE39] shadow-xl'
-                : 'gap-1.5 sm:gap-2 p-2 bg-[#FFF9EE] border-[#E3DCCB]'
+                : 'gap-1 sm:gap-2 p-1.5 sm:p-2 bg-[#FFF9EE] border-[#E3DCCB]'
             }`}
           >
             {Array.from({ length: 16 }).map((_, slotIdx) => {
@@ -438,7 +439,7 @@ export function Round3Reveal({
                   {placed ? (
                     <div
                       onPointerDown={(e) => startPointerCandidate(e, placed.opaqueId, slotIdx)}
-                      style={{ touchAction: drag?.active ? 'none' : 'pan-y' }}
+                      style={{ touchAction: canEdit ? 'none' : 'auto' }}
                       className={`w-full h-full relative ${canEdit ? 'cursor-grab active:cursor-grabbing' : ''} ${
                         isBeingDragged ? 'opacity-30' : 'opacity-100'
                       }`}
@@ -452,7 +453,7 @@ export function Round3Reveal({
                       />
 
                       {canEdit && (
-                        <div className="absolute top-1 right-1 flex items-center gap-1">
+                        <div className="absolute top-0.5 right-0.5 sm:top-1 sm:right-1 flex items-center gap-0.5 sm:gap-1">
                           {allowRotation && (
                             <button
                               type="button"
@@ -460,9 +461,9 @@ export function Round3Reveal({
                               onClick={() => rotateSlot(slotIdx)}
                               title="Rotate 90°"
                               aria-label={`Rotate piece in slot ${slotIdx + 1}`}
-                              className="w-6 h-6 rounded-md bg-white/90 hover:bg-white text-[#003A48] shadow border border-[#E3DCCB] flex items-center justify-center cursor-pointer"
+                              className="w-5 h-5 sm:w-6 sm:h-6 rounded-md bg-white/90 hover:bg-white text-[#003A48] shadow border border-[#E3DCCB] flex items-center justify-center cursor-pointer"
                             >
-                              <RotateCw className="w-3 h-3" />
+                              <RotateCw className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
                             </button>
                           )}
                           <button
@@ -471,9 +472,9 @@ export function Round3Reveal({
                             onClick={() => removeFromSlot(slotIdx)}
                             title="Return to tray"
                             aria-label={`Remove piece from slot ${slotIdx + 1}`}
-                            className="w-6 h-6 rounded-md bg-white/90 hover:bg-[#FEECEC] text-[#B4232C] shadow border border-[#E3DCCB] flex items-center justify-center cursor-pointer"
+                            className="w-5 h-5 sm:w-6 sm:h-6 rounded-md bg-white/90 hover:bg-[#FEECEC] text-[#B4232C] shadow border border-[#E3DCCB] flex items-center justify-center cursor-pointer"
                           >
-                            <Trash2 className="w-3 h-3" />
+                            <Trash2 className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
                           </button>
                         </div>
                       )}

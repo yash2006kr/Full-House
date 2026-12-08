@@ -14,13 +14,36 @@
     --fh-border: #E8DCC0;
   }
 
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
   html, body {
     background-color: var(--fh-cream);
     color: var(--fh-navy);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    overflow-x: hidden;
+    overflow-x: clip;
     min-height: 100vh;
+    min-height: 100dvh;
     -webkit-font-smoothing: antialiased;
+  }
+
+  pre {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #fh-qr-reader,
+  #fh-qr-reader > div {
+    max-width: 100% !important;
+  }
+
+  #fh-qr-reader video {
+    width: 100% !important;
+    height: auto !important;
+    object-fit: cover;
+    border-radius: 0.75rem;
   }
 
   *:focus-visible {

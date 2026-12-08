@@ -689,7 +689,7 @@ export function AdminPortal() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Clean Top Navigation */}
-        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-[#D9AE39]/35 px-3 sm:px-6 h-14 flex items-center justify-between gap-2">
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-[#D9AE39]/35 px-3 sm:px-6 min-h-14 py-1.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               onClick={() => setMobileDrawerOpen(true)}
