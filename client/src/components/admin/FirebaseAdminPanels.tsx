@@ -1305,6 +1305,10 @@ export function PolicyAndAuditPanel({
                 <span>QR TTL (ms)</span>
                 <input type="number" value={formPolicy.qrMs} onChange={(e) => setFormPolicy({ ...formPolicy, qrMs: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
               </label>
+              <label className="space-y-1">
+                <span>Retry / Attempt Limit</span>
+                <input type="number" min={5} max={1000} value={formPolicy.maxAttempts ?? 150} onChange={(e) => setFormPolicy({ ...formPolicy, maxAttempts: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
             </div>
             <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold inline-flex items-center gap-1.5 cursor-pointer">
               <Save className="w-3.5 h-3.5" /> Save Policy

@@ -46,6 +46,7 @@ import {
 } from '../../lib/firebase';
 import { computeRunElapsedMs } from '../../lib/normalize';
 import { formatDurationMs, formatLocalTime } from '../../lib/time';
+import { Plus, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { StatusBadge } from '../ui/StatusBadge';
 import { useToast } from '../ui/ToastProvider';
@@ -95,33 +96,50 @@ export function OverviewControlsPanel({
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const [accessCode, setAccessCode] = useState('');
   const [customCodeInput, setCustomCodeInput] = useState('');
-  const [showAccessCode, setShowAccessCode] = useState(false);
+  const [showAccessCode, setShowAccessCode] = useState(true);
+  const [allowDuringRunning, setAllowDuringRunning] = useState(false);
+  const [codeLoading, setCodeLoading] = useState(true);
+  const [codeError, setCodeError] = useState<string | null>(null);
   const [showCodeHistory, setShowCodeHistory] = useState(false);
   const [codeHistory, setCodeHistory] = useState<Array<{ action: string; code: string; at: number; by: string }>>([]);
   const [codeBusy, setCodeBusy] = useState(false);
 
+  async function loadAccessCode() {
+    setCodeLoading(true);
+    setCodeError(null);
+    try {
+      const res = await callManageAccessCode({ op: 'get' });
+      setAccessCode(res.code);
+      setCodeHistory(res.history || []);
+    } catch (err) {
+      const msg = err instanceof FunctionCallError ? err.message : 'Unable to load shared Event Access Code';
+      setCodeError(msg);
+    } finally {
+      setCodeLoading(false);
+    }
+  }
+
   useEffect(() => {
-    void callManageAccessCode({ op: 'get' })
-      .then((res) => {
-        setAccessCode(res.code);
-        setCodeHistory(res.history || []);
-      })
-      .catch(() => {});
+    void loadAccessCode();
   }, []);
 
   async function handleAccessCodeOp(op: 'set' | 'generate') {
     setCodeBusy(true);
+    setCodeError(null);
     try {
       const res = await callManageAccessCode({
         op,
-        code: op === 'set' ? customCodeInput : undefined,
+        ...(op === 'set' ? { code: customCodeInput } : {}),
+        allowDuringRunning,
       });
       setAccessCode(res.code);
       setCodeHistory(res.history || []);
       if (op === 'set') setCustomCodeInput('');
       pushToast('success', `Shared Event Access Code updated to ${res.code}`);
     } catch (err) {
-      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to update access code');
+      const msg = err instanceof FunctionCallError ? err.message : 'Unable to update access code';
+      setCodeError(msg);
+      pushToast('error', msg);
     } finally {
       setCodeBusy(false);
     }
@@ -245,8 +263,16 @@ export function OverviewControlsPanel({
       ok: Boolean(policy && policy.cp1ElimCount >= 0 && policy.cp2ElimCount >= 0),
       detail: policy ? `CP1-${policy.cp1ElimCount} / CP2-${policy.cp2ElimCount}` : 'Pending',
     },
+    {
+      id: 'stations',
+      label: 'Station configuration ready',
+      ok: volunteerCount >= 1,
+      detail: '6 stations (Lib/Spt/A001/SH1/A004/Cafe)',
+    },
   ];
   const allReady = checklist.every((c) => c.ok);
+  const activeRunTeamsCount = standings.size;
+  const rosterRunMismatch = Boolean(publicEvent?.runId) && roster.length !== activeRunTeamsCount;
 
   const activityFeed = useMemo(() => {
     const items = [
@@ -281,29 +307,44 @@ export function OverviewControlsPanel({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="px-3.5 py-2 rounded-xl bg-[#003A48] text-[#D9AE39] font-mono text-base font-extrabold tracking-[0.2em]">
-              {showAccessCode ? accessCode || '....' : '••••'}
+              {codeLoading ? 'Loading...' : accessCode ? (showAccessCode ? accessCode : '••••') : 'Unavailable'}
             </span>
             <button
               type="button"
+              disabled={!accessCode}
               onClick={() => setShowAccessCode((v) => !v)}
-              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1"
+              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 disabled:opacity-45"
             >
               {showAccessCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
               {showAccessCode ? 'Hide' : 'Show'}
             </button>
             <button
               type="button"
+              disabled={!accessCode}
               onClick={() => {
                 if (!accessCode) return;
                 void navigator.clipboard?.writeText(accessCode);
                 pushToast('success', 'Event Access Code copied');
               }}
-              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1"
+              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1 disabled:opacity-45"
             >
               <Copy className="w-3.5 h-3.5" /> Copy
             </button>
           </div>
         </div>
+
+        {codeError && (
+          <div className="rounded-lg border border-[#B4232C]/35 bg-[#FEECEC] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[#B4232C]">
+            <span className="font-semibold">{codeError}</span>
+            <button
+              type="button"
+              onClick={() => void loadAccessCode()}
+              className="px-2.5 py-1 rounded bg-white border border-[#B4232C]/40 text-[#B4232C] font-bold cursor-pointer inline-flex items-center gap-1"
+            >
+              <RefreshCw className="w-3 h-3" /> Retry
+            </button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <input
@@ -311,12 +352,12 @@ export function OverviewControlsPanel({
             value={customCodeInput}
             onChange={(e) => setCustomCodeInput(e.target.value.toUpperCase())}
             placeholder="Custom code (4–16 chars)"
-            disabled={codeBusy || publicEvent?.status === 'RUNNING'}
+            disabled={codeBusy || (publicEvent?.status === 'RUNNING' && !allowDuringRunning)}
             className="px-3 py-2 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] font-mono text-xs uppercase w-48 disabled:opacity-50"
           />
           <button
             type="button"
-            disabled={codeBusy || !customCodeInput.trim() || publicEvent?.status === 'RUNNING'}
+            disabled={codeBusy || !customCodeInput.trim() || (publicEvent?.status === 'RUNNING' && !allowDuringRunning)}
             onClick={() => void handleAccessCodeOp('set')}
             className="px-3.5 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer disabled:opacity-45"
           >
@@ -324,7 +365,7 @@ export function OverviewControlsPanel({
           </button>
           <button
             type="button"
-            disabled={codeBusy || publicEvent?.status === 'RUNNING'}
+            disabled={codeBusy || (publicEvent?.status === 'RUNNING' && !allowDuringRunning)}
             onClick={() => void handleAccessCodeOp('generate')}
             className="px-3.5 py-2 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-extrabold cursor-pointer disabled:opacity-45"
           >
@@ -338,9 +379,14 @@ export function OverviewControlsPanel({
             Code History ({codeHistory.length})
           </button>
           {publicEvent?.status === 'RUNNING' && (
-            <span className="text-[11px] font-semibold text-[#B4232C]">
-              Locked while event is RUNNING
-            </span>
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#B4232C] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowDuringRunning}
+                onChange={(e) => setAllowDuringRunning(e.target.checked)}
+              />
+              Allow rotation while RUNNING
+            </label>
           )}
         </div>
 
@@ -463,7 +509,7 @@ export function OverviewControlsPanel({
       {/* 12 Event Metrics Grid */}
       <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
         {[
-          ['Registered', metrics.registered],
+          ['Registered Roster', `${metrics.registered} (Run: ${activeRunTeamsCount})`],
           ['Active', metrics.active],
           ['Waiting CP', metrics.waitingCp],
           ['Qualified', metrics.qualified],
@@ -485,24 +531,36 @@ export function OverviewControlsPanel({
         ))}
       </div>
 
+      {rosterRunMismatch && (
+        <div className="rounded-xl border border-[#D9AE39] bg-[#FFF8E6] px-4 py-3 text-xs text-[#6F4D09] flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong>Roster / Active Run Notice:</strong> Persistent roster has <strong>{roster.length}</strong> team(s) while active run{' '}
+            <code className="font-mono">{publicEvent?.shortCode}</code> tracks <strong>{activeRunTeamsCount}</strong> workspace(s). No existing run data was modified; stage percentages below use active run teams ({activeRunTeamsCount}).
+          </div>
+        </div>
+      )}
+
       {/* Distribution Chart + Pre-Launch Checklist + Live Activity Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 space-y-5">
           <div className="saas-card p-5 space-y-3">
-            <div className="text-sm font-semibold text-[#172033]">Team Stage Distribution</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-[#172033]">Team Stage Distribution</div>
+              <span className="text-[11px] font-mono text-[#687386]">Run teams: {activeRunTeamsCount}</span>
+            </div>
             {stageCounts.length === 0 ? (
               <div className="text-xs text-[#687386]">No teams registered in active run yet.</div>
             ) : (
               <div className="space-y-2.5">
                 {stageCounts.map(([st, count]) => {
-                  const total = Math.max(1, metrics.registered);
-                  const pct = Math.round((count / total) * 100);
+                  const total = Math.max(1, activeRunTeamsCount);
+                  const pct = Math.min(100, Math.round((count / total) * 100));
                   return (
                     <div key={st} className="space-y-1 text-xs">
                       <div className="flex justify-between">
                         <span className="font-medium text-[#172033]">{st.replace(/_/g, ' ')}</span>
                         <span className="text-[#687386] tabular-nums">
-                          {count} ({pct}%)
+                          {count} / {total} ({pct}%)
                         </span>
                       </div>
                       <div className="w-full h-2 rounded-full bg-[#EFE7D6] overflow-hidden">
@@ -608,6 +666,8 @@ export function TeamRecoveryPanel({
   const [taskToReopen, setTaskToReopen] = useState('');
   const [taskToComplete, setTaskToComplete] = useState('T01');
   const [warningsInput, setWarningsInput] = useState(0);
+  const [targetStage, setTargetStage] = useState<string>('SEQUENTIAL');
+  const [overrideCheckpoint, setOverrideCheckpoint] = useState(false);
   const [pendingReset, setPendingReset] = useState<{ label: string; payload: Record<string, unknown> } | null>(null);
 
   useEffect(() => {
@@ -626,6 +686,9 @@ export function TeamRecoveryPanel({
       setWorkspace(ws);
       setTaskToReopen(ws.completed[ws.completed.length - 1] || '');
       setWarningsInput(ws.warnings || 0);
+      if (['UNLOCK', 'SEQUENTIAL', 'CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE', 'REVEAL'].includes(ws.stage)) {
+        setTargetStage(ws.stage);
+      }
       const all25 = [
         ...Array.from({ length: 13 }, (_, i) => `T${String(i + 1).padStart(2, '0')}`),
         ...Array.from({ length: 12 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`),
@@ -757,6 +820,43 @@ export function TeamRecoveryPanel({
                     <div className="font-mono text-[11px] text-[#004B59]">{workspace.stationOrder.join(' → ')}</div>
                   </div>
                 )}
+                <div className="pt-2 border-t border-[#EFE7D6] space-y-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#17364C]">
+                    Level 3 — Direct Stage Transition (Apply State)
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={targetStage}
+                      onChange={(e) => setTargetStage(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs font-bold"
+                    >
+                      {['UNLOCK', 'SEQUENTIAL', 'CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE', 'REVEAL'].map((st) => (
+                        <option key={st} value={st}>{st}</option>
+                      ))}
+                    </select>
+                    <label className="inline-flex items-center gap-1 text-[11px] text-[#5A6E7E] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={overrideCheckpoint}
+                        onChange={(e) => setOverrideCheckpoint(e.target.checked)}
+                      />
+                      Override CP gate
+                    </label>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runRecoveryCommand(
+                          { action: 'applyState', stage: targetStage, overrideCheckpoint, reason: scoreReason },
+                          `Applied stage ${targetStage}`
+                        )
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                    >
+                      Apply State
+                    </button>
+                  </div>
+                </div>
               </div>
 
               {/* Score & Time Adjustment */}
@@ -1070,7 +1170,75 @@ export function TeamRecoveryPanel({
                     Revoke All Sessions
                   </button>
                 </div>
+
+                <div className="pt-2 border-t border-[#EFE7D6] space-y-1.5">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#17364C]">
+                    Saved Snapshots ({workspace?.snapshots?.length || 0})
+                  </div>
+                  {!workspace?.snapshots || workspace.snapshots.length === 0 ? (
+                    <div className="text-[11px] text-[#5A6E7E]">No snapshots saved for this team yet.</div>
+                  ) : (
+                    <div className="max-h-36 overflow-y-auto space-y-1.5">
+                      {workspace.snapshots.map((snap) => (
+                        <div key={snap.id} className="flex items-center justify-between gap-2 rounded-lg border border-[#EFE7D6] bg-white px-2.5 py-1.5 text-[11px]">
+                          <div className="min-w-0">
+                            <div className="font-bold text-[#17364C] truncate">{snap.label}</div>
+                            <div className="font-mono text-[10px] text-[#5A6E7E]">{formatLocalTime(new Date(snap.at).toISOString())}</div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setPendingReset({
+                                label: `Restore Snapshot "${snap.label}" for ${selectedTeamId}`,
+                                payload: { action: 'restoreSnapshot', snapshotId: snap.id, reason: scoreReason },
+                              })
+                            }
+                            className="px-2.5 py-1 rounded bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer shrink-0"
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
+            </div>
+
+            {/* Per-Team Audit Ledger */}
+            <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-2.5">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">
+                Team Recovery &amp; Audit Ledger ({workspace?.teamAudit?.length || 0})
+              </h3>
+              {!workspace?.teamAudit || workspace.teamAudit.length === 0 ? (
+                <p className="text-xs text-[#5A6E7E]">No run audit entries recorded for {selectedTeamId} yet.</p>
+              ) : (
+                <div className="overflow-x-auto max-h-60 border border-[#EFE7D6] rounded-lg bg-white">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-[#FFF9EE] font-bold text-[#17364C]">
+                      <tr>
+                        <th className="px-3 py-2">Time</th>
+                        <th className="px-3 py-2">Action</th>
+                        <th className="px-3 py-2">Change / Task</th>
+                        <th className="px-3 py-2">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#EFE7D6]">
+                      {workspace.teamAudit.map((entry) => (
+                        <tr key={entry.id}>
+                          <td className="px-3 py-1.5 font-mono whitespace-nowrap">{formatLocalTime(new Date(entry.at).toISOString())}</td>
+                          <td className="px-3 py-1.5 font-bold text-[#004B59]">{entry.action}</td>
+                          <td className="px-3 py-1.5 font-mono">
+                            {entry.task ? `Task ${entry.task}` : entry.delta !== undefined ? `${entry.delta >= 0 ? '+' : ''}${entry.delta}pt` : entry.previousValue !== undefined ? `${JSON.stringify(entry.previousValue)} → ${JSON.stringify(entry.newValue)}` : '—'}
+                          </td>
+                          <td className="px-3 py-1.5 text-[#4E6272]">{entry.reason || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1099,6 +1267,7 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [previewParticipant, setPreviewParticipant] = useState(false);
   const [tab, setTab] = useState<'r1' | 'tech' | 'phys'>('r1');
 
   async function loadBank() {
@@ -1150,6 +1319,17 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
+            {bank && (
+              <button
+                type="button"
+                onClick={() => setPreviewParticipant((v) => !v)}
+                className={`px-3 py-1.5 rounded-lg border text-xs font-bold cursor-pointer inline-flex items-center gap-1 ${
+                  previewParticipant ? 'bg-[#004B59] text-[#FFF4DF] border-[#004B59]' : 'bg-white border-[#D7C9AA] text-[#17364C]'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" /> {previewParticipant ? 'Organizer Key View' : 'Participant Preview'}
+              </button>
+            )}
             {bank && (
               editing ? (
                 <>
@@ -1207,20 +1387,63 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                   <div key={setKey} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="text-sm font-extrabold text-[#004B59]">
-                        Round 1 — Set {setKey} (Hard Edition) • {setCounts[setKey] || 0} teams assigned
+                        Round 1 — Set {setKey} (Hard Edition) • {setCounts[setKey] || 0} teams assigned ({(bank.sets[setKey] || []).length} Qs)
                       </div>
-                      <span className="px-2.5 py-1 rounded-full bg-[#004B59] text-[#D9AE39] font-mono text-xs font-extrabold">
-                        Unlock Code: {(bank.sets[setKey] || []).map((q) => q.char).join('') || bank.unlockCodes[setKey]}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {editing && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const list = bank.sets[setKey] || [];
+                              const newId = `S${setKey}_Q${list.length + 1}_${Date.now().toString(36).slice(-3).toUpperCase()}`;
+                              const next = {
+                                ...bank,
+                                sets: {
+                                  ...bank.sets,
+                                  [setKey]: [...list, { id: newId, prompt: 'New riddle prompt', hint: '', answers: ['ANSWER'], char: 'X' }],
+                                },
+                              };
+                              setBank(next);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#2E6F5E] text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" /> Add Question
+                          </button>
+                        )}
+                        {!previewParticipant && (
+                          <span className="px-2.5 py-1 rounded-full bg-[#004B59] text-[#D9AE39] font-mono text-xs font-extrabold">
+                            Unlock Code: {(bank.sets[setKey] || []).map((q) => q.char).join('') || bank.unlockCodes[setKey]}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="space-y-2">
                       {(bank.sets[setKey] || []).map((q, idx) => (
                         <div key={q.id} className="rounded-lg bg-white border border-[#EFE7D6] p-3 text-xs space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-extrabold text-[#17364C]">Q{idx + 1} ({q.id})</span>
-                            <span className="font-mono font-bold text-[#1D5B4B]">
-                              Answer: {q.answers.join(' / ')} → {q.char}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              {!previewParticipant && (
+                                <span className="font-mono font-bold text-[#1D5B4B]">
+                                  Answer: {q.answers.join(' / ')} → {q.char}
+                                </span>
+                              )}
+                              {editing && (bank.sets[setKey] || []).length > 5 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const next = {
+                                      ...bank,
+                                      sets: { ...bank.sets, [setKey]: bank.sets[setKey].filter((_, i) => i !== idx) },
+                                    };
+                                    setBank(next);
+                                  }}
+                                  className="px-2 py-0.5 rounded bg-[#FEECEC] text-[#B4232C] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3 h-3" /> Delete
+                                </button>
+                              )}
+                            </div>
                           </div>
                           {editing ? (
                             <div className="space-y-2 pt-1">
@@ -1281,15 +1504,46 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
 
             {tab === 'tech' && (
               <div className="space-y-3">
+                {editing && (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextNum = bank.technical.length + 1;
+                        const newId = `T${String(nextNum).padStart(2, '0')}`;
+                        setBank({
+                          ...bank,
+                          technical: [...bank.technical, { id: newId, title: `Technical Task ${nextNum}`, prompt: 'Describe the expected output.', code: '', answers: ['0'] }],
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Add Technical Task
+                    </button>
+                  </div>
+                )}
                 {bank.technical.map((t, idx) => (
                   <div key={t.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 text-xs space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-extrabold text-[#17364C]">
                         {t.id} — {t.title} {idx < 10 ? '(Sequential Pre-CP1)' : '(Post-CP1 Open)'}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-[#E8F5EF] text-[#1D5B4B] font-mono font-bold">
-                        Key: {t.answers[0]}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {!previewParticipant && (
+                          <span className="px-2 py-0.5 rounded bg-[#E8F5EF] text-[#1D5B4B] font-mono font-bold">
+                            Key: {t.answers[0]}
+                          </span>
+                        )}
+                        {editing && bank.technical.length > 10 && (
+                          <button
+                            type="button"
+                            onClick={() => setBank({ ...bank, technical: bank.technical.filter((_, i) => i !== idx) })}
+                            className="px-2 py-0.5 rounded bg-[#FEECEC] text-[#B4232C] text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" /> Delete
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {editing ? (
                       <div className="space-y-2">

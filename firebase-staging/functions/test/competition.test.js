@@ -266,3 +266,52 @@ test('unapproved tie and incomplete policy hold eliminations', () => {
   teams[0].cp1Elapsed = null;
   assert.equal(ranking(teams, 1, policy).blocked, true);
 });
+
+test('recovery applyState, snapshots, maxAttempts policy and end event lifecycle', async () => {
+  const sliced = await slicePoster(await createDefaultPosterBuffer());
+  const h = harness(sliced.tiles, { ...policy, maxAttempts: 42 });
+  await h.prepare();
+  await h.call('host', 'configure', { policy: { ...policy, maxAttempts: 42 } });
+  await h.call('host', 'start');
+
+  assert.equal(h.db.get('runs/' + h.run()).policy.maxAttempts, 42);
+
+  // Save baseline snapshot of t0 (UNLOCK)
+  const snapRes = await h.call('host', 'saveSnapshot', { team: 't0', label: 'Baseline UNLOCK' });
+  assert.ok(snapRes.snapshotId);
+
+  // ApplyState UNLOCK -> SEQUENTIAL auto-populates solved chars safely
+  await h.call('host', 'applyState', { team: 't0', stage: 'SEQUENTIAL', reason: 'Advance team' });
+  assert.equal(h.team(0).stage, 'SEQUENTIAL');
+  assert.equal(h.team(0).solved.length, 5);
+
+  // Reject skipping CP1 without overrideCheckpoint
+  await assert.rejects(
+    h.call('host', 'applyState', { team: 't0', stage: 'OPEN' }),
+    /Checkpoint 1 has not been confirmed/
+  );
+
+  // Allow REVEAL with explicit overrideCheckpoint and ensure 16-tile board is generated
+  await h.call('host', 'applyState', { team: 't0', stage: 'REVEAL', overrideCheckpoint: true });
+  assert.equal(h.team(0).stage, 'REVEAL');
+  assert.equal(new Set(h.team(0).board).size, 16);
+
+  // Reject applyState on eliminated team unless reinstated first
+  await h.login(1);
+  for (let w = 0; w < 3; w++) await h.player(1, 'warning', {});
+  assert.equal(h.team(1).stage, 'ELIMINATED');
+  await assert.rejects(
+    h.call('host', 'applyState', { team: 't1', stage: 'SEQUENTIAL' }),
+    /Reinstate the eliminated team/
+  );
+
+  // Restore snapshot on t0 -> reverts to UNLOCK
+  await h.call('host', 'restoreSnapshot', { team: 't0', snapshotId: snapRes.snapshotId });
+  assert.equal(h.team(0).stage, 'UNLOCK');
+
+  // End event marks non-finished/non-eliminated teams EXPIRED and sets status COMPLETED
+  await h.call('host', 'end', { reason: 'Event concluded' });
+  assert.equal(h.db.get('runs/' + h.run()).status, 'COMPLETED');
+  assert.equal(h.team(0).stage, 'EXPIRED');
+  assert.equal(h.team(1).stage, 'ELIMINATED');
+});

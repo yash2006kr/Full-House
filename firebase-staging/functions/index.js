@@ -288,9 +288,24 @@ export const inspectTeam = onCall(opts, async (req) => {
   if (typeof runId !== 'string' || typeof team !== 'string' || !/^[\w-]{1,100}$/.test(runId) || !/^[\w-]{1,100}$/.test(team)) {
     throw new HttpsError('invalid-argument', 'Valid runId and team ID required');
   }
-  const snap = await db.doc(`runs/${runId}/teams/${team}`).get();
+  const [snap, snapRows, auditRows] = await Promise.all([
+    db.doc(`runs/${runId}/teams/${team}`).get(),
+    db.collection(`runs/${runId}/snapshots`).where('team', '==', team).get(),
+    db.collection(`runs/${runId}/audit`).where('team', '==', team).get(),
+  ]);
   if (!snap.exists) throw new HttpsError('not-found', 'Team workspace not found in active run');
-  return snap.data();
+  const snapshots = snapRows.docs
+    .map((d) => {
+      const data = d.data();
+      return { id: data.id || d.id, team: data.team, label: data.label || 'Snapshot', at: data.at || 0, by: data.by || '' };
+    })
+    .sort((a, b) => (b.at || 0) - (a.at || 0))
+    .slice(0, 20);
+  const teamAudit = auditRows.docs
+    .map((d) => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (b.at || 0) - (a.at || 0))
+    .slice(0, 40);
+  return { ...snap.data(), snapshots, teamAudit };
 });
 
 export const importRosterAndProvision = onCall({ ...opts, timeoutSeconds: 120 }, async (req) => {
@@ -575,181 +590,197 @@ function safeCodeEquals(a, b) {
 }
 
 export const manageAccessCode = onCall({ ...opts, timeoutSeconds: 60 }, async (req) => {
-  const uid = await admin(req);
-  const { op, code, allowDuringRunning } = req.data || {};
-  const ref = db.doc('private/accessCode');
-  const snap = await ref.get();
-  const now = Date.now();
-  const existing = snap.exists ? snap.data() : { code: '2026', updatedAt: now, updatedBy: 'system', history: [] };
+  const opId = 'ACC-' + randomUUID().slice(0, 6).toUpperCase();
+  try {
+    const uid = await admin(req);
+    const { op, code, allowDuringRunning } = req.data || {};
+    const ref = db.doc('private/accessCode');
+    const snap = await ref.get();
+    const now = Date.now();
+    const existing = snap.exists ? snap.data() : { code: '2026', updatedAt: now, updatedBy: 'system', history: [] };
 
-  if (op === 'get') {
-    return {
-      code: existing.code,
-      updatedAt: existing.updatedAt || now,
-      history: Array.isArray(existing.history) ? existing.history : [],
-    };
-  }
-
-  const currentPtr = (await db.doc('event/current').get()).data();
-  const activeRun = currentPtr?.runId ? (await db.doc(`runs/${currentPtr.runId}`).get()).data() : null;
-  if (activeRun?.status === 'RUNNING' && !allowDuringRunning) {
-    throw new HttpsError(
-      'failed-precondition',
-      'Cannot change the shared Event Access Code while the event is RUNNING without explicit confirmation.'
-    );
-  }
-
-  let nextCode = '';
-  if (op === 'generate') {
-    nextCode = String(randomInt(1000, 9999));
-  } else if (op === 'set') {
-    nextCode = String(code || '').trim().toUpperCase();
-    if (nextCode.length < 4 || nextCode.length > 16 || !/^[A-Z0-9-]+$/.test(nextCode)) {
-      throw new HttpsError('invalid-argument', 'Access code must be 4–16 alphanumeric characters');
+    if (op === 'get') {
+      return {
+        code: existing.code,
+        updatedAt: existing.updatedAt || now,
+        history: Array.isArray(existing.history) ? existing.history : [],
+      };
     }
-  } else {
-    throw new HttpsError('invalid-argument', 'Unsupported access code operation');
-  }
 
-  const history = [
-    {
-      action: op === 'generate' ? 'GENERATED' : 'CUSTOM_SET',
-      code: nextCode,
+    const currentPtr = (await db.doc('event/current').get()).data();
+    const activeRun = currentPtr?.runId ? (await db.doc(`runs/${currentPtr.runId}`).get()).data() : null;
+    if (activeRun?.status === 'RUNNING' && !allowDuringRunning) {
+      throw new HttpsError(
+        'failed-precondition',
+        'Cannot change the shared Event Access Code while the event is RUNNING without explicit confirmation.'
+      );
+    }
+
+    let nextCode = '';
+    if (op === 'generate') {
+      nextCode = String(randomInt(1000, 9999));
+    } else if (op === 'set') {
+      nextCode = String(code || '').trim().toUpperCase();
+      if (nextCode.length < 4 || nextCode.length > 16 || !/^[A-Z0-9-]+$/.test(nextCode)) {
+        throw new HttpsError('invalid-argument', 'Access code must be 4–16 alphanumeric characters');
+      }
+    } else {
+      throw new HttpsError('invalid-argument', 'Unsupported access code operation');
+    }
+
+    const history = [
+      {
+        action: op === 'generate' ? 'GENERATED' : 'CUSTOM_SET',
+        code: nextCode,
+        at: now,
+        by: uid,
+      },
+      ...(Array.isArray(existing.history) ? existing.history : []),
+    ].slice(0, 20);
+
+    await ref.set({ code: nextCode, updatedAt: now, updatedBy: uid, history });
+    await db.collection('adminAudit').doc(randomUUID()).set({
+      uid,
+      action: op === 'generate' ? 'generateAccessCode' : 'setAccessCode',
       at: now,
-      by: uid,
-    },
-    ...(Array.isArray(existing.history) ? existing.history : []),
-  ].slice(0, 20);
-
-  await ref.set({ code: nextCode, updatedAt: now, updatedBy: uid, history });
-  await db.collection('adminAudit').doc(randomUUID()).set({
-    uid,
-    action: op === 'generate' ? 'generateAccessCode' : 'setAccessCode',
-    at: now,
-  });
-  return { code: nextCode, updatedAt: now, history };
+    });
+    console.info(JSON.stringify({ opId, fn: 'manageAccessCode', op, uid, ok: true }));
+    return { code: nextCode, updatedAt: now, history };
+  } catch (err) {
+    console.error(JSON.stringify({ opId, fn: 'manageAccessCode', code: err?.code || 'INTERNAL', message: err?.message || 'Error' }));
+    if (err instanceof HttpsError) throw err;
+    throw new HttpsError('internal', `Access code operation failed [${opId}]`);
+  }
 });
 
 export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds: 60 }, async (req) => {
-  const { email, accessCode, runId, sessionNonce } = req.data || {};
-  const cleanedEmail = String(email || '').trim().toLowerCase();
-  const cleanedCode = String(accessCode || '').trim().toUpperCase();
-  const nonce = typeof sessionNonce === 'string' ? sessionNonce : '';
+  const opId = 'LOG-' + randomUUID().slice(0, 6).toUpperCase();
+  try {
+    const { email, accessCode, runId, sessionNonce } = req.data || {};
+    const cleanedEmail = String(email || '').trim().toLowerCase();
+    const cleanedCode = String(accessCode || '').trim().toUpperCase();
+    const nonce = typeof sessionNonce === 'string' ? sessionNonce : '';
 
-  if (!/^\S+@\S+\.\S+$/.test(cleanedEmail) || !cleanedCode) {
-    throw new HttpsError('invalid-argument', 'Enter your registered team leader email and the event access code.');
-  }
-  if (nonce.length < 16 || nonce.length > 256) {
-    throw new HttpsError('invalid-argument', 'Valid browser session identifier required.');
-  }
-
-  const pepper =
-    (process.env.FUNCTIONS_EMULATOR === 'true' && (process.env.SERVER_HMAC_SECRET || 'fullhouse-emulator-hmac-secret')) ||
-    hmacSecret.value();
-  const ip = req.rawRequest?.ip || 'unknown';
-  const rateKey = createHmac('sha256', pepper).update(`${ip}|${cleanedEmail}`).digest('hex');
-  const limitRef = db.doc(`private/loginLimits/${rateKey}`);
-  const now = Date.now();
-
-  const limitSnap = await limitRef.get();
-  const limitData = limitSnap.exists ? limitSnap.data() : null;
-  if (limitData?.lockedUntil && limitData.lockedUntil > now) {
-    const waitSec = Math.ceil((limitData.lockedUntil - now) / 1000);
-    throw new HttpsError('resource-exhausted', `Too many failed login attempts. Try again in ${waitSec}s.`);
-  }
-
-  const [rosterSnap, codeSnap, ptrSnap] = await db.getAll(
-    db.doc('private/roster'),
-    db.doc('private/accessCode'),
-    db.doc('event/current')
-  );
-
-  const storedCode = String(codeSnap.exists ? codeSnap.data()?.code || '2026' : '2026').trim().toUpperCase();
-  const teams = Array.isArray(rosterSnap.data()?.teams) ? rosterSnap.data().teams : [];
-  const teamRow = teams.find((t) => String(t.email || '').trim().toLowerCase() === cleanedEmail);
-
-  const recordFailure = async (msg) => {
-    const windowExpired = !limitData?.windowStart || now - limitData.windowStart > 300000;
-    const count = (windowExpired ? 0 : limitData?.count || 0) + 1;
-    const lockedUntil = count >= 6 ? now + 120000 : null;
-    await limitRef.set({ windowStart: windowExpired ? now : limitData.windowStart, count, lockedUntil, updatedAt: now });
-    throw new HttpsError('permission-denied', lockedUntil ? 'Too many incorrect attempts. Login temporarily locked for 2 minutes.' : msg);
-  };
-
-  if (!safeCodeEquals(cleanedCode, storedCode)) {
-    await recordFailure('Invalid event access code.');
-  }
-  if (!teamRow) {
-    await recordFailure('Team leader email not found in the registered 30-team roster.');
-  }
-
-  const targetRunId = (typeof runId === 'string' && runId) || ptrSnap.data()?.runId || null;
-  if (!targetRunId) {
-    throw new HttpsError('failed-precondition', 'No active competition run is prepared yet. Wait for the organizer to prepare the event.');
-  }
-
-  const auth = getAuth();
-  let uid = teamRow.uid;
-  if (!uid) {
-    try {
-      const u = await auth.getUserByEmail(cleanedEmail);
-      uid = u.uid;
-    } catch {
-      const u = await auth.createUser({ email: cleanedEmail, displayName: teamRow.name, emailVerified: true });
-      uid = u.uid;
+    if (!/^\S+@\S+\.\S+$/.test(cleanedEmail) || !cleanedCode) {
+      throw new HttpsError('invalid-argument', 'Enter your registered team leader email and the event access code.');
     }
-  }
-  await db.doc(`teamAccounts/${uid}`).set(
-    {
-      teamId: teamRow.id,
-      teamName: teamRow.name,
-      email: cleanedEmail,
-      set: String(teamRow.set || '1'),
-      updatedAt: now,
-    },
-    { merge: true }
-  );
-
-  const sessionHash = hashStr(nonce);
-  const base = `runs/${targetRunId}`;
-  await db.runTransaction(async (tx) => {
-    const runDoc = await tx.get(db.doc(base));
-    if (!runDoc.exists) {
-      throw new HttpsError('failed-precondition', 'Active event run not found.');
-    }
-    const run = runDoc.data();
-    if (!['PREPARED', 'RUNNING', 'PAUSED', 'COMPLETED'].includes(run.status)) {
-      throw new HttpsError('failed-precondition', 'This competition run is archived.');
-    }
-    const leaseRef = db.doc(`${base}/leases/${teamRow.id}`);
-    const identRef = db.doc(`${base}/identities/${uid}`);
-    const teamRef = db.doc(`${base}/teams/${teamRow.id}`);
-    const [leaseSnap, identSnap, teamSnap] = await tx.getAll(leaseRef, identRef, teamRef);
-    const lease = leaseSnap.exists ? leaseSnap.data() : null;
-    const otherLease = identSnap.exists ? identSnap.data() : null;
-
-    if (!leaseAvailable(lease, uid, sessionHash, now)) {
-      throw new HttpsError('already-exists', 'This team is already signed in on another device. Ask the admin to revoke the active session if needed.');
-    }
-    if (otherLease && otherLease.team !== teamRow.id && otherLease.until > now) {
-      throw new HttpsError('already-exists', 'This device is bound to another team session.');
-    }
-    if (!teamSnap.exists) {
-      throw new HttpsError('failed-precondition', 'Team workspace is not initialized in the active run.');
+    if (nonce.length < 16 || nonce.length > 256) {
+      throw new HttpsError('invalid-argument', 'Valid browser session identifier required.');
     }
 
-    const until = now + (run.policy?.graceMs || 300000);
-    tx.set(leaseRef, { uid, sessionHash, until, lastSeen: now });
-    tx.set(identRef, { team: teamRow.id, sessionHash, until });
-    tx.set(db.doc(`${base}/audit/${randomUUID()}`), {
-      action: 'teamLogin',
-      uid,
-      team: teamRow.id,
-      at: now,
+    const pepper =
+      (process.env.FUNCTIONS_EMULATOR === 'true' && (process.env.SERVER_HMAC_SECRET || 'fullhouse-emulator-hmac-secret')) ||
+      hmacSecret.value();
+    const ip = req.rawRequest?.ip || 'unknown';
+    const rateKey = createHmac('sha256', pepper).update(`${ip}|${cleanedEmail}`).digest('hex');
+    const limitRef = db.doc(`private/loginLimits/${rateKey}`);
+    const now = Date.now();
+
+    const limitSnap = await limitRef.get();
+    const limitData = limitSnap.exists ? limitSnap.data() : null;
+    if (limitData?.lockedUntil && limitData.lockedUntil > now) {
+      const waitSec = Math.ceil((limitData.lockedUntil - now) / 1000);
+      throw new HttpsError('resource-exhausted', `Too many failed login attempts. Try again in ${waitSec}s.`);
+    }
+
+    const [rosterSnap, codeSnap, ptrSnap] = await db.getAll(
+      db.doc('private/roster'),
+      db.doc('private/accessCode'),
+      db.doc('event/current')
+    );
+
+    const storedCode = String(codeSnap.exists ? codeSnap.data()?.code || '2026' : '2026').trim().toUpperCase();
+    const teams = Array.isArray(rosterSnap.data()?.teams) ? rosterSnap.data().teams : [];
+    const teamRow = teams.find((t) => String(t.email || '').trim().toLowerCase() === cleanedEmail);
+
+    const recordFailure = async (msg) => {
+      const windowExpired = !limitData?.windowStart || now - limitData.windowStart > 300000;
+      const count = (windowExpired ? 0 : limitData?.count || 0) + 1;
+      const lockedUntil = count >= 6 ? now + 120000 : null;
+      await limitRef.set({ windowStart: windowExpired ? now : limitData.windowStart, count, lockedUntil, updatedAt: now });
+      throw new HttpsError('permission-denied', lockedUntil ? 'Too many incorrect attempts. Login temporarily locked for 2 minutes.' : msg);
+    };
+
+    if (!safeCodeEquals(cleanedCode, storedCode)) {
+      await recordFailure('Invalid event access code.');
+    }
+    if (!teamRow) {
+      await recordFailure('Team leader email not found in the registered 30-team roster.');
+    }
+
+    const targetRunId = (typeof runId === 'string' && runId) || ptrSnap.data()?.runId || null;
+    if (!targetRunId) {
+      throw new HttpsError('failed-precondition', 'No active competition run is prepared yet. Wait for the organizer to prepare the event.');
+    }
+
+    const auth = getAuth();
+    let uid = teamRow.uid;
+    if (!uid) {
+      try {
+        const u = await auth.getUserByEmail(cleanedEmail);
+        uid = u.uid;
+      } catch {
+        const u = await auth.createUser({ email: cleanedEmail, displayName: teamRow.name, emailVerified: true });
+        uid = u.uid;
+      }
+    }
+    await db.doc(`teamAccounts/${uid}`).set(
+      {
+        teamId: teamRow.id,
+        teamName: teamRow.name,
+        email: cleanedEmail,
+        set: String(teamRow.set || '1'),
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+
+    const sessionHash = hashStr(nonce);
+    const base = `runs/${targetRunId}`;
+    await db.runTransaction(async (tx) => {
+      const runDoc = await tx.get(db.doc(base));
+      if (!runDoc.exists) {
+        throw new HttpsError('failed-precondition', 'Active event run not found.');
+      }
+      const run = runDoc.data();
+      if (!['PREPARED', 'RUNNING', 'PAUSED', 'COMPLETED'].includes(run.status)) {
+        throw new HttpsError('failed-precondition', 'This competition run is archived.');
+      }
+      const leaseRef = db.doc(`${base}/leases/${teamRow.id}`);
+      const identRef = db.doc(`${base}/identities/${uid}`);
+      const teamRef = db.doc(`${base}/teams/${teamRow.id}`);
+      const [leaseSnap, identSnap, teamSnap] = await tx.getAll(leaseRef, identRef, teamRef);
+      const lease = leaseSnap.exists ? leaseSnap.data() : null;
+      const otherLease = identSnap.exists ? identSnap.data() : null;
+
+      if (!leaseAvailable(lease, uid, sessionHash, now)) {
+        throw new HttpsError('already-exists', 'This team is already signed in on another device. Ask the admin to revoke the active session if needed.');
+      }
+      if (otherLease && otherLease.team !== teamRow.id && otherLease.until > now) {
+        throw new HttpsError('already-exists', 'This device is bound to another team session.');
+      }
+      if (!teamSnap.exists) {
+        throw new HttpsError('failed-precondition', 'Team workspace is not initialized in the active run.');
+      }
+
+      const until = now + (run.policy?.graceMs || 300000);
+      tx.set(leaseRef, { uid, sessionHash, until, lastSeen: now });
+      tx.set(identRef, { team: teamRow.id, sessionHash, until });
+      tx.set(db.doc(`${base}/audit/${randomUUID()}`), {
+        action: 'teamLogin',
+        uid,
+        team: teamRow.id,
+        at: now,
+      });
     });
-  });
 
-  await limitRef.delete().catch(() => {});
-  const customToken = await auth.createCustomToken(uid, { role: 'participant', teamId: teamRow.id });
-  return { ok: true, customToken, teamId: teamRow.id, teamName: teamRow.name, runId: targetRunId };
+    await limitRef.delete().catch(() => {});
+    const customToken = await auth.createCustomToken(uid, { role: 'participant', teamId: teamRow.id });
+    console.info(JSON.stringify({ opId, fn: 'teamLogin', teamId: teamRow.id, runId: targetRunId, ok: true }));
+    return { ok: true, customToken, teamId: teamRow.id, teamName: teamRow.name, runId: targetRunId };
+  } catch (err) {
+    console.error(JSON.stringify({ opId, fn: 'teamLogin', code: err?.code || 'INTERNAL', message: err?.message || 'Error' }));
+    if (err instanceof HttpsError) throw err;
+    throw new HttpsError('internal', `Team sign-in failed unexpectedly [${opId}]`);
+  }
 });

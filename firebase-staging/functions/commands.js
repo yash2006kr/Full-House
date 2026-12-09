@@ -88,6 +88,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     'selectPoster',
     'adjustScore',
     'reinstate',
+    'applyState',
     'rebalanceSets',
     'reopenTask',
     'adminCompleteTask',
@@ -846,6 +847,48 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     save(target);
     record(action, { team: target.id, restoreStage, reason: String(input.reason || 'Admin reinstatement') });
     return result({ ok: true, stage: restoreStage });
+  }
+
+  if (action === 'applyState') {
+    need(safeId(input.team), 'Team required');
+    const allowedStages = ['UNLOCK', 'SEQUENTIAL', 'CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE', 'REVEAL'];
+    const nextStage = String(input.stage || '');
+    need(allowedStages.includes(nextStage), 'Valid recovery stage required (use Reinstate for ELIMINATED or Puzzle Submit for FINISHED)');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    need(target.stage !== 'ELIMINATED', 'Reinstate the eliminated team before changing stage');
+    const prevStage = target.stage;
+    if (nextStage === 'OPEN' && !run.cp1) {
+      need(input.overrideCheckpoint === true, 'Checkpoint 1 has not been confirmed yet (enable checkpoint override to force OPEN)');
+    }
+    if (nextStage === 'SEQUENTIAL' && (!Array.isArray(target.solved) || target.solved.length < 5)) {
+      const set = bank.sets[target.set];
+      if (Array.isArray(set) && set.length === 5) {
+        target.solved = set.map((q) => q.char);
+      }
+    }
+    if (nextStage === 'REVEAL') {
+      need(poster?.tiles?.length === 16, 'Validated 16-tile poster required for Round 3 REVEAL');
+      if (!run.cp2) {
+        need(input.overrideCheckpoint === true, 'Checkpoint 2 has not been confirmed yet (enable checkpoint override to force REVEAL)');
+      }
+      const allTileIds = poster.tiles.map((x) => x.id);
+      if (!Array.isArray(target.board) || target.board.length !== 16) {
+        target.board = shuffled(allTileIds);
+        target.boardRevision = (target.boardRevision || 0) + 1;
+      }
+      target.fragments = [...allTileIds];
+    }
+    target.stage = nextStage;
+    target.eliminationReason = null;
+    save(target);
+    record(action, {
+      team: target.id,
+      previousValue: prevStage,
+      newValue: nextStage,
+      reason: String(input.reason || 'Admin Level 3 state transition'),
+    });
+    return result({ ok: true, stage: target.stage });
   }
 
   need(run.status === 'RUNNING' || (run.status === 'COMPLETED' && action === 'submit'), 'Event is not running');

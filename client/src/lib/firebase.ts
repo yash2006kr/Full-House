@@ -150,7 +150,7 @@ function normalizeCallableError(err: unknown, contextLabel = 'Operation'): Funct
     } else if (code === 'functions/permission-denied' || code === 'permission-denied') {
       cleanMsg = `${contextLabel} failed: administrator permission denied [${opId}]`;
     } else if (code === 'functions/not-found' || code === 'not-found') {
-      cleanMsg = `${contextLabel} failed: requested resource or Storage bucket unavailable [${opId}]`;
+      cleanMsg = `${contextLabel} failed: requested backend function or resource unavailable — deploy Cloud Functions if recently added [${opId}]`;
     } else if (code === 'functions/deadline-exceeded' || code === 'deadline-exceeded') {
       cleanMsg = `${contextLabel} timed out — please retry [${opId}]`;
     } else if (isGenericInternal) {

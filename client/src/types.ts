@@ -115,6 +115,28 @@ export interface TeamWorkspace {
   question: { id: string; prompt: string; hint?: string | null; order: number } | null;
   round1Dossiers: Round1DossierState[];
   grid: GridTaskState[];
+  snapshots?: TeamSnapshotSummary[];
+  teamAudit?: TeamAuditEntry[];
+}
+
+export interface TeamSnapshotSummary {
+  id: string;
+  team: string;
+  label: string;
+  at: number;
+  by: string;
+}
+
+export interface TeamAuditEntry {
+  id: string;
+  action: string;
+  uid: string;
+  at: number;
+  reason?: string;
+  task?: string;
+  delta?: number;
+  previousValue?: unknown;
+  newValue?: unknown;
 }
 
 export interface StandingEntry {
@@ -190,6 +212,7 @@ export interface EventPolicyConfig {
   cp2ElimCount: number;
   tabSwitchPenaltyPoints: number;
   maxTabWarnings: number;
+  maxAttempts?: number;
   tie: 'hold' | 'team-id';
   incomplete: 'hold' | 'rank-last';
 }

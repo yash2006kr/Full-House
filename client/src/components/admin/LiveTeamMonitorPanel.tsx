@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import type { RosterTeamRow, StandingEntry } from '../../types';
 import { callCommand, FunctionCallError } from '../../lib/firebase';
-import { formatDurationMs } from '../../lib/time';
+import { formatDurationMs, formatLocalTime } from '../../lib/time';
 import { StatusBadge } from '../ui/StatusBadge';
 import { useToast } from '../ui/ToastProvider';
 
@@ -339,19 +339,29 @@ export function LiveTeamMonitorPanel({
                   <tr key={row.id} className="hover:bg-[#FFF9EE]">
                     <td className="px-3 py-2.5">
                       <div className="font-bold text-[#17364C]">{row.name}</div>
-                      <div className="text-[11px] text-[#5A6E7E]">{row.email} &bull; Set #{row.set}</div>
+                      <div className="text-[11px] text-[#5A6E7E]">
+                        {row.id} &bull; {row.email} &bull; Set #{row.set}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5">
-                      {hasLease ? (
-                        <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? 'text-[#2E6F5E]' : 'text-[#8F6510]'}`}>
-                          {isOnline ? <Activity className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
-                          {isOnline ? 'Online' : 'Leased'}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {hasLease ? (
+                          <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? 'text-[#2E6F5E]' : 'text-[#8F6510]'}`}>
+                            {isOnline ? <Activity className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                            {isOnline ? 'Online' : 'Leased'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[#7B8B98]">
+                            <WifiOff className="w-3.5 h-3.5" /> Not Active
+                          </span>
+                        )}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${st?.ready ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FFF6DB] text-[#8F6510]'}`}>
+                          {st?.ready ? 'R1 Ready' : 'Waiting'}
                         </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-[#7B8B98]">
-                          <WifiOff className="w-3.5 h-3.5" /> Not Active
-                        </span>
-                      )}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#7B8B98] mt-0.5">
+                        {st?.lastActivity ? `Act: ${formatLocalTime(new Date(st.lastActivity).toISOString())}` : 'No activity'}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5"><StatusBadge value={st?.stage || 'UNLOCK'} /></td>
                     <td className="px-3 py-2.5 font-mono">
