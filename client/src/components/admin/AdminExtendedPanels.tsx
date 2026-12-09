@@ -239,6 +239,9 @@ export function TeamRecoveryPanel({
   const [scoreReason, setScoreReason] = useState('Admin recovery adjustment');
   const [timeDeltaSec, setTimeDeltaSec] = useState(60);
   const [taskToReopen, setTaskToReopen] = useState('');
+  const [taskToComplete, setTaskToComplete] = useState('T01');
+  const [warningsInput, setWarningsInput] = useState(0);
+  const [pendingReset, setPendingReset] = useState<{ label: string; payload: Record<string, unknown> } | null>(null);
 
   useEffect(() => {
     if (initialTeamId) setSelectedTeamId(initialTeamId);
@@ -255,6 +258,13 @@ export function TeamRecoveryPanel({
       const ws = await callInspectTeam(runId, teamId);
       setWorkspace(ws);
       setTaskToReopen(ws.completed[ws.completed.length - 1] || '');
+      setWarningsInput(ws.warnings || 0);
+      const all25 = [
+        ...Array.from({ length: 13 }, (_, i) => `T${String(i + 1).padStart(2, '0')}`),
+        ...Array.from({ length: 12 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`),
+      ];
+      const nextOpen = all25.find((id) => !ws.completed.includes(id));
+      if (nextOpen) setTaskToComplete(nextOpen);
     } catch (err) {
       pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to load team profile');
     } finally {
@@ -474,9 +484,173 @@ export function TeamRecoveryPanel({
                 <p className="text-xs text-[#5A6E7E]">No completed Round 2 tasks to reopen for this team.</p>
               )}
             </div>
+
+            {/* Warnings, Task Complete, Fragments & Puzzle, Individual Team/Round Resets */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">
+                  Warnings &amp; Task Completion Recovery
+                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    max={20}
+                    value={warningsInput}
+                    onChange={(e) => setWarningsInput(Number(e.target.value))}
+                    className="w-20 px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'adjustWarnings', warnings: warningsInput, reason: scoreReason },
+                        `Warnings set to ${warningsInput}`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                  >
+                    Set Warnings
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'adjustWarnings', warnings: 0, reason: 'Reset warnings' },
+                        'Warnings reset to 0'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer"
+                  >
+                    Reset Warnings (0)
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#EFE7D6]">
+                  <select
+                    value={taskToComplete}
+                    onChange={(e) => setTaskToComplete(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs font-bold"
+                  >
+                    {[
+                      ...Array.from({ length: 13 }, (_, i) => `T${String(i + 1).padStart(2, '0')}`),
+                      ...Array.from({ length: 12 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`),
+                    ].map((tid) => (
+                      <option key={tid} value={tid}>
+                        {tid}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'adminCompleteTask', task: taskToComplete, reason: scoreReason },
+                        `Marked ${taskToComplete} completed`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Mark Task Complete
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">
+                  Fragments, Puzzle &amp; Individual Team/Round Resets
+                </h3>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'repairFragments', reason: 'Admin fragment sync' },
+                        'Repaired team fragment inventory'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white hover:border-[#004B59] text-xs font-bold cursor-pointer"
+                  >
+                    Repair Fragments
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'clearPuzzle', reason: 'Admin puzzle board reshuffle' },
+                        'Reshuffled Round 3 puzzle board'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white hover:border-[#004B59] text-xs font-bold cursor-pointer"
+                  >
+                    Reset/Shuffle Puzzle
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-[#EFE7D6]">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPendingReset({
+                        label: `Reset Round 1 for ${selectedTeamId}`,
+                        payload: { action: 'resetTeamRound', round: 1, reason: scoreReason },
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer"
+                  >
+                    Reset Team Round 1
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPendingReset({
+                        label: `Reset Round 2 for ${selectedTeamId}`,
+                        payload: { action: 'resetTeamRound', round: 2, reason: scoreReason },
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer"
+                  >
+                    Reset Team Round 2
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPendingReset({
+                        label: `Full Single-Team Reset (${selectedTeamId})`,
+                        payload: { action: 'resetTeam', reason: scoreReason },
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#B4232C] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Reset This Team Only
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingReset)}
+        title={pendingReset?.label || 'Confirm Team Reset'}
+        description="This resets only the selected team while keeping all other teams and global timers unaffected. Audit history is preserved."
+        confirmLabel="Confirm Reset"
+        variant="danger"
+        onCancel={() => setPendingReset(null)}
+        onConfirm={async () => {
+          const item = pendingReset;
+          setPendingReset(null);
+          if (item) await runRecoveryCommand(item.payload, `${item.label} completed`);
+        }}
+      />
     </div>
   );
 }

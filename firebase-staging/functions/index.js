@@ -16,6 +16,7 @@ const hmacSecret = defineSecret('SERVER_HMAC_SECRET');
 const opts = {
   region: 'asia-south1',
   maxInstances: 10,
+  invoker: 'public',
   enforceAppCheck: process.env.ENFORCE_APP_CHECK === 'true',
 };
 
@@ -172,7 +173,7 @@ async function saveSlicedPoster(uid, imageBuffer, assignments) {
   return { version, width, height };
 }
 
-export const publishPoster = onCall({ ...opts, memory: '1GiB' }, async (req) => {
+export const publishPoster = onCall({ ...opts, memory: '1GiB', timeoutSeconds: 120 }, async (req) => {
   try {
     const uid = await admin(req);
     const encoded = req.data?.image;
@@ -358,4 +359,89 @@ export const importRosterAndProvision = onCall({ ...opts, timeoutSeconds: 120 },
     at: Date.now(),
   });
   return { ok: true, count: rosterTeams.length, credentials };
+});
+
+export const manageRosterTeam = onCall({ ...opts, timeoutSeconds: 60 }, async (req) => {
+  const uid = await admin(req);
+  const { op, team, teamIds, forceActiveRun } = req.data || {};
+  const safeId = (s) => typeof s === 'string' && /^[\w-]{1,100}$/.test(s);
+  const auth = getAuth();
+  const rosterRef = db.doc('private/roster');
+  const rosterSnap = await rosterRef.get();
+  const existing = Array.isArray(rosterSnap.data()?.teams) ? rosterSnap.data().teams : [];
+  const currentRunPtr = (await db.doc('event/current').get()).data();
+  const activeRun = currentRunPtr?.runId ? (await db.doc(`runs/${currentRunPtr.runId}`).get()).data() : null;
+  const runIsActive = Boolean(activeRun && ['RUNNING', 'PAUSED'].includes(activeRun.status));
+
+  if (op === 'upsert') {
+    const t = team || {};
+    const id = String(t.id || '').trim();
+    const name = String(t.name || '').trim();
+    const email = String(t.email || '').trim().toLowerCase();
+    const set = String(t.set || '1').trim();
+    const members = Array.isArray(t.members) ? t.members.map((m) => String(m).trim()).filter(Boolean) : [];
+    const details = t.details && typeof t.details === 'object' ? t.details : {};
+    if (!safeId(id) || !name || name.length > 120 || !/^\S+@\S+\.\S+$/.test(email) || !['1', '2', '3'].includes(set)) {
+      throw new HttpsError('invalid-argument', 'Valid team ID, team name, login email, and Round 1 set (1–3) required');
+    }
+    const conflict = existing.find((x) => x.id !== id && (x.email === email || x.name.toLowerCase() === name.toLowerCase()));
+    if (conflict) {
+      throw new HttpsError('already-exists', `Another team (${conflict.id}) already uses that name or login email`);
+    }
+    const prev = existing.find((x) => x.id === id);
+    let user;
+    let tempPassword = null;
+    try {
+      if (prev?.uid) {
+        user = await auth.updateUser(prev.uid, { email, displayName: name, emailVerified: true });
+      } else {
+        user = await auth.getUserByEmail(email);
+        await auth.updateUser(user.uid, { displayName: name, emailVerified: true });
+      }
+    } catch {
+      tempPassword = `FH-${id.toUpperCase()}-${randomInt(1000, 9999)}`;
+      user = await auth.createUser({ email, password: tempPassword, displayName: name, emailVerified: true });
+    }
+    await db.doc(`teamAccounts/${user.uid}`).set({ teamId: id, teamName: name, email, set, updatedAt: Date.now() });
+    const nextRow = { id, name, email, set, uid: user.uid, members, details };
+    const nextRoster = prev ? existing.map((x) => (x.id === id ? nextRow : x)) : [...existing, nextRow];
+    await rosterRef.set({ teams: nextRoster, updatedAt: Date.now(), updatedBy: uid });
+    await db.collection('adminAudit').doc(randomUUID()).set({
+      uid,
+      action: prev ? 'editTeam' : 'addTeam',
+      team: id,
+      at: Date.now(),
+    });
+    return { ok: true, team: nextRow, password: tempPassword };
+  }
+
+  if (op === 'delete') {
+    const idsToDelete = Array.isArray(teamIds) ? teamIds.filter((x) => safeId(x)) : [];
+    if (idsToDelete.length === 0) throw new HttpsError('invalid-argument', 'Select at least one team to delete');
+    if (runIsActive && !forceActiveRun) {
+      throw new HttpsError('failed-precondition', 'Active run in progress — confirm override to delete teams');
+    }
+    const idSet = new Set(idsToDelete);
+    const toRemove = existing.filter((x) => idSet.has(x.id));
+    for (const r of toRemove) {
+      if (r.uid) {
+        await db.doc(`teamAccounts/${r.uid}`).delete().catch(() => {});
+        await auth.deleteUser(r.uid).catch(() => {});
+      }
+      if (currentRunPtr?.runId) {
+        await db.doc(`runs/${currentRunPtr.runId}/leases/${r.id}`).delete().catch(() => {});
+      }
+    }
+    const nextRoster = existing.filter((x) => !idSet.has(x.id));
+    await rosterRef.set({ teams: nextRoster, updatedAt: Date.now(), updatedBy: uid });
+    await db.collection('adminAudit').doc(randomUUID()).set({
+      uid,
+      action: 'deleteTeams',
+      teamIds: idsToDelete,
+      at: Date.now(),
+    });
+    return { ok: true, deletedCount: toRemove.length, remainingCount: nextRoster.length };
+  }
+
+  throw new HttpsError('invalid-argument', 'Unsupported roster operation');
 });

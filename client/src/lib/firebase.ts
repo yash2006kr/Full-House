@@ -137,17 +137,30 @@ export class FunctionCallError extends Error {
   }
 }
 
-function normalizeCallableError(err: unknown): FunctionCallError {
+function normalizeCallableError(err: unknown, contextLabel = 'Operation'): FunctionCallError {
+  const opId = `OP-${Date.now().toString(36).slice(-5).toUpperCase()}`;
   if (err && typeof err === 'object') {
     const rec = err as { message?: string; code?: string; details?: unknown };
     const code = rec.code || 'FUNCTION_ERROR';
-    let cleanMsg = (rec.message || 'Operation failed').replace(/^FirebaseError:\s*/i, '').trim();
-    if (!cleanMsg || cleanMsg.toLowerCase() === 'internal' || /^internal\s*\[\d+\]$/i.test(cleanMsg)) {
-      cleanMsg = 'Server operation could not be completed. Please retry or check your connection.';
+    let cleanMsg = (rec.message || '').replace(/^FirebaseError:\s*/i, '').trim();
+    const isGenericInternal =
+      !cleanMsg || cleanMsg.toLowerCase() === 'internal' || /^internal\s*\[\d+\]$/i.test(cleanMsg);
+    if (code === 'functions/unauthenticated' || code === 'unauthenticated') {
+      cleanMsg = `${contextLabel} failed: authentication required [${opId}]`;
+    } else if (code === 'functions/permission-denied' || code === 'permission-denied') {
+      cleanMsg = `${contextLabel} failed: administrator permission denied [${opId}]`;
+    } else if (code === 'functions/not-found' || code === 'not-found') {
+      cleanMsg = `${contextLabel} failed: requested resource or Storage bucket unavailable [${opId}]`;
+    } else if (code === 'functions/deadline-exceeded' || code === 'deadline-exceeded') {
+      cleanMsg = `${contextLabel} timed out — please retry [${opId}]`;
+    } else if (isGenericInternal) {
+      cleanMsg = `${contextLabel} failed: Cloud Run service error or network interruption [${opId}]`;
+    } else {
+      cleanMsg = `${contextLabel}: ${cleanMsg} [${opId}]`;
     }
     return new FunctionCallError(cleanMsg, code);
   }
-  return new FunctionCallError('Unexpected error calling backend');
+  return new FunctionCallError(`${contextLabel} failed unexpectedly [${opId}]`);
 }
 
 export async function callCommand<T = Record<string, unknown>>(payload: Record<string, unknown>): Promise<T> {
@@ -198,7 +211,7 @@ export async function callPublishPoster(params: { image: string; tasks?: string[
     const res = await httpsCallable<typeof params, { version: string; width: number; height: number }>(fns, 'publishPoster')(params);
     return res.data;
   } catch (err) {
-    throw normalizeCallableError(err);
+    throw normalizeCallableError(err, 'Poster upload');
   }
 }
 
@@ -212,7 +225,7 @@ export async function callGenerateDefaultPoster(tasks?: string[]): Promise<{ ver
     )(tasks ? { tasks } : {});
     return res.data;
   } catch (err) {
-    throw normalizeCallableError(err);
+    throw normalizeCallableError(err, 'Poster generation');
   }
 }
 
@@ -306,6 +319,31 @@ export async function callImportRosterAndProvision(params: {
     >(fns, 'importRosterAndProvision')(params);
     return res.data;
   } catch (err) {
-    throw normalizeCallableError(err);
+    throw normalizeCallableError(err, 'Roster import');
+  }
+}
+
+export async function callManageRosterTeam(params: {
+  op: 'upsert' | 'delete';
+  team?: {
+    id: string;
+    name: string;
+    email: string;
+    set: string;
+    members?: string[];
+  };
+  teamIds?: string[];
+  forceActiveRun?: boolean;
+}): Promise<{ ok: boolean; password?: string | null; deletedCount?: number }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<typeof params, { ok: boolean; password?: string | null; deletedCount?: number }>(
+      fns,
+      'manageRosterTeam'
+    )(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err, 'Team management');
   }
 }

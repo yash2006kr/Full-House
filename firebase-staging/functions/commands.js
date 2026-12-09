@@ -89,6 +89,12 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     'reinstate',
     'rebalanceSets',
     'reopenTask',
+    'adminCompleteTask',
+    'adjustWarnings',
+    'resetTeamRound',
+    'resetTeam',
+    'clearPuzzle',
+    'repairFragments',
     'revokeScan',
     'updateTeamRoute',
     'extendTime',
@@ -185,12 +191,14 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     const cp2ElimCount = Number.isInteger(p.cp2ElimCount) && p.cp2ElimCount >= 0 ? p.cp2ElimCount : 5;
     const tabSwitchPenaltyPoints = Number.isInteger(p.tabSwitchPenaltyPoints) && p.tabSwitchPenaltyPoints >= 0 ? p.tabSwitchPenaltyPoints : 2;
     const maxTabWarnings = Number.isInteger(p.maxTabWarnings) && p.maxTabWarnings >= 1 ? p.maxTabWarnings : 3;
+    const maxAttempts = Number.isInteger(p.maxAttempts) && p.maxAttempts >= 5 ? p.maxAttempts : 150;
     const normalizedPolicy = {
       ...p,
       cp1ElimCount,
       cp2ElimCount,
       tabSwitchPenaltyPoints,
       maxTabWarnings,
+      maxAttempts,
     };
     const activeRun = current?.runId ? await tx.get('runs/' + current.runId) : null;
     tx.update('private/config', { policy: normalizedPolicy });
@@ -500,13 +508,162 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     need(Number.isSafeInteger(deltaMs) && Math.abs(deltaMs) <= 3600000, 'Time adjustment must be within ±60 minutes');
     const target = await tx.get(base + '/teams/' + input.team);
     need(target, 'Team not found');
-    target.timeBonusMs = (target.timeBonusMs || 0) + deltaMs;
+    const prevBonus = target.timeBonusMs || 0;
+    target.timeBonusMs = prevBonus + deltaMs;
     if (target.cp2Elapsed !== null) {
       target.cp2Elapsed = Math.max(0, target.cp2Elapsed - deltaMs);
     }
     save(target);
-    record(action, { team: target.id, deltaMs, reason: String(input.reason || 'Admin time adjustment') });
+    record(action, {
+      team: target.id,
+      deltaMs,
+      previousValue: prevBonus,
+      newValue: target.timeBonusMs,
+      reason: String(input.reason || 'Admin time adjustment'),
+    });
     return result({ ok: true, timeBonusMs: target.timeBonusMs });
+  }
+
+  if (action === 'adminCompleteTask') {
+    need(safeId(input.team) && safeId(input.task), 'Team and task ID required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const task = bank.tasks.find((t) => t.id === input.task);
+    need(task, 'Task not found');
+    need(!target.completed.includes(task.id), 'Task already completed');
+    const prevStage = target.stage;
+    const prevCount = target.completed.length;
+    finishTask(target, run, task, now, poster);
+    save(target);
+    record(action, {
+      team: target.id,
+      task: task.id,
+      previousValue: { stage: prevStage, completed: prevCount },
+      newValue: { stage: target.stage, completed: target.completed.length },
+      reason: String(input.reason || 'Admin task recovery completion'),
+    });
+    return result({ ok: true, stage: target.stage, completedCount: target.completed.length });
+  }
+
+  if (action === 'adjustWarnings') {
+    need(safeId(input.team), 'Team required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const nextWarnings = Number(input.warnings);
+    need(Number.isSafeInteger(nextWarnings) && nextWarnings >= 0 && nextWarnings <= 20, 'Warnings must be 0–20');
+    const prevWarnings = target.warnings || 0;
+    target.warnings = nextWarnings;
+    if (target.stage === 'ELIMINATED' && String(target.eliminationReason || '').includes('warnings') && nextWarnings < (run.policy?.maxTabWarnings ?? 3)) {
+      target.stage = target.completed.length >= 25 && run.cp2 ? 'REVEAL' : target.completed.length >= 10 && run.cp1 ? 'OPEN' : target.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
+      target.eliminationReason = null;
+    }
+    save(target);
+    record(action, {
+      team: target.id,
+      previousValue: prevWarnings,
+      newValue: nextWarnings,
+      reason: String(input.reason || 'Admin warning adjustment'),
+    });
+    return result({ ok: true, warnings: target.warnings, stage: target.stage });
+  }
+
+  if (action === 'resetTeamRound') {
+    need(safeId(input.team) && (input.round === 1 || input.round === 2), 'Team and round (1 or 2) required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const prevStage = target.stage;
+    if (input.round === 1) {
+      target.solved = [];
+      target.stage = 'UNLOCK';
+      target.completed = [];
+      target.taskCompletedAt = {};
+      target.fragments = [];
+      target.board = [];
+      target.cp1At = null;
+      target.cp1Elapsed = null;
+      target.cp2At = null;
+      target.cp2Elapsed = null;
+      target.finishedAt = null;
+      target.place = null;
+      target.eliminationReason = null;
+    } else {
+      target.completed = [];
+      target.taskCompletedAt = {};
+      target.fragments = [];
+      target.board = [];
+      target.cp1At = null;
+      target.cp1Elapsed = null;
+      target.cp2At = null;
+      target.cp2Elapsed = null;
+      target.finishedAt = null;
+      target.place = null;
+      target.eliminationReason = null;
+      target.stage = target.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
+    }
+    save(target);
+    record(action, {
+      team: target.id,
+      round: input.round,
+      previousValue: prevStage,
+      newValue: target.stage,
+      reason: String(input.reason || `Admin Round ${input.round} reset`),
+    });
+    return result({ ok: true, stage: target.stage });
+  }
+
+  if (action === 'resetTeam') {
+    need(safeId(input.team), 'Team required');
+    const member = members.find((m) => m.id === input.team);
+    need(member, 'Team not found in run roster');
+    const prev = await tx.get(base + '/teams/' + input.team);
+    const fresh = blankTeam(runId, { ...member, stationOrder: prev?.stationOrder || DEFAULT_STATION_ORDER });
+    save(fresh);
+    record(action, {
+      team: fresh.id,
+      previousValue: prev?.stage || null,
+      newValue: fresh.stage,
+      reason: String(input.reason || 'Admin single-team full reset'),
+    });
+    return result({ ok: true, stage: fresh.stage });
+  }
+
+  if (action === 'clearPuzzle') {
+    need(safeId(input.team) && poster?.tiles?.length === 16, 'Team and validated poster required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const allTileIds = poster.tiles.map((x) => x.id);
+    target.board = shuffled(allTileIds);
+    target.boardRevision = (target.boardRevision || 0) + 1;
+    if (target.stage === 'FINISHED') target.stage = 'REVEAL';
+    target.finishedAt = null;
+    save(target);
+    record(action, { team: target.id, reason: String(input.reason || 'Admin puzzle board reshuffle') });
+    return result({ ok: true, boardRevision: target.boardRevision });
+  }
+
+  if (action === 'repairFragments') {
+    need(safeId(input.team) && poster?.tiles?.length === 16, 'Team and validated poster required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const prevCount = (target.fragments || []).length;
+    const repaired = [];
+    for (const tid of target.completed || []) {
+      const tile = poster.tiles.find((x) => x.task === tid);
+      if (tile && !repaired.includes(tile.id)) repaired.push(tile.id);
+    }
+    if ((target.completed || []).length >= 25) {
+      const sealed = poster.tiles.find((x) => !x.task);
+      if (sealed && !repaired.includes(sealed.id)) repaired.push(sealed.id);
+    }
+    target.fragments = repaired;
+    save(target);
+    record(action, {
+      team: target.id,
+      previousValue: prevCount,
+      newValue: repaired.length,
+      reason: String(input.reason || 'Admin fragment repair'),
+    });
+    return result({ ok: true, fragmentsCount: repaired.length });
   }
 
   if (action === 'reinstate') {

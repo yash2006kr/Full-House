@@ -16,6 +16,7 @@ import {
   callCommand,
   callGenerateDefaultPoster,
   callImportRosterAndProvision,
+  callManageRosterTeam,
   callPosterImage,
   callPublishPoster,
   FunctionCallError,
@@ -475,6 +476,9 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
   const [provisionedCreds, setProvisionedCreds] = useState<
     Array<{ id: string; name: string; email: string; set: string; password: string }> | null
   >(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [deleteConfirmIds, setDeleteConfirmIds] = useState<string[] | null>(null);
+  const [editTeam, setEditTeam] = useState<{ id: string; name: string; email: string; set: string; membersText: string } | null>(null);
 
   function validateAndStage(rows: RosterTeamRow[]) {
     const errs: string[] = [];
@@ -603,6 +607,52 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
     URL.revokeObjectURL(url);
   }
 
+  async function saveSingleTeam(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editTeam) return;
+    setBusy(true);
+    try {
+      const members = editTeam.membersText
+        .split(',')
+        .map((m) => m.trim())
+        .filter(Boolean);
+      const res = await callManageRosterTeam({
+        op: 'upsert',
+        team: { id: editTeam.id.trim(), name: editTeam.name.trim(), email: editTeam.email.trim().toLowerCase(), set: editTeam.set, members },
+      });
+      pushToast(
+        'success',
+        res.password
+          ? `Team ${editTeam.name} created! Temp password: ${res.password}`
+          : `Updated team ${editTeam.name}`
+      );
+      setEditTeam(null);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to save team');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmDeleteTeams() {
+    if (!deleteConfirmIds || deleteConfirmIds.length === 0) return;
+    setBusy(true);
+    try {
+      const res = await callManageRosterTeam({
+        op: 'delete',
+        teamIds: deleteConfirmIds,
+        forceActiveRun: true,
+      });
+      pushToast('success', `Deleted ${res.deletedCount || deleteConfirmIds.length} team(s) from Auth & Roster.`);
+      setSelectedIds((prev) => prev.filter((id) => !deleteConfirmIds.includes(id)));
+      setDeleteConfirmIds(null);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to delete team(s)');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-5">
       <div className="saas-card p-5 space-y-4">
@@ -612,10 +662,34 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
               <Users className="w-4 h-4 text-[#004B59]" /> Teams &amp; Roster Import ({roster.length} teams)
             </h3>
             <p className="text-xs text-[#5A6E7E]">
-              Upload <span className="font-mono">FULL_HOUSE_30_TEAM_ROSTER_IMPORT_Nexus1_Nexus2.xlsx</span> to validate, preview, and provision Firebase Auth accounts.
+              Upload <span className="font-mono">FULL_HOUSE_30_TEAM_ROSTER_IMPORT_Nexus1_Nexus2.xlsx</span> or add/edit/delete teams.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                setEditTeam({
+                  id: `FH${String(roster.length + 1).padStart(3, '0')}`,
+                  name: '',
+                  email: '',
+                  set: String((roster.length % 3) + 1),
+                  membersText: '',
+                })
+              }
+              className="px-3.5 py-2 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold cursor-pointer"
+            >
+              + Add Team
+            </button>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmIds(selectedIds)}
+                className="px-3.5 py-2 rounded-lg bg-[#B4232C] text-white text-xs font-bold cursor-pointer"
+              >
+                Delete Selected ({selectedIds.length})
+              </button>
+            )}
             <label className="px-3.5 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5">
               <FileUp className="w-3.5 h-3.5 text-[#D9AE39]" /> Upload Excel / CSV
               <input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleFileImport} />
@@ -629,6 +703,59 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
             </button>
           </div>
         </div>
+
+        {editTeam && (
+          <form onSubmit={saveSingleTeam} className="rounded-xl border-2 border-[#004B59]/40 bg-[#FFFDF8] p-4 space-y-3">
+            <div className="text-xs font-extrabold uppercase text-[#004B59]">Add / Edit Team</div>
+            <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
+              <input
+                value={editTeam.id}
+                onChange={(e) => setEditTeam({ ...editTeam, id: e.target.value })}
+                placeholder="Team ID (e.g. FH031)"
+                required
+                className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white font-mono"
+              />
+              <input
+                value={editTeam.name}
+                onChange={(e) => setEditTeam({ ...editTeam, name: e.target.value })}
+                placeholder="Team Name"
+                required
+                className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white"
+              />
+              <input
+                type="email"
+                value={editTeam.email}
+                onChange={(e) => setEditTeam({ ...editTeam, email: e.target.value })}
+                placeholder="Login Email"
+                required
+                className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white"
+              />
+              <select
+                value={editTeam.set}
+                onChange={(e) => setEditTeam({ ...editTeam, set: e.target.value })}
+                className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white"
+              >
+                <option value="1">Set 1 (FISH9)</option>
+                <option value="2">Set 2 (BEAR2)</option>
+                <option value="3">Set 3 (KITE5)</option>
+              </select>
+              <input
+                value={editTeam.membersText}
+                onChange={(e) => setEditTeam({ ...editTeam, membersText: e.target.value })}
+                placeholder="Members (comma-separated)"
+                className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button type="submit" disabled={busy} className="px-3.5 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer">
+                {busy ? 'Saving...' : 'Save Team'}
+              </button>
+              <button type="button" onClick={() => setEditTeam(null)} className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] text-xs font-bold cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
 
         {previewRows && (
           <div className="rounded-xl border-2 border-[#D9AE39] bg-[#FFFDF8] p-4 space-y-3">
@@ -736,27 +863,82 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
           <table className="w-full text-left text-xs">
             <thead className="bg-[#FFF9EE] font-bold">
               <tr>
+                <th className="px-3 py-2 w-8">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all teams"
+                    checked={roster.length > 0 && selectedIds.length === roster.length}
+                    onChange={(e) => setSelectedIds(e.target.checked ? roster.map((r) => r.id) : [])}
+                  />
+                </th>
                 <th className="px-3 py-2">ID</th>
                 <th className="px-3 py-2">Team Name</th>
                 <th className="px-3 py-2">Login Email</th>
                 <th className="px-3 py-2">R1 Set</th>
                 <th className="px-3 py-2">Members</th>
+                <th className="px-3 py-2 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EFE7D6]">
               {roster.map((t) => (
                 <tr key={t.id}>
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${t.name}`}
+                      checked={selectedIds.includes(t.id)}
+                      onChange={(e) =>
+                        setSelectedIds((prev) =>
+                          e.target.checked ? [...prev, t.id] : prev.filter((x) => x !== t.id)
+                        )
+                      }
+                    />
+                  </td>
                   <td className="px-3 py-2 font-mono">{t.id}</td>
                   <td className="px-3 py-2 font-bold">{t.name}</td>
                   <td className="px-3 py-2">{t.email}</td>
                   <td className="px-3 py-2 font-mono">Set #{t.set}</td>
                   <td className="px-3 py-2 text-[#5A6E7E]">{(t.members || []).join(', ') || '—'}</td>
+                  <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditTeam({
+                          id: t.id,
+                          name: t.name,
+                          email: t.email,
+                          set: t.set,
+                          membersText: (t.members || []).join(', '),
+                        })
+                      }
+                      className="px-2 py-1 rounded border border-[#D7C9AA] text-[11px] font-bold cursor-pointer"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteConfirmIds([t.id])}
+                      className="px-2 py-1 rounded bg-[#FEECEC] text-[#B4232C] text-[11px] font-bold cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteConfirmIds && deleteConfirmIds.length > 0)}
+        title={`Delete ${deleteConfirmIds?.length || 0} Team(s)?`}
+        description="This removes the selected team(s) from the active roster and deletes their Firebase Auth account and active session lease. Historical event runs remain archived."
+        confirmLabel="Delete Team(s)"
+        variant="danger"
+        onCancel={() => setDeleteConfirmIds(null)}
+        onConfirm={confirmDeleteTeams}
+      />
     </div>
   );
 }
