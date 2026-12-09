@@ -384,3 +384,48 @@ export async function callManageVolunteer(params: {
     throw normalizeCallableError(err, 'Volunteer management');
   }
 }
+
+export async function callManageAccessCode(params: {
+  op: 'get' | 'set' | 'generate';
+  code?: string;
+  allowDuringRunning?: boolean;
+}): Promise<{
+  code: string;
+  updatedAt: number;
+  history: Array<{ action: string; code: string; at: number; by: string }>;
+}> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<
+      typeof params,
+      {
+        code: string;
+        updatedAt: number;
+        history: Array<{ action: string; code: string; at: number; by: string }>;
+      }
+    >(fns, 'manageAccessCode')(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err, 'Access code management');
+  }
+}
+
+export async function callTeamLogin(params: {
+  email: string;
+  accessCode: string;
+  runId?: string | null;
+  sessionNonce: string;
+}): Promise<{ ok: boolean; customToken: string; teamId: string; teamName: string; runId: string }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<
+      typeof params,
+      { ok: boolean; customToken: string; teamId: string; teamName: string; runId: string }
+    >(fns, 'teamLogin')(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err, 'Team sign-in');
+  }
+}

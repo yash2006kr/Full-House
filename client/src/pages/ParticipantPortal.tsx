@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signInWithCustomToken, signOut } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -22,6 +22,7 @@ import {
 import type { TeamWorkspace } from '../types';
 import {
   callCommand,
+  callTeamLogin,
   clearTeamSessionNonce,
   createTeamSessionNonce,
   FunctionCallError,
@@ -269,8 +270,9 @@ export function ParticipantPortal() {
     e.preventDefault();
     setLoginError(null);
     const cleanedEmail = leaderEmail.trim().toLowerCase();
-    if (!cleanedEmail || teamPassword.length < 6) {
-      setLoginError('Enter your registered Team Email and Team Password.');
+    const cleanedCode = teamPassword.trim().toUpperCase();
+    if (!cleanedEmail || !cleanedCode) {
+      setLoginError("Enter your registered team leader's email and the event access code.");
       return;
     }
     const auth = getFirebaseAuth();
@@ -292,27 +294,22 @@ export function ParticipantPortal() {
         setLoginError('No active competition run is prepared yet. Wait for the organizer to prepare the event.');
         return;
       }
-      await signInWithEmailAndPassword(auth, cleanedEmail, teamPassword);
       const sessionNonce = getTeamSessionNonce() || createTeamSessionNonce();
-      const res = await callCommand<{
-        team?: string;
-        teamName?: string;
-        runId?: string;
-        error?: string;
-      }>({
-        action: 'login',
+      const res = await callTeamLogin({
+        email: cleanedEmail,
+        accessCode: cleanedCode,
         runId: targetRunId,
         sessionNonce,
       });
 
-      if (res.error || !res.team || !res.runId) {
+      if (!res.customToken || !res.teamId || !res.runId) {
         clearTeamSessionNonce();
-        await signOut(auth).catch(() => {});
-        setLoginError(res.error || 'Unable to sign in');
+        setLoginError('Unable to verify team session.');
         return;
       }
 
-      const nextSess: StoredTeamSession = { runId: res.runId, teamId: res.team };
+      await signInWithCustomToken(auth, res.customToken);
+      const nextSess: StoredTeamSession = { runId: res.runId, teamId: res.teamId };
       writeStoredSession(nextSess);
       setSession(nextSess);
       setShowLoginModal(false);
@@ -635,7 +632,7 @@ export function ParticipantPortal() {
               <form onSubmit={handleTeamLogin} className="space-y-4">
                 <div className="space-y-1.5">
                   <label htmlFor="fh-leader-email" className="block text-xs font-bold text-[#17364C]">
-                    Team Account Email
+                    Team Leader&apos;s Email
                   </label>
                   <input
                     id="fh-leader-email"
@@ -644,28 +641,27 @@ export function ParticipantPortal() {
                     autoComplete="email"
                     value={leaderEmail}
                     onChange={(e) => setLeaderEmail(e.target.value)}
-                    placeholder="team01@dbit.fullhouse"
+                    placeholder="Enter your registered team leader's email"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label htmlFor="fh-team-password" className="block text-xs font-bold text-[#17364C]">
-                    Team Password
+                    Event Access Code
                   </label>
                   <input
                     id="fh-team-password"
-                    type="password"
-                    autoComplete="current-password"
-                    minLength={6}
+                    type="text"
+                    autoComplete="off"
                     required
                     value={teamPassword}
-                    onChange={(e) => setTeamPassword(e.target.value)}
-                    placeholder="Enter unique team password"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                    onChange={(e) => setTeamPassword(e.target.value.toUpperCase())}
+                    placeholder="Enter the event access code"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-base sm:text-sm tracking-widest uppercase text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                   />
                   <p className="text-[11px] text-[#5A6E7E]">
-                    Each team has an individual Firebase login. Only one active device session per team is allowed at a time.
+                    All teams use the same event access code. Enter your registered team leader&apos;s email and the access code to enter the competition.
                   </p>
                 </div>
 
@@ -674,7 +670,7 @@ export function ParticipantPortal() {
                   disabled={loginBusy}
                   className="w-full py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-extrabold uppercase tracking-wider cursor-pointer disabled:opacity-50 transition-colors"
                 >
-                  {loginBusy ? 'Signing In...' : 'Enter Competition Portal'}
+                  {loginBusy ? 'Signing In...' : 'ENTER COMPETITION PORTAL'}
                 </button>
               </form>
             </div>

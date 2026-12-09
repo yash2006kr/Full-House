@@ -7,7 +7,10 @@ import {
   BookOpen,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
+  Eye,
+  EyeOff,
   Flag,
   KeyRound,
   MapPin,
@@ -37,6 +40,7 @@ import {
   callCommand,
   callGetAdminBank,
   callInspectTeam,
+  callManageAccessCode,
   callSaveAdminBank,
   FunctionCallError,
 } from '../../lib/firebase';
@@ -87,7 +91,42 @@ export function OverviewControlsPanel({
   onOpenCheckpoints: () => void;
   onSync: () => void;
 }) {
+  const { pushToast } = useToast();
   const [confirmEndOpen, setConfirmEndOpen] = useState(false);
+  const [accessCode, setAccessCode] = useState('');
+  const [customCodeInput, setCustomCodeInput] = useState('');
+  const [showAccessCode, setShowAccessCode] = useState(false);
+  const [showCodeHistory, setShowCodeHistory] = useState(false);
+  const [codeHistory, setCodeHistory] = useState<Array<{ action: string; code: string; at: number; by: string }>>([]);
+  const [codeBusy, setCodeBusy] = useState(false);
+
+  useEffect(() => {
+    void callManageAccessCode({ op: 'get' })
+      .then((res) => {
+        setAccessCode(res.code);
+        setCodeHistory(res.history || []);
+      })
+      .catch(() => {});
+  }, []);
+
+  async function handleAccessCodeOp(op: 'set' | 'generate') {
+    setCodeBusy(true);
+    try {
+      const res = await callManageAccessCode({
+        op,
+        code: op === 'set' ? customCodeInput : undefined,
+      });
+      setAccessCode(res.code);
+      setCodeHistory(res.history || []);
+      if (op === 'set') setCustomCodeInput('');
+      pushToast('success', `Shared Event Access Code updated to ${res.code}`);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to update access code');
+    } finally {
+      setCodeBusy(false);
+    }
+  }
+
   const runElapsed = publicEvent ? computeRunElapsedMs(publicEvent, nowTick) : 0;
   const durationMs = 3 * 60 * 60 * 1000;
   const remainingMs = Math.max(0, durationMs - runElapsed);
@@ -229,6 +268,96 @@ export function OverviewControlsPanel({
 
   return (
     <div className="space-y-6">
+      {/* Shared Event Access Code Management */}
+      <div className="saas-card p-5 space-y-3 border-2 border-[#D9AE39]/45">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-extrabold uppercase tracking-wider text-[#8F6510] flex items-center gap-1.5">
+              <KeyRound className="w-4 h-4" /> Shared Event Access Code (All 30 Teams)
+            </div>
+            <p className="text-xs text-[#5A6E7E]">
+              Participants log in with their Team Leader&apos;s Email and this single shared code. Stored server-side only.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-3.5 py-2 rounded-xl bg-[#003A48] text-[#D9AE39] font-mono text-base font-extrabold tracking-[0.2em]">
+              {showAccessCode ? accessCode || '....' : '••••'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAccessCode((v) => !v)}
+              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1"
+            >
+              {showAccessCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              {showAccessCode ? 'Hide' : 'Show'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!accessCode) return;
+                void navigator.clipboard?.writeText(accessCode);
+                pushToast('success', 'Event Access Code copied');
+              }}
+              className="px-2.5 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer inline-flex items-center gap-1"
+            >
+              <Copy className="w-3.5 h-3.5" /> Copy
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <input
+            type="text"
+            value={customCodeInput}
+            onChange={(e) => setCustomCodeInput(e.target.value.toUpperCase())}
+            placeholder="Custom code (4–16 chars)"
+            disabled={codeBusy || publicEvent?.status === 'RUNNING'}
+            className="px-3 py-2 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] font-mono text-xs uppercase w-48 disabled:opacity-50"
+          />
+          <button
+            type="button"
+            disabled={codeBusy || !customCodeInput.trim() || publicEvent?.status === 'RUNNING'}
+            onClick={() => void handleAccessCodeOp('set')}
+            className="px-3.5 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer disabled:opacity-45"
+          >
+            Set Code
+          </button>
+          <button
+            type="button"
+            disabled={codeBusy || publicEvent?.status === 'RUNNING'}
+            onClick={() => void handleAccessCodeOp('generate')}
+            className="px-3.5 py-2 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-extrabold cursor-pointer disabled:opacity-45"
+          >
+            Generate New Code
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCodeHistory((v) => !v)}
+            className="px-3 py-2 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer"
+          >
+            Code History ({codeHistory.length})
+          </button>
+          {publicEvent?.status === 'RUNNING' && (
+            <span className="text-[11px] font-semibold text-[#B4232C]">
+              Locked while event is RUNNING
+            </span>
+          )}
+        </div>
+
+        {showCodeHistory && codeHistory.length > 0 && (
+          <div className="rounded-lg border border-[#EFE7D6] bg-[#FFFDF8] p-3 text-[11px] space-y-1 max-h-36 overflow-y-auto">
+            {codeHistory.map((h, i) => (
+              <div key={i} className="flex justify-between font-mono">
+                <span>
+                  {h.action}: <strong>{h.code}</strong>
+                </span>
+                <span className="text-[#5A6E7E]">{formatLocalTime(new Date(h.at).toISOString())}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Live Event Control & Authoritative Clock */}
       <div className="saas-card p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div className="space-y-1">
