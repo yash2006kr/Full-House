@@ -135,7 +135,7 @@ export function finishTask(team, run, task, now, poster) {
   if (team.completed.length === 10) {
     team.cp1At = now;
     team.cp1Elapsed = elapsed(run, now);
-    team.stage = 'CP1_WAIT';
+    team.stage = run.cp1 ? 'OPEN' : 'CP1_WAIT';
   }
   if (team.completed.length === 25) {
     const sealed = poster?.tiles?.find((t) => !t.task);
@@ -148,21 +148,28 @@ export function finishTask(team, run, task, now, poster) {
   }
 }
 
-export function ranking(teams, number, policy) {
+export function ranking(teams, number, policy, override = {}) {
   const field = number === 1 ? 'cp1Elapsed' : 'cp2Elapsed';
   const rows = teams
     .filter((t) => t.stage !== 'ELIMINATED')
     .sort((a, b) => (a[field] ?? Infinity) - (b[field] ?? Infinity) || a.id.localeCompare(b.id));
-  const rawElim = number === 1 ? policy.cp1ElimCount : policy.cp2ElimCount;
+  const rawElim =
+    Number.isInteger(override?.elimCount) && override.elimCount >= 0
+      ? override.elimCount
+      : number === 1
+        ? policy.cp1ElimCount
+        : policy.cp2ElimCount;
   const elimCount = Number.isInteger(rawElim) && rawElim >= 0 ? rawElim : 5;
+  const incompleteRule = ['hold', 'rank-last'].includes(override?.incomplete) ? override.incomplete : policy.incomplete;
+  const tieRule = ['hold', 'team-id'].includes(override?.tie) ? override.tie : policy.tie;
   const split = rows.length - elimCount;
   const pending = rows.some((t) => t[field] === null);
   const tie = split > 0 && split < rows.length && rows[split - 1][field] === rows[split][field];
   const blocked =
     split < 1 ||
-    (pending && policy.incomplete !== 'rank-last') ||
-    (tie && policy.tie !== 'team-id') ||
-    rows.slice(0, split).some((t) => t[field] === null);
+    (pending && incompleteRule !== 'rank-last') ||
+    (tie && tieRule !== 'team-id') ||
+    (!override?.allowPartialAdvance && rows.slice(0, split).some((t) => t[field] === null));
   return {
     rows: rows.map((t, i) => ({
       rank: i + 1,

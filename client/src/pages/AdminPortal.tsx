@@ -673,7 +673,7 @@ export function AdminPortal() {
                 initialTeamId={recoveryTeamId}
               />
             )}
-            {section === 'checkpoints' && <CheckpointsPanel event={publicEvent} />}
+            {section === 'checkpoints' && <CheckpointsPanel event={publicEvent} standings={standings} />}
             {section === 'tasks' && <TasksAndRiddlesPanel roster={roster} />}
             {section === 'poster' && <PosterManagerPanel activeVersion={posterVersion || publicEvent?.posterVersion} />}
             {section === 'stations' && (

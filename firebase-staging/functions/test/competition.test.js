@@ -267,6 +267,17 @@ test('unapproved tie and incomplete policy hold eliminations', () => {
   assert.equal(ranking(teams, 1, policy).blocked, true);
   teams[0].cp1Elapsed = null;
   assert.equal(ranking(teams, 1, policy).blocked, true);
+
+  // Small-team inline checkpoint override: 12 teams, 4 finished, eliminate bottom 8 pending -> unblocked!
+  const smallTeams = teams.slice(0, 12).map((t, i) => ({
+    ...t,
+    cp1Elapsed: i < 4 ? (i + 1) * 1000 : null,
+  }));
+  assert.equal(ranking(smallTeams, 1, policy).blocked, true);
+  const inlinePrev = ranking(smallTeams, 1, policy, { elimCount: 8, incomplete: 'rank-last', tie: 'team-id' });
+  assert.equal(inlinePrev.blocked, false);
+  assert.equal(inlinePrev.rows.filter((r) => r.qualified).length, 4);
+  assert.equal(inlinePrev.rows.filter((r) => !r.qualified).length, 8);
 });
 
 test('recovery applyState, snapshots, maxAttempts policy and end event lifecycle', async () => {

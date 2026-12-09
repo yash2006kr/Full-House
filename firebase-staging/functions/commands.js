@@ -911,9 +911,14 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     const n = input.number;
     need(n === 1 ? !run.cp1 : n === 2 && run.cp1 && !run.cp2 && run.cp2Started !== null, 'Checkpoint unavailable');
     const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
-    const preview = ranking(teams, n, run.policy);
+    const override = {};
+    if (Number.isInteger(input.elimCount) && input.elimCount >= 0) override.elimCount = input.elimCount;
+    if (['hold', 'rank-last'].includes(input.incomplete)) override.incomplete = input.incomplete;
+    if (['hold', 'team-id'].includes(input.tie)) override.tie = input.tie;
+    if (input.allowPartialAdvance === true) override.allowPartialAdvance = true;
+    const preview = ranking(teams, n, run.policy, override);
     const revision = digest(JSON.stringify(preview.rows));
-    if (action === 'preview') return { ...preview, revision };
+    if (action === 'preview') return { ...preview, totalActive: preview.rows.length, revision };
     need(input.revision === revision && !preview.blocked, 'Refresh preview or resolve incomplete teams / cutoff tie');
     for (const row of preview.rows) {
       const t = teams.find((x) => x.id === row.id);
@@ -924,7 +929,9 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         t.stage = 'ELIMINATED';
         t.eliminationReason = `Eliminated at Checkpoint ${n} cutoff.`;
       } else if (n === 1) {
-        t.stage = 'OPEN';
+        if (t.completed.length >= 10 || t.stage === 'CP1_WAIT') {
+          t.stage = 'OPEN';
+        }
       } else {
         t.stage = 'REVEAL';
         const allTileIds = poster.tiles.map((x) => x.id);
@@ -933,11 +940,15 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       }
       save(t);
     }
-    const nextRun = { ...run, ['cp' + n]: true };
-    tx.update(base, { ['cp' + n]: true });
+    const nextPolicy =
+      override.elimCount !== undefined
+        ? { ...run.policy, [n === 1 ? 'cp1ElimCount' : 'cp2ElimCount']: preview.elimCount }
+        : run.policy;
+    const nextRun = { ...run, ['cp' + n]: true, policy: nextPolicy };
+    tx.update(base, { ['cp' + n]: true, ...(override.elimCount !== undefined ? { policy: nextPolicy } : {}) });
     syncPublic(nextRun);
-    record(action, { number: n, rows: preview.rows });
-    return result({ ok: true });
+    record(action, { number: n, elimCount: preview.elimCount, rows: preview.rows });
+    return result({ ok: true, elimCount: preview.elimCount });
   }
 
   if (action === 'warning') {

@@ -34,6 +34,7 @@ import type {
   RosterTeamRow,
   ScanLogEntry,
   StaffProfile,
+  StandingEntry,
 } from '../../types';
 
 const TASK_CELL_CODES = [
@@ -42,27 +43,72 @@ const TASK_CELL_CODES = [
 ];
 
 /* ==================== CHECKPOINT 1 & 2 PANEL ==================== */
-export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }) {
+export function CheckpointsPanel({
+  event,
+  standings,
+}: {
+  event: PublicEventCurrent | null;
+  standings?: Map<string, StandingEntry>;
+}) {
   const { pushToast } = useToast();
   const [cp1Preview, setCp1Preview] = useState<{
     rows: Array<{ id: string; name: string; at: number | null; elapsed: number | null; count: number; qualified: boolean }>;
     blocked: boolean;
     pendingCount: number;
     tieDetected: boolean;
+    elimCount?: number;
+    totalActive?: number;
     revision: string;
   } | null>(null);
   const [cp2Preview, setCp2Preview] = useState<typeof cp1Preview>(null);
   const [confirmCp2Open, setConfirmCp2Open] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  async function loadPreview(num: 1 | 2) {
+  const nonElimTeams = standings ? Array.from(standings.values()).filter((s) => s.stage !== 'ELIMINATED') : [];
+  const cp1KnownTotal = cp1Preview?.totalActive ?? cp1Preview?.rows.length ?? nonElimTeams.length;
+  const cp2KnownTotal = cp2Preview?.totalActive ?? cp2Preview?.rows.length ?? nonElimTeams.length;
+
+  const [cp1ElimInput, setCp1ElimInput] = useState<number>(() => event?.policySummary?.cp1ElimCount ?? 5);
+  const [cp2ElimInput, setCp2ElimInput] = useState<number>(() => event?.policySummary?.cp2ElimCount ?? 5);
+  const [cp1ElimTouched, setCp1ElimTouched] = useState(false);
+  const [cp2ElimTouched, setCp2ElimTouched] = useState(false);
+  const [cp1RankPendingLast, setCp1RankPendingLast] = useState(true);
+  const [cp2RankPendingLast, setCp2RankPendingLast] = useState(true);
+  const [cp1AllowPartial, setCp1AllowPartial] = useState(false);
+  const [cp2AllowPartial, setCp2AllowPartial] = useState(false);
+
+  useEffect(() => {
+    if (!cp1ElimTouched && event?.policySummary?.cp1ElimCount !== undefined) {
+      const def = event.policySummary.cp1ElimCount;
+      setCp1ElimInput(cp1KnownTotal > 0 ? Math.min(def, Math.max(0, cp1KnownTotal - 1)) : def);
+    }
+  }, [event?.policySummary?.cp1ElimCount, cp1KnownTotal, cp1ElimTouched]);
+
+  useEffect(() => {
+    if (!cp2ElimTouched && event?.policySummary?.cp2ElimCount !== undefined) {
+      const def = event.policySummary.cp2ElimCount;
+      setCp2ElimInput(cp2KnownTotal > 0 ? Math.min(def, Math.max(0, cp2KnownTotal - 1)) : def);
+    }
+  }, [event?.policySummary?.cp2ElimCount, cp2KnownTotal, cp2ElimTouched]);
+
+  async function loadPreview(
+    num: 1 | 2,
+    overrideOpts?: { elimCount?: number; rankLast?: boolean; allowPartial?: boolean }
+  ) {
     if (!event?.runId) return;
+    const elim = overrideOpts?.elimCount ?? (num === 1 ? cp1ElimInput : cp2ElimInput);
+    const rankLast = overrideOpts?.rankLast ?? (num === 1 ? cp1RankPendingLast : cp2RankPendingLast);
+    const allowPartial = overrideOpts?.allowPartial ?? (num === 1 ? cp1AllowPartial : cp2AllowPartial);
     setBusy(true);
     try {
       const res = await callCommand<NonNullable<typeof cp1Preview>>({
         action: 'preview',
         runId: event.runId,
         number: num,
+        elimCount: Math.max(0, Math.floor(Number(elim) || 0)),
+        incomplete: rankLast ? 'rank-last' : 'hold',
+        tie: 'team-id',
+        allowPartialAdvance: allowPartial,
       });
       if (num === 1) setCp1Preview(res);
       else setCp2Preview(res);
@@ -74,11 +120,15 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
   }
 
   async function confirmCheckpoint(num: 1 | 2) {
-    const rev = num === 1 ? cp1Preview?.revision : cp2Preview?.revision;
+    const prev = num === 1 ? cp1Preview : cp2Preview;
+    const rev = prev?.revision;
     if (!event?.runId || !rev) {
       pushToast('error', `Run Preview Checkpoint ${num} first.`);
       return;
     }
+    const elim = num === 1 ? cp1ElimInput : cp2ElimInput;
+    const rankLast = num === 1 ? cp1RankPendingLast : cp2RankPendingLast;
+    const allowPartial = num === 1 ? cp1AllowPartial : cp2AllowPartial;
     setBusy(true);
     try {
       await callCommand({
@@ -86,8 +136,12 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
         runId: event.runId,
         number: num,
         revision: rev,
+        elimCount: Math.max(0, Math.floor(Number(elim) || 0)),
+        incomplete: rankLast ? 'rank-last' : 'hold',
+        tie: 'team-id',
+        allowPartialAdvance: allowPartial,
       });
-      pushToast('success', `Checkpoint ${num} finalized atomically!`);
+      pushToast('success', `Checkpoint ${num} finalized cleanly!`);
       if (num === 1) setCp1Preview(null);
       else setCp2Preview(null);
     } catch (err) {
@@ -110,6 +164,10 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
     }
   }
 
+  const cp1ElimActiveCount = cp1Preview ? cp1Preview.rows.filter((r) => !r.qualified).length : cp1ElimInput;
+  const cp2ElimActiveCount = cp2Preview ? cp2Preview.rows.filter((r) => !r.qualified).length : cp2ElimInput;
+  const cp2QualActiveCount = cp2Preview ? cp2Preview.rows.filter((r) => r.qualified).length : Math.max(0, cp2KnownTotal - cp2ElimInput);
+
   return (
     <div className="space-y-6">
       {/* Checkpoint 1 */}
@@ -120,7 +178,7 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
               <Flag className="w-4 h-4 text-[#D9AE39]" /> Checkpoint 1 — Top Qualifiers after T10
             </h3>
             <p className="text-xs text-[#5A6E7E]">
-              Ranks teams by elapsed server time from Start Event until T10 completion. Bottom {event?.policySummary?.cp1ElimCount ?? 5} are eliminated.
+              Ranks {cp1KnownTotal} active team(s) by elapsed time from Start Event until T10 completion. Bottom {cp1ElimActiveCount} will be eliminated.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -139,11 +197,90 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
                 onClick={() => void confirmCheckpoint(1)}
                 className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold cursor-pointer disabled:opacity-45"
               >
-                Confirm &amp; Finalize CP1
+                Confirm &amp; Finalize CP1 (Eliminate Bottom {cp1ElimActiveCount})
               </button>
             )}
           </div>
         </div>
+
+        {!event?.cp1 && (
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3.5 flex flex-wrap items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-2 font-bold text-[#17364C]">
+              <span>Eliminate Bottom</span>
+              <input
+                type="number"
+                min={0}
+                max={Math.max(0, cp1KnownTotal - 1)}
+                value={cp1ElimInput}
+                onChange={(e) => {
+                  const val = Math.max(0, Math.min(Math.max(0, cp1KnownTotal - 1), Number(e.target.value) || 0));
+                  setCp1ElimTouched(true);
+                  setCp1ElimInput(val);
+                  if (cp1Preview) void loadPreview(1, { elimCount: val });
+                }}
+                className="w-20 px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs font-extrabold text-[#004B59]"
+              />
+              <span className="text-[#5A6E7E] font-normal">of {cp1KnownTotal} team(s)</span>
+            </label>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setCp1ElimTouched(true);
+                  setCp1ElimInput(0);
+                  void loadPreview(1, { elimCount: 0 });
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-[11px] font-bold cursor-pointer"
+              >
+                0 (Advance All)
+              </button>
+              {cp1Preview && cp1Preview.pendingCount > 0 && cp1Preview.pendingCount < cp1KnownTotal && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const val = cp1Preview.pendingCount;
+                    setCp1ElimTouched(true);
+                    setCp1ElimInput(val);
+                    setCp1RankPendingLast(true);
+                    void loadPreview(1, { elimCount: val, rankLast: true });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-[11px] font-bold cursor-pointer"
+                >
+                  Eliminate All {cp1Preview.pendingCount} Pending
+                </button>
+              )}
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#17364C] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cp1RankPendingLast}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setCp1RankPendingLast(next);
+                  if (cp1Preview) void loadPreview(1, { rankLast: next });
+                }}
+              />
+              Rank pending last
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#8F6510] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cp1AllowPartial}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setCp1AllowPartial(next);
+                  if (cp1Preview) void loadPreview(1, { allowPartial: next });
+                }}
+              />
+              Allow advancing incomplete teams
+            </label>
+          </div>
+        )}
 
         {event?.cp1 && (
           <div className="p-3 rounded-lg bg-[#E8F5EF] border border-[#2E6F5E]/35 text-xs font-bold text-[#1D5B4B]">
@@ -155,7 +292,9 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
           <div className="space-y-2">
             {cp1Preview.blocked && (
               <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
-                Finalization blocked by policy: {cp1Preview.pendingCount} team(s) still pending{cp1Preview.tieDetected ? ' or cutoff tie detected' : ''}. Update cutoff policy in Settings or wait for teams to finish.
+                {cp1ElimInput >= cp1Preview.rows.length
+                  ? `Cannot eliminate ${cp1ElimInput} of ${cp1Preview.rows.length} teams — lower the Eliminate Bottom count above.`
+                  : `Finalization blocked: ${cp1Preview.pendingCount} team(s) still pending${cp1Preview.tieDetected ? ' or cutoff tie detected' : ''}. Increase "Eliminate Bottom" to eliminate pending teams or enable "Allow advancing incomplete teams" above.`}
               </div>
             )}
             <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
@@ -198,7 +337,7 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
               <Flag className="w-4 h-4 text-[#2E6F5E]" /> Checkpoint 2 — Explicit Start &amp; Per-Team Stop Timer
             </h3>
             <p className="text-xs text-[#5A6E7E]">
-              Host explicitly starts Checkpoint 2. When each team finishes 25/25, only that team&apos;s CP2 timer stops. Bottom {event?.policySummary?.cp2ElimCount ?? 5} are eliminated before Round 3 Reveal.
+              Host explicitly starts Checkpoint 2. When each team finishes 25/25, only that team&apos;s CP2 timer stops. Bottom {cp2ElimActiveCount} of {cp2KnownTotal} will be eliminated before Round 3 Reveal.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -227,24 +366,103 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
                 onClick={() => setConfirmCp2Open(true)}
                 className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold cursor-pointer disabled:opacity-45"
               >
-                CONFIRM CHECKPOINT 2 &amp; ELIMINATE BOTTOM 5
+                CONFIRM CHECKPOINT 2 &amp; ELIMINATE BOTTOM {cp2ElimActiveCount}
               </button>
             )}
           </div>
         </div>
 
         <div className="text-xs font-semibold text-[#4E6272]">
-          Status: <strong>{event?.cp2 ? 'FINALIZED (Round 3 Open — Top 20 Qualified)' : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
+          Status: <strong>{event?.cp2 ? `FINALIZED (Round 3 Open)` : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
         </div>
+
+        {!event?.cp2 && event?.cp1 && event?.cp2Started !== null && (
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3.5 flex flex-wrap items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-2 font-bold text-[#17364C]">
+              <span>Eliminate Bottom</span>
+              <input
+                type="number"
+                min={0}
+                max={Math.max(0, cp2KnownTotal - 1)}
+                value={cp2ElimInput}
+                onChange={(e) => {
+                  const val = Math.max(0, Math.min(Math.max(0, cp2KnownTotal - 1), Number(e.target.value) || 0));
+                  setCp2ElimTouched(true);
+                  setCp2ElimInput(val);
+                  if (cp2Preview) void loadPreview(2, { elimCount: val });
+                }}
+                className="w-20 px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs font-extrabold text-[#004B59]"
+              />
+              <span className="text-[#5A6E7E] font-normal">of {cp2KnownTotal} team(s)</span>
+            </label>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setCp2ElimTouched(true);
+                  setCp2ElimInput(0);
+                  void loadPreview(2, { elimCount: 0 });
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-[11px] font-bold cursor-pointer"
+              >
+                0 (Advance All)
+              </button>
+              {cp2Preview && cp2Preview.pendingCount > 0 && cp2Preview.pendingCount < cp2KnownTotal && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const val = cp2Preview.pendingCount;
+                    setCp2ElimTouched(true);
+                    setCp2ElimInput(val);
+                    setCp2RankPendingLast(true);
+                    void loadPreview(2, { elimCount: val, rankLast: true });
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-[11px] font-bold cursor-pointer"
+                >
+                  Eliminate All {cp2Preview.pendingCount} Pending
+                </button>
+              )}
+            </div>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#17364C] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cp2RankPendingLast}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setCp2RankPendingLast(next);
+                  if (cp2Preview) void loadPreview(2, { rankLast: next });
+                }}
+              />
+              Rank pending last
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#8F6510] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cp2AllowPartial}
+                onChange={(e) => {
+                  const next = e.target.checked;
+                  setCp2AllowPartial(next);
+                  if (cp2Preview) void loadPreview(2, { allowPartial: next });
+                }}
+              />
+              Allow advancing incomplete teams
+            </label>
+          </div>
+        )}
 
         {cp2Preview && (
           <div className="space-y-2">
             <div className="flex flex-wrap gap-3 text-xs font-bold text-[#17364C]">
               <span className="px-2.5 py-1 rounded-full bg-[#E8F5EF] text-[#1D5B4B]">
-                Qualifying (Top {cp2Preview.rows.filter((r) => r.qualified).length})
+                Qualifying (Top {cp2QualActiveCount})
               </span>
               <span className="px-2.5 py-1 rounded-full bg-[#FEECEC] text-[#B4232C]">
-                Eliminated (Bottom {cp2Preview.rows.filter((r) => !r.qualified).length})
+                Eliminated (Bottom {cp2ElimActiveCount})
               </span>
               <span className="px-2.5 py-1 rounded-full bg-[#FFF9EE] text-[#8F6510]">
                 Pending: {cp2Preview.pendingCount}
@@ -252,7 +470,9 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
             </div>
             {cp2Preview.blocked && (
               <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
-                Finalization blocked by policy: {cp2Preview.pendingCount} team(s) still working on 25/25{cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}.
+                {cp2ElimInput >= cp2Preview.rows.length
+                  ? `Cannot eliminate ${cp2ElimInput} of ${cp2Preview.rows.length} teams — lower the Eliminate Bottom count above.`
+                  : `Finalization blocked: ${cp2Preview.pendingCount} team(s) still working on 25/25${cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}. Increase "Eliminate Bottom" to eliminate pending teams or enable "Allow advancing incomplete teams" above.`}
               </div>
             )}
             <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
@@ -291,8 +511,8 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
 
       <ConfirmDialog
         open={confirmCp2Open}
-        title="Confirm Checkpoint 2 & Eliminate Bottom 5?"
-        description="This will freeze Checkpoint 2, qualify the top 20 teams for Round 3, eliminate the bottom 5 teams, and update all participant portals in real time."
+        title={`Confirm Checkpoint 2 & Eliminate Bottom ${cp2ElimActiveCount}?`}
+        description={`This will freeze Checkpoint 2, qualify the top ${cp2QualActiveCount} team(s) for Round 3, eliminate the bottom ${cp2ElimActiveCount} team(s), and update all participant portals in real time.`}
         confirmLabel="Confirm Checkpoint 2"
         variant="danger"
         onCancel={() => setConfirmCp2Open(false)}
