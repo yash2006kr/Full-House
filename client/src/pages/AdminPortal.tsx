@@ -250,7 +250,7 @@ export function AdminPortal() {
     }
   }
 
-  async function runEventAction(action: 'start' | 'pause' | 'resume' | 'rebalanceSets') {
+  async function runEventAction(action: 'start' | 'pause' | 'resume' | 'end' | 'rebalanceSets') {
     if (!publicEvent?.runId) return;
     setBusyAction(true);
     try {
@@ -561,6 +561,10 @@ export function AdminPortal() {
                 roster={roster}
                 standings={standings}
                 leases={leases}
+                staffList={staffList}
+                policy={policy}
+                auditLogs={auditLogs}
+                scans={scans}
                 posterVersion={posterVersion || publicEvent?.posterVersion || null}
                 nowTick={nowTick}
                 busyAction={busyAction}
@@ -568,7 +572,9 @@ export function AdminPortal() {
                 onStart={() => void runEventAction('start')}
                 onPause={() => void runEventAction('pause')}
                 onResume={() => void runEventAction('resume')}
+                onEnd={() => void runEventAction('end')}
                 onRebalanceSets={() => void runEventAction('rebalanceSets')}
+                onOpenCheckpoints={() => setSection('checkpoints')}
                 onSync={() => pushToast('success', 'Firestore realtime listeners are synchronized.')}
               />
             )}

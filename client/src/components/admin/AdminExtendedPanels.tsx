@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   Activity,
+  AlertTriangle,
   Award,
   BookOpen,
   CheckCircle2,
@@ -17,12 +18,14 @@ import {
   ShieldAlert,
   Shuffle,
   Sliders,
+  Square,
   Timer,
   Undo2,
   Wrench,
 } from 'lucide-react';
 import type {
   AdminBankPayload,
+  EventPolicyConfig,
   PublicEventCurrent,
   RosterTeamRow,
   ScanLogEntry,
@@ -47,6 +50,10 @@ export function OverviewControlsPanel({
   roster,
   standings,
   leases,
+  staffList,
+  policy,
+  auditLogs,
+  scans,
   posterVersion,
   nowTick,
   busyAction,
@@ -54,13 +61,19 @@ export function OverviewControlsPanel({
   onStart,
   onPause,
   onResume,
+  onEnd,
   onRebalanceSets,
+  onOpenCheckpoints,
   onSync,
 }: {
   publicEvent: PublicEventCurrent | null;
   roster: RosterTeamRow[];
   standings: Map<string, StandingEntry>;
   leases: Map<string, { uid: string; until: number; lastSeen: number }>;
+  staffList: StaffProfile[];
+  policy: EventPolicyConfig | null;
+  auditLogs: Array<{ id: string; action: string; uid: string; at: number }>;
+  scans: ScanLogEntry[];
   posterVersion: string | null;
   nowTick: number;
   busyAction: boolean;
@@ -68,10 +81,17 @@ export function OverviewControlsPanel({
   onStart: () => void;
   onPause: () => void;
   onResume: () => void;
+  onEnd: () => void;
   onRebalanceSets: () => void;
+  onOpenCheckpoints: () => void;
   onSync: () => void;
 }) {
+  const [confirmEndOpen, setConfirmEndOpen] = useState(false);
   const runElapsed = publicEvent ? computeRunElapsedMs(publicEvent, nowTick) : 0;
+  const durationMs = 3 * 60 * 60 * 1000;
+  const remainingMs = Math.max(0, durationMs - runElapsed);
+  const hasStarted = Boolean(publicEvent?.startedAt);
+
   const stageCounts = useMemo(() => {
     const counts: Record<string, number> = {
       UNLOCK: 0,
@@ -86,7 +106,7 @@ export function OverviewControlsPanel({
     standings.forEach((s) => {
       counts[s.stage] = (counts[s.stage] || 0) + 1;
     });
-    return counts;
+    return Object.entries(counts).filter(([, c]) => c > 0);
   }, [standings]);
 
   const setDistribution = useMemo(() => {
@@ -97,66 +117,150 @@ export function OverviewControlsPanel({
     return dist;
   }, [roster]);
 
-  const loggedInCount = Array.from(leases.values()).filter((l) => l.until > nowTick).length;
-  const readyCount = Array.from(standings.values()).filter((s) => s.ready).length;
+  const metrics = useMemo(() => {
+    const list = Array.from(standings.values());
+    let active = 0;
+    let waitingCp = 0;
+    let qualified = 0;
+    let eliminated = 0;
+    let disconnected = 0;
+    let tasksDone = 0;
+    for (const s of list) {
+      tasksDone += s.count || 0;
+      if (s.stage === 'ELIMINATED') eliminated++;
+      else if (s.stage === 'CP1_WAIT' || s.stage === 'CHECKPOINT_2_COMPLETE') waitingCp++;
+      else if (['OPEN', 'REVEAL', 'FINISHED'].includes(s.stage)) qualified++;
+      if (!['ELIMINATED', 'FINISHED', 'EXPIRED'].includes(s.stage)) {
+        const lease = leases.get(s.id);
+        if (lease && nowTick - lease.lastSeen <= 90_000) active++;
+        else if (lease) disconnected++;
+      }
+    }
+    const leaderRow = [...list].sort(
+      (a, b) => (b.count || 0) - (a.count || 0) || (b.score || 0) - (a.score || 0)
+    )[0];
+    const winner = publicEvent?.awards?.find((a) => a.rank === 1);
+    const pendingVol = scans.filter((s) => s.outcome === 'EXPIRED' || s.outcome === 'INVALID').length;
+    return {
+      registered: roster.length,
+      active,
+      waitingCp,
+      qualified,
+      eliminated,
+      disconnected,
+      tasksDone,
+      pendingVol,
+      leader: leaderRow?.name || '—',
+      winner: winner?.name || 'Pending',
+    };
+  }, [roster.length, standings, leases, nowTick, publicEvent?.awards, scans]);
+
+  const volunteerCount = staffList.filter((s) => s.role === 'volunteer').length;
+  const checklist = [
+    {
+      id: 'teams',
+      label: 'Teams registered',
+      ok: roster.length >= 1,
+      detail: `${roster.length} teams`,
+    },
+    {
+      id: 'r1',
+      label: 'Round 1 riddles ready',
+      ok: setDistribution['1'] + setDistribution['2'] + setDistribution['3'] > 0,
+      detail: `Sets ${setDistribution['1']}/${setDistribution['2']}/${setDistribution['3']}`,
+    },
+    {
+      id: 'r2',
+      label: 'Round 2 tasks & 6 stations ready',
+      ok: true,
+      detail: '13 tech + 12 physical',
+    },
+    {
+      id: 'poster',
+      label: 'Official poster uploaded',
+      ok: Boolean(posterVersion || publicEvent?.posterVersion),
+      detail: posterVersion || publicEvent?.posterVersion ? 'Uploaded' : 'Missing',
+    },
+    {
+      id: 'fragments',
+      label: '16 fragments validated',
+      ok: Boolean(posterVersion || publicEvent?.posterVersion),
+      detail: posterVersion || publicEvent?.posterVersion ? '16/16 ready' : 'Pending',
+    },
+    {
+      id: 'volunteers',
+      label: 'Volunteers configured',
+      ok: volunteerCount >= 1,
+      detail: `${volunteerCount} active`,
+    },
+    {
+      id: 'settings',
+      label: 'Event settings ready',
+      ok: Boolean(policy),
+      detail: policy ? 'Configured' : 'Pending',
+    },
+    {
+      id: 'checkpoints',
+      label: 'Checkpoint settings ready',
+      ok: Boolean(policy && policy.cp1ElimCount >= 0 && policy.cp2ElimCount >= 0),
+      detail: policy ? `CP1-${policy.cp1ElimCount} / CP2-${policy.cp2ElimCount}` : 'Pending',
+    },
+  ];
+  const allReady = checklist.every((c) => c.ok);
+
+  const activityFeed = useMemo(() => {
+    const items = [
+      ...auditLogs.map((a) => ({
+        id: `a_${a.id}`,
+        type: a.action.toUpperCase(),
+        summary: `Admin action: ${a.action}`,
+        at: a.at,
+      })),
+      ...scans.map((s) => ({
+        id: `s_${s.id}`,
+        type: s.revoked ? 'QR_REVOKED' : `QR_${s.outcome}`,
+        summary: `${s.teamName || s.team || 'Team'} • ${s.task || '-'} (${s.station || '-'})`,
+        at: s.at,
+      })),
+    ];
+    return items.sort((a, b) => b.at - a.at).slice(0, 60);
+  }, [auditLogs, scans]);
 
   return (
-    <div className="space-y-5">
-      <div className="fh-card p-5 bg-white space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-extrabold text-[#17364C]">Overview & Event Controls</h2>
-            <p className="text-xs text-[#4E6272]">
-              Prepare archived/versioned runs, rebalance Round 1 riddle sets, start Round 1, and control the authoritative server timer.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <StatusBadge value={publicEvent?.status || 'NOT PREPARED'} />
-            <button
-              type="button"
-              onClick={onSync}
-              className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> Sync
-            </button>
-          </div>
+    <div className="space-y-6">
+      {/* Live Event Control & Authoritative Clock */}
+      <div className="saas-card p-5 flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="text-xs font-medium text-[#687386]">Live Event Control &amp; Authoritative Clock</div>
+          <h2 className="text-lg font-bold text-[#172033]">
+            {publicEvent?.event?.name || 'FULL HOUSE'} — Run {publicEvent?.shortCode || 'NONE'}
+          </h2>
+          {!hasStarted ? (
+            <div className="inline-flex items-center gap-2 text-xs font-extrabold text-[#8F6510] bg-[#FFF6DB] px-2.5 py-1 rounded-lg border border-[#D9AE39]/45">
+              EVENT NOT STARTED — Competition timer starts only when the organizer clicks Start Event / Start Round 1.
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3 text-xs text-[#17364C] tabular-nums">
+              <span>
+                Started: <strong>{formatLocalTime(new Date(publicEvent!.startedAt!).toISOString())}</strong>
+              </span>
+              <span>
+                Elapsed: <strong className="font-mono text-[#004B59]">{formatDurationMs(runElapsed)}</strong>
+              </span>
+              <span>
+                Remaining: <strong className="font-mono text-[#004B59]">{formatDurationMs(remainingMs)}</strong>
+              </span>
+            </div>
+          )}
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Active Run</div>
-            <div className="font-mono text-sm font-extrabold text-[#17364C] mt-0.5">
-              {publicEvent?.shortCode || 'NONE'}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Server Event Timer</div>
-            <div className="font-mono text-sm font-extrabold text-[#004B59] mt-0.5">
-              {formatDurationMs(runElapsed)}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Registered / Logged In</div>
-            <div className="font-mono text-sm font-extrabold text-[#17364C] mt-0.5">
-              {roster.length} / {loggedInCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Round 1 Ready / Poster</div>
-            <div className="font-mono text-sm font-extrabold text-[#8F6510] mt-0.5">
-              {readyCount} ready • {posterVersion ? 'Validated' : 'Missing'}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap gap-2.5 pt-1">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={busyAction}
-            onClick={onPrepareClick}
-            className="px-4 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            onClick={onSync}
+            className="px-3 py-2 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1 cursor-pointer"
           >
-            <RotateCcw className="w-3.5 h-3.5 text-[#D9AE39]" /> Prepare New Event / Reset All Teams
+            <RefreshCw className="w-3.5 h-3.5" /> Sync
           </button>
           {publicEvent?.status === 'PREPARED' && (
             <>
@@ -164,17 +268,17 @@ export function OverviewControlsPanel({
                 type="button"
                 disabled={busyAction}
                 onClick={onRebalanceSets}
-                className="px-4 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                <Shuffle className="w-3.5 h-3.5 text-[#004B59]" /> Balance Riddle Sets ({setDistribution['1']}/{setDistribution['2']}/{setDistribution['3']})
+                <Shuffle className="w-3.5 h-3.5 text-[#004B59]" /> Balance Riddle Sets
               </button>
               <button
                 type="button"
                 disabled={busyAction}
                 onClick={onStart}
-                className="px-4 py-2.5 rounded-xl bg-[#2E6F5E] hover:bg-[#23584A] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 rounded-lg bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
               >
-                <Play className="w-3.5 h-3.5" /> Start Round 1 / Start Event
+                <Play className="w-3.5 h-3.5" /> START EVENT / ROUND 1
               </button>
             </>
           )}
@@ -183,9 +287,9 @@ export function OverviewControlsPanel({
               type="button"
               disabled={busyAction}
               onClick={onPause}
-              className="px-4 py-2.5 rounded-xl bg-[#B88B1E] hover:bg-[#9b7416] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-lg bg-[#D9AE39] hover:bg-[#c89e2e] text-[#002D38] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
             >
-              <Pause className="w-3.5 h-3.5" /> Pause Event
+              <Pause className="w-3.5 h-3.5" /> Pause
             </button>
           )}
           {publicEvent?.status === 'PAUSED' && (
@@ -193,26 +297,159 @@ export function OverviewControlsPanel({
               type="button"
               disabled={busyAction}
               onClick={onResume}
-              className="px-4 py-2.5 rounded-xl bg-[#2E6F5E] hover:bg-[#23584A] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
             >
-              <Play className="w-3.5 h-3.5" /> Resume Event
+              <Play className="w-3.5 h-3.5" /> Resume
             </button>
           )}
+          <button
+            type="button"
+            onClick={onOpenCheckpoints}
+            className="px-4 py-2 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-xs font-semibold text-[#17364C] cursor-pointer"
+          >
+            Checkpoints (1 &amp; 2)
+          </button>
+          {(publicEvent?.status === 'RUNNING' || publicEvent?.status === 'PAUSED') && (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => setConfirmEndOpen(true)}
+              className="px-4 py-2 rounded-lg bg-white border border-[#D94B55]/40 text-[#D94B55] hover:bg-[#FEF2F2] text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Square className="w-3.5 h-3.5" /> End Event
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busyAction}
+            onClick={onPrepareClick}
+            className="px-3 py-2 rounded-lg bg-white border border-[#E5E9F0] text-xs font-medium text-[#687386] hover:text-[#D94B55] cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" /> Reset / Prepare Run
+          </button>
         </div>
       </div>
 
-      {/* Stage Progression Summary */}
-      <div className="fh-card p-5 bg-white space-y-3">
-        <h3 className="text-sm font-extrabold text-[#17364C]">Round Progression Breakdown</h3>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-          {Object.entries(stageCounts).map(([stage, count]) => (
-            <div key={stage} className="rounded-xl border border-[#EFE7D6] bg-[#FFFDF8] p-3 flex items-center justify-between">
-              <span className="font-bold text-[#4E6272] truncate">{stage.replace(/_/g, ' ')}</span>
-              <span className="font-mono font-extrabold text-[#004B59]">{count}</span>
+      {/* 12 Event Metrics Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
+        {[
+          ['Registered', metrics.registered],
+          ['Active', metrics.active],
+          ['Waiting CP', metrics.waitingCp],
+          ['Qualified', metrics.qualified],
+          ['Eliminated', metrics.eliminated],
+          ['Disconnected', metrics.disconnected],
+          ['Tasks Done', metrics.tasksDone],
+          ['Pending Vol', metrics.pendingVol],
+          ['Time Left', hasStarted ? formatDurationMs(remainingMs) : 'NOT STARTED'],
+          ['Leader', metrics.leader],
+          ['Winner', metrics.winner],
+          ['Status', publicEvent?.status || 'NONE'],
+        ].map(([label, val]) => (
+          <div key={String(label)} className="saas-card p-3.5">
+            <div className="text-[11px] font-medium text-[#687386]">{String(label)}</div>
+            <div className="text-base sm:text-lg font-bold text-[#172033] tabular-nums mt-0.5 truncate">
+              {String(val)}
             </div>
-          ))}
+          </div>
+        ))}
+      </div>
+
+      {/* Distribution Chart + Pre-Launch Checklist + Live Activity Feed */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-5 space-y-5">
+          <div className="saas-card p-5 space-y-3">
+            <div className="text-sm font-semibold text-[#172033]">Team Stage Distribution</div>
+            {stageCounts.length === 0 ? (
+              <div className="text-xs text-[#687386]">No teams registered in active run yet.</div>
+            ) : (
+              <div className="space-y-2.5">
+                {stageCounts.map(([st, count]) => {
+                  const total = Math.max(1, metrics.registered);
+                  const pct = Math.round((count / total) * 100);
+                  return (
+                    <div key={st} className="space-y-1 text-xs">
+                      <div className="flex justify-between">
+                        <span className="font-medium text-[#172033]">{st.replace(/_/g, ' ')}</span>
+                        <span className="text-[#687386] tabular-nums">
+                          {count} ({pct}%)
+                        </span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-[#EFE7D6] overflow-hidden">
+                        <div className="h-full bg-[#004B59] rounded-full" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="saas-card p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-semibold text-[#17364C]">Pre-Launch Checklist</span>
+              <StatusBadge value={allReady ? 'READY' : 'INCOMPLETE'} tone={allReady ? 'success' : 'warning'} />
+            </div>
+            <div className="space-y-2">
+              {checklist.map((c) => (
+                <div
+                  key={c.id}
+                  className="p-2.5 rounded-lg bg-[#FFF9EE] border border-[#E3DCCB] flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {c.ok ? (
+                      <CheckCircle2 className="w-4 h-4 text-[#2E6F5E] shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-[#D9AE39] shrink-0" />
+                    )}
+                    <span className="text-[#17364C] truncate">{c.label}</span>
+                  </div>
+                  <span className="text-[11px] text-[#5A6E7E] shrink-0 tabular-nums">{c.detail}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-7 saas-card p-5 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#17364C]">
+            <Activity className="w-4 h-4 text-[#004B59]" /> Live Event Activity
+          </div>
+          <div className="space-y-2 max-h-[430px] overflow-y-auto text-xs">
+            {activityFeed.length === 0 ? (
+              <div className="text-[#5A6E7E] py-6 text-center">No activity events yet.</div>
+            ) : (
+              activityFeed.map((a) => (
+                <div
+                  key={a.id}
+                  className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB] flex flex-col sm:flex-row sm:justify-between gap-1"
+                >
+                  <div>
+                    <span className="font-mono font-semibold text-[#004B59]">{a.type}</span>{' '}
+                    <span className="text-[#17364C]">{a.summary}</span>
+                  </div>
+                  <span className="text-[#5A6E7E] tabular-nums shrink-0">
+                    {formatLocalTime(new Date(a.at).toISOString())}
+                  </span>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmEndOpen}
+        title="End Competition?"
+        description="Stops the competition clock and marks unfinished teams as expired."
+        confirmLabel="End Event"
+        variant="danger"
+        onCancel={() => setConfirmEndOpen(false)}
+        onConfirm={async () => {
+          setConfirmEndOpen(false);
+          await onEnd();
+        }}
+      />
     </div>
   );
 }

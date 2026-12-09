@@ -76,6 +76,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     'start',
     'pause',
     'resume',
+    'end',
     'revoke',
     'startCP2',
     'preview',
@@ -387,6 +388,23 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     syncPublic(nextRun);
     record(action);
     return result({ ok: true });
+  }
+
+  if (action === 'end') {
+    need(run.status === 'RUNNING' || run.status === 'PAUSED', 'Event must be running or paused to end');
+    const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
+    for (const t of teams) {
+      if (!t) continue;
+      if (t.stage !== 'ELIMINATED' && t.stage !== 'FINISHED') {
+        t.stage = 'EXPIRED';
+        save(t);
+      }
+    }
+    const nextRun = { ...run, status: 'COMPLETED', endedAt: now };
+    tx.update(base, { status: 'COMPLETED', endedAt: now });
+    syncPublic(nextRun);
+    record('end', { reason: String(input.reason || 'Admin ended event') });
+    return result({ ok: true, status: 'COMPLETED' });
   }
 
   if (action === 'adjustScore') {
