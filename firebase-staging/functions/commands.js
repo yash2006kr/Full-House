@@ -895,9 +895,8 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     return result({ ok: true, stage: target.stage });
   }
 
-  need(run.status === 'RUNNING' || (run.status === 'COMPLETED' && action === 'submit'), 'Event is not running');
-
   if (action === 'startCP2') {
+    need(['RUNNING', 'PAUSED'].includes(run.status), 'Event must be running or paused');
     need(run.cp1 && !run.cp2 && run.cp2Started === null, 'Checkpoint 2 unavailable');
     const cp2Started = elapsed(run, now);
     const nextRun = { ...run, cp2Started, cp2StartedAt: now };
@@ -908,6 +907,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
   }
 
   if (action === 'preview' || action === 'confirm') {
+    need(['RUNNING', 'PAUSED'].includes(run.status), 'Start the event first before running checkpoints');
     const n = input.number;
     need(n === 1 ? !run.cp1 : n === 2 && run.cp1 && !run.cp2 && run.cp2Started !== null, 'Checkpoint unavailable');
     const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
@@ -950,6 +950,8 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     record(action, { number: n, elimCount: preview.elimCount, rows: preview.rows });
     return result({ ok: true, elimCount: preview.elimCount });
   }
+
+  need(run.status === 'RUNNING' || (run.status === 'COMPLETED' && action === 'submit'), 'Event is not running');
 
   if (action === 'warning') {
     need(team.stage !== 'ELIMINATED' && team.stage !== 'FINISHED', 'Team inactive');

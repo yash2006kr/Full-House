@@ -323,6 +323,9 @@ test('recovery applyState, snapshots, maxAttempts policy and end event lifecycle
   assert.equal(h.team(0).stage, 'UNLOCK');
 
   // End event marks non-finished/non-eliminated teams EXPIRED and sets status COMPLETED
+  await h.call('host', 'pause');
+  const cp1PrevWhilePaused = await h.call('host', 'preview', { number: 1, elimCount: 28, incomplete: 'rank-last', tie: 'team-id', allowPartialAdvance: true });
+  assert.equal(cp1PrevWhilePaused.blocked, false);
   await h.call('host', 'end', { reason: 'Event concluded' });
   assert.equal(h.db.get('runs/' + h.run()).status, 'COMPLETED');
   assert.equal(h.team(0).stage, 'EXPIRED');

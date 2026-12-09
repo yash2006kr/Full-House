@@ -170,6 +170,11 @@ export function CheckpointsPanel({
 
   return (
     <div className="space-y-6">
+      {event?.status === 'PAUSED' && (
+        <div className="rounded-xl border border-[#D9AE39] bg-[#FFF8E6] px-4 py-3 text-xs font-semibold text-[#8F6510]">
+          Event is currently <strong>PAUSED</strong> — you can safely preview, adjust elimination counts, and finalize Checkpoints while paused. Click <strong>Resume Event</strong> when ready to continue play.
+        </div>
+      )}
       {/* Checkpoint 1 */}
       <div className="saas-card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
