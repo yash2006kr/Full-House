@@ -315,3 +315,16 @@ test('recovery applyState, snapshots, maxAttempts policy and end event lifecycle
   assert.equal(h.team(0).stage, 'EXPIRED');
   assert.equal(h.team(1).stage, 'ELIMINATED');
 });
+
+test('all static and template Firestore document paths in index.js and commands.js have even segment counts', () => {
+  for (const rel of ['../index.js', '../commands.js']) {
+    const src = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    // Match template literals or concatenated strings passed directly to db.doc(...) or tx.get/set/update/del(...)
+    const matches = src.matchAll(/(?:db\.doc|tx\.(?:get|set|update|del))\(\s*([`'"])([^`'"]+)\1\s*[,)]/g);
+    for (const m of matches) {
+      const normalized = m[2].replace(/\$\{base\}/g, 'runs/RUN').replace(/\$\{[^}]+\}/g, 'X');
+      const segs = normalized.split('/').filter(Boolean);
+      assert.equal(segs.length % 2, 0, `Odd Firestore document path in ${rel}: ${m[2]}`);
+    }
+  }
+});

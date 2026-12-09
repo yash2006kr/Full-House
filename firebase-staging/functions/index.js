@@ -673,7 +673,7 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
       hmacSecret.value();
     const ip = req.rawRequest?.ip || 'unknown';
     const rateKey = createHmac('sha256', pepper).update(`${ip}|${cleanedEmail}`).digest('hex');
-    const limitRef = db.doc(`private/loginLimits/${rateKey}`);
+    const limitRef = db.doc(`private/loginLimits/items/${rateKey}`);
     const now = Date.now();
 
     const limitSnap = await limitRef.get();
@@ -735,6 +735,7 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
       { merge: true }
     );
 
+    const customToken = await auth.createCustomToken(uid, { role: 'participant', teamId: teamRow.id });
     const sessionHash = hashStr(nonce);
     const base = `runs/${targetRunId}`;
     await db.runTransaction(async (tx) => {
@@ -764,7 +765,7 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
       }
 
       const until = now + (run.policy?.graceMs || 300000);
-      tx.set(leaseRef, { uid, sessionHash, until, lastSeen: now });
+      tx.set(leaseRef, { uid, sessionHash, until, lastSeen: now, teamName: teamRow.name });
       tx.set(identRef, { team: teamRow.id, sessionHash, until });
       tx.set(db.doc(`${base}/audit/${randomUUID()}`), {
         action: 'teamLogin',
@@ -775,7 +776,6 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
     });
 
     await limitRef.delete().catch(() => {});
-    const customToken = await auth.createCustomToken(uid, { role: 'participant', teamId: teamRow.id });
     console.info(JSON.stringify({ opId, fn: 'teamLogin', teamId: teamRow.id, runId: targetRunId, ok: true }));
     return { ok: true, customToken, teamId: teamRow.id, teamName: teamRow.name, runId: targetRunId };
   } catch (err) {
