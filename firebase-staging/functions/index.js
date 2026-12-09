@@ -8,7 +8,15 @@ import { createHash, createHmac, randomInt, randomUUID, timingSafeEqual } from '
 import { readFile } from 'node:fs/promises';
 import { command } from './commands.js';
 import { createDefaultPosterBuffer, slicePoster } from './poster.js';
-import { brand, leaseAvailable, STATIONS } from './model.js';
+import {
+  brand,
+  blankTeam,
+  standings,
+  workspace,
+  generateBalancedStationRoutes,
+  leaseAvailable,
+  STATIONS,
+} from './model.js';
 
 initializeApp();
 const db = getFirestore();
@@ -371,6 +379,7 @@ export const importRosterAndProvision = onCall({ ...opts, timeoutSeconds: 120 },
     credentials.push({ id: t.id, name: t.name, email: t.email, set: t.set, password: tempPassword || '(unchanged)' });
   }
   await db.doc('private/roster').set({ teams: rosterTeams, updatedAt: Date.now(), updatedBy: uid });
+  await syncPreparedRunRoster(rosterTeams);
   await db.collection('adminAudit').doc(randomUUID()).set({
     uid,
     action: 'importRosterAndProvision',
@@ -379,6 +388,41 @@ export const importRosterAndProvision = onCall({ ...opts, timeoutSeconds: 120 },
   });
   return { ok: true, count: rosterTeams.length, credentials };
 });
+
+async function syncPreparedRunRoster(rosterTeams) {
+  const currentRunPtr = (await db.doc('event/current').get()).data();
+  const runId = currentRunPtr?.runId;
+  if (!runId) return;
+  const runRef = db.doc(`runs/${runId}`);
+  const runSnap = await runRef.get();
+  if (!runSnap.exists) return;
+  const run = runSnap.data();
+  if (run.status !== 'PREPARED') return;
+
+  const bankSnap = await db.doc(`runs/${runId}/private/bank`).get();
+  const runBank = bankSnap.exists ? bankSnap.data() : await loadBank();
+  const existingTeamsSnap = await db.collection(`runs/${runId}/teams`).get();
+  const existingIds = new Set(existingTeamsSnap.docs.map((d) => d.id));
+  const nextIds = new Set(rosterTeams.map((t) => t.id));
+  const routes = generateBalancedStationRoutes(Math.max(1, rosterTeams.length));
+
+  const batch = db.batch();
+  batch.set(db.doc(`runs/${runId}/private/roster`), { teams: rosterTeams, updatedAt: Date.now() });
+  rosterTeams.forEach((row, idx) => {
+    if (!existingIds.has(row.id)) {
+      const team = blankTeam(runId, { ...row, stationOrder: routes[idx] });
+      batch.set(db.doc(`runs/${runId}/teams/${row.id}`), workspace(team, run, runBank));
+      batch.set(db.doc(`runs/${runId}/standings/${row.id}`), standings(team));
+    }
+  });
+  for (const oldId of existingIds) {
+    if (!nextIds.has(oldId)) {
+      batch.delete(db.doc(`runs/${runId}/teams/${oldId}`));
+      batch.delete(db.doc(`runs/${runId}/standings/${oldId}`));
+    }
+  }
+  await batch.commit();
+}
 
 export const manageRosterTeam = onCall({ ...opts, timeoutSeconds: 60 }, async (req) => {
   const uid = await admin(req);
@@ -425,6 +469,7 @@ export const manageRosterTeam = onCall({ ...opts, timeoutSeconds: 60 }, async (r
     const nextRow = { id, name, email, set, uid: user.uid, members, details };
     const nextRoster = prev ? existing.map((x) => (x.id === id ? nextRow : x)) : [...existing, nextRow];
     await rosterRef.set({ teams: nextRoster, updatedAt: Date.now(), updatedBy: uid });
+    await syncPreparedRunRoster(nextRoster);
     await db.collection('adminAudit').doc(randomUUID()).set({
       uid,
       action: prev ? 'editTeam' : 'addTeam',
@@ -453,6 +498,7 @@ export const manageRosterTeam = onCall({ ...opts, timeoutSeconds: 60 }, async (r
     }
     const nextRoster = existing.filter((x) => !idSet.has(x.id));
     await rosterRef.set({ teams: nextRoster, updatedAt: Date.now(), updatedBy: uid });
+    await syncPreparedRunRoster(nextRoster);
     await db.collection('adminAudit').doc(randomUUID()).set({
       uid,
       action: 'deleteTeams',
@@ -750,7 +796,15 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
       const leaseRef = db.doc(`${base}/leases/${teamRow.id}`);
       const identRef = db.doc(`${base}/identities/${uid}`);
       const teamRef = db.doc(`${base}/teams/${teamRow.id}`);
-      const [leaseSnap, identSnap, teamSnap] = await tx.getAll(leaseRef, identRef, teamRef);
+      const runRosterRef = db.doc(`${base}/private/roster`);
+      const runBankRef = db.doc(`${base}/private/bank`);
+      const [leaseSnap, identSnap, teamSnap, runRosterSnap, runBankSnap] = await tx.getAll(
+        leaseRef,
+        identRef,
+        teamRef,
+        runRosterRef,
+        runBankRef
+      );
       const lease = leaseSnap.exists ? leaseSnap.data() : null;
       const otherLease = identSnap.exists ? identSnap.data() : null;
 
@@ -761,7 +815,19 @@ export const teamLogin = onCall({ ...opts, secrets: [hmacSecret], timeoutSeconds
         throw new HttpsError('already-exists', 'This device is bound to another team session.');
       }
       if (!teamSnap.exists) {
-        throw new HttpsError('failed-precondition', 'Team workspace is not initialized in the active run.');
+        if (run.status !== 'PREPARED') {
+          throw new HttpsError('failed-precondition', 'Team workspace is not initialized in the active run.');
+        }
+        const existingRunTeams = Array.isArray(runRosterSnap.data()?.teams) ? runRosterSnap.data().teams : [];
+        const routes = generateBalancedStationRoutes(existingRunTeams.length + 1);
+        const routeOrder = routes[existingRunTeams.length];
+        const freshTeam = blankTeam(targetRunId, { ...teamRow, stationOrder: routeOrder });
+        const runBank = runBankSnap.exists ? runBankSnap.data() : await loadBank();
+        tx.set(teamRef, workspace(freshTeam, run, runBank));
+        tx.set(db.doc(`${base}/standings/${teamRow.id}`), standings(freshTeam));
+        if (!existingRunTeams.some((x) => x.id === teamRow.id)) {
+          tx.set(runRosterRef, { teams: [...existingRunTeams, teamRow], updatedAt: now });
+        }
       }
 
       const until = now + (run.policy?.graceMs || 300000);
