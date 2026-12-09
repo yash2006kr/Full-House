@@ -3,10 +3,13 @@ import { Link } from 'react-router-dom';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { collection, doc, onSnapshot, orderBy, query } from 'firebase/firestore';
 import {
+  Activity,
   AlertTriangle,
+  BookOpen,
   Flag,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Menu,
   Pause,
   Play,
@@ -15,7 +18,9 @@ import {
   RotateCcw,
   Settings,
   Shield,
+  Sliders,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -41,6 +46,13 @@ import {
   RosterPanel,
   VolunteersAndScansPanel,
 } from '../components/admin/FirebaseAdminPanels';
+import {
+  ActivityAndExportsPanel,
+  OverviewControlsPanel,
+  StationsAndStaffPanel,
+  TasksAndRiddlesPanel,
+  TeamRecoveryPanel,
+} from '../components/admin/AdminExtendedPanels';
 import type {
   BrandConfig,
   EventPolicyConfig,
@@ -50,7 +62,18 @@ import type {
   StandingEntry,
 } from '../types';
 
-type AdminSection = 'monitor' | 'checkpoints' | 'roster' | 'poster' | 'volunteers' | 'settings';
+type AdminSection =
+  | 'monitor'
+  | 'overview'
+  | 'roster'
+  | 'recovery'
+  | 'checkpoints'
+  | 'tasks'
+  | 'poster'
+  | 'stations'
+  | 'volunteers'
+  | 'settings'
+  | 'activity';
 
 export function AdminPortal() {
   const { pushToast } = useToast();
@@ -78,6 +101,7 @@ export function AdminPortal() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [recoveryTeamId, setRecoveryTeamId] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
@@ -226,7 +250,7 @@ export function AdminPortal() {
     }
   }
 
-  async function runEventAction(action: 'start' | 'pause' | 'resume') {
+  async function runEventAction(action: 'start' | 'pause' | 'resume' | 'rebalanceSets') {
     if (!publicEvent?.runId) return;
     setBusyAction(true);
     try {
@@ -273,11 +297,16 @@ export function AdminPortal() {
 
   const navItems: Array<{ id: AdminSection; label: string; icon: React.ReactNode }> = [
     { id: 'monitor', label: 'Live Team Monitor', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+    { id: 'overview', label: 'Overview & Controls', icon: <Sliders className="w-4 h-4 shrink-0" /> },
+    { id: 'roster', label: 'Teams & Export', icon: <Users className="w-4 h-4 shrink-0" /> },
+    { id: 'recovery', label: 'Team Recovery', icon: <Wrench className="w-4 h-4 shrink-0" /> },
     { id: 'checkpoints', label: 'Checkpoints (1 & 2)', icon: <Flag className="w-4 h-4 shrink-0" /> },
-    { id: 'roster', label: 'Team Roster & Import', icon: <Users className="w-4 h-4 shrink-0" /> },
-    { id: 'poster', label: 'Poster & 16 Fragments', icon: <Puzzle className="w-4 h-4 shrink-0" /> },
+    { id: 'tasks', label: 'Tasks & Riddle Sets', icon: <BookOpen className="w-4 h-4 shrink-0" /> },
+    { id: 'poster', label: 'Poster & Fragments', icon: <Puzzle className="w-4 h-4 shrink-0" /> },
+    { id: 'stations', label: 'Stations & Staff', icon: <MapPin className="w-4 h-4 shrink-0" /> },
     { id: 'volunteers', label: 'Volunteers & QR Scans', icon: <QrCode className="w-4 h-4 shrink-0" /> },
-    { id: 'settings', label: 'Settings, CSV & Audits', icon: <Settings className="w-4 h-4 shrink-0" /> },
+    { id: 'settings', label: 'Settings & Scoring', icon: <Settings className="w-4 h-4 shrink-0" /> },
+    { id: 'activity', label: 'Activity & Exports', icon: <Activity className="w-4 h-4 shrink-0" /> },
   ];
 
   if (!authUid || !staff) {
@@ -520,18 +549,72 @@ export function AdminPortal() {
                 standings={standings}
                 leases={leases}
                 nowMs={nowTick}
+                onInspectTeam={(tid) => {
+                  setRecoveryTeamId(tid);
+                  setSection('recovery');
+                }}
+              />
+            )}
+            {section === 'overview' && (
+              <OverviewControlsPanel
+                publicEvent={publicEvent}
+                roster={roster}
+                standings={standings}
+                leases={leases}
+                posterVersion={posterVersion || publicEvent?.posterVersion || null}
+                nowTick={nowTick}
+                busyAction={busyAction}
+                onPrepareClick={() => setResetConfirmOpen(true)}
+                onStart={() => void runEventAction('start')}
+                onPause={() => void runEventAction('pause')}
+                onResume={() => void runEventAction('resume')}
+                onRebalanceSets={() => void runEventAction('rebalanceSets')}
+                onSync={() => pushToast('success', 'Firestore realtime listeners are synchronized.')}
+              />
+            )}
+            {section === 'roster' && <RosterPanel roster={roster} />}
+            {section === 'recovery' && (
+              <TeamRecoveryPanel
+                runId={publicEvent?.runId ?? null}
+                roster={roster}
+                standings={standings}
+                leases={leases}
+                initialTeamId={recoveryTeamId}
               />
             )}
             {section === 'checkpoints' && <CheckpointsPanel event={publicEvent} />}
-            {section === 'roster' && <RosterPanel roster={roster} />}
+            {section === 'tasks' && <TasksAndRiddlesPanel roster={roster} />}
             {section === 'poster' && <PosterManagerPanel activeVersion={posterVersion || publicEvent?.posterVersion} />}
-            {section === 'volunteers' && <VolunteersAndScansPanel staffList={staffList} scans={scans} />}
+            {section === 'stations' && (
+              <StationsAndStaffPanel
+                runId={publicEvent?.runId ?? null}
+                staffList={staffList}
+                roster={roster}
+                standings={standings}
+              />
+            )}
+            {section === 'volunteers' && (
+              <VolunteersAndScansPanel
+                runId={publicEvent?.runId ?? null}
+                staffList={staffList}
+                scans={scans}
+              />
+            )}
             {section === 'settings' && (
               <PolicyAndAuditPanel
                 policy={policy}
                 brand={configBrand}
                 auditLogs={auditLogs}
                 onExportCsv={exportStandingsCsv}
+              />
+            )}
+            {section === 'activity' && (
+              <ActivityAndExportsPanel
+                publicEvent={publicEvent}
+                roster={roster}
+                standings={standings}
+                scans={scans}
+                auditLogs={auditLogs}
               />
             )}
           </ErrorBoundary>

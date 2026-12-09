@@ -59,10 +59,10 @@ async function ensureStaff(email, password, displayName, role, station = '*') {
 const staffCreated = [];
 staffCreated.push(await ensureStaff(adminEmail, adminPassword, 'Event Administrator', 'admin', '*'));
 staffCreated.push(await ensureStaff('volunteer-roam@fullhouse.local', volPassword, 'Roaming Station Volunteer', 'volunteer', '*'));
-for (let i = 1; i <= 12; i++) {
-  const code = `F${String(i).padStart(2, '0')}`;
+const stations = ['Library', 'Sports', 'A001', 'SH1', 'A004', 'Cafeteria'];
+for (const station of stations) {
   staffCreated.push(
-    await ensureStaff(`vol-${code.toLowerCase()}@fullhouse.local`, volPassword, `Station ${code} Volunteer`, 'volunteer', code)
+    await ensureStaff(`vol-${station.toLowerCase()}@fullhouse.local`, volPassword, `${station} Station Volunteer`, 'volunteer', station)
   );
 }
 

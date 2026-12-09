@@ -1,0 +1,919 @@
+import { useEffect, useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
+import {
+  Activity,
+  Award,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  Download,
+  Flag,
+  KeyRound,
+  MapPin,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Shuffle,
+  Sliders,
+  Timer,
+  Undo2,
+  Wrench,
+} from 'lucide-react';
+import type {
+  AdminBankPayload,
+  PublicEventCurrent,
+  RosterTeamRow,
+  ScanLogEntry,
+  StaffProfile,
+  StandingEntry,
+  TeamWorkspace,
+} from '../../types';
+import {
+  callCommand,
+  callGetAdminBank,
+  callInspectTeam,
+  FunctionCallError,
+} from '../../lib/firebase';
+import { computeRunElapsedMs } from '../../lib/normalize';
+import { formatDurationMs, formatLocalTime } from '../../lib/time';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
+import { StatusBadge } from '../ui/StatusBadge';
+import { useToast } from '../ui/ToastProvider';
+
+export function OverviewControlsPanel({
+  publicEvent,
+  roster,
+  standings,
+  leases,
+  posterVersion,
+  nowTick,
+  busyAction,
+  onPrepareClick,
+  onStart,
+  onPause,
+  onResume,
+  onRebalanceSets,
+  onSync,
+}: {
+  publicEvent: PublicEventCurrent | null;
+  roster: RosterTeamRow[];
+  standings: Map<string, StandingEntry>;
+  leases: Map<string, { uid: string; until: number; lastSeen: number }>;
+  posterVersion: string | null;
+  nowTick: number;
+  busyAction: boolean;
+  onPrepareClick: () => void;
+  onStart: () => void;
+  onPause: () => void;
+  onResume: () => void;
+  onRebalanceSets: () => void;
+  onSync: () => void;
+}) {
+  const runElapsed = publicEvent ? computeRunElapsedMs(publicEvent, nowTick) : 0;
+  const stageCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      UNLOCK: 0,
+      SEQUENTIAL: 0,
+      CP1_WAIT: 0,
+      OPEN: 0,
+      CHECKPOINT_2_COMPLETE: 0,
+      REVEAL: 0,
+      FINISHED: 0,
+      ELIMINATED: 0,
+    };
+    standings.forEach((s) => {
+      counts[s.stage] = (counts[s.stage] || 0) + 1;
+    });
+    return counts;
+  }, [standings]);
+
+  const setDistribution = useMemo(() => {
+    const dist = { '1': 0, '2': 0, '3': 0 };
+    for (const r of roster) {
+      if (r.set === '1' || r.set === '2' || r.set === '3') dist[r.set]++;
+    }
+    return dist;
+  }, [roster]);
+
+  const loggedInCount = Array.from(leases.values()).filter((l) => l.until > nowTick).length;
+  const readyCount = Array.from(standings.values()).filter((s) => s.ready).length;
+
+  return (
+    <div className="space-y-5">
+      <div className="fh-card p-5 bg-white space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#17364C]">Overview & Event Controls</h2>
+            <p className="text-xs text-[#4E6272]">
+              Prepare archived/versioned runs, rebalance Round 1 riddle sets, start Round 1, and control the authoritative server timer.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <StatusBadge value={publicEvent?.status || 'NOT PREPARED'} />
+            <button
+              type="button"
+              onClick={onSync}
+              className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Sync
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Active Run</div>
+            <div className="font-mono text-sm font-extrabold text-[#17364C] mt-0.5">
+              {publicEvent?.shortCode || 'NONE'}
+            </div>
+          </div>
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Server Event Timer</div>
+            <div className="font-mono text-sm font-extrabold text-[#004B59] mt-0.5">
+              {formatDurationMs(runElapsed)}
+            </div>
+          </div>
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Registered / Logged In</div>
+            <div className="font-mono text-sm font-extrabold text-[#17364C] mt-0.5">
+              {roster.length} / {loggedInCount}
+            </div>
+          </div>
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Round 1 Ready / Poster</div>
+            <div className="font-mono text-sm font-extrabold text-[#8F6510] mt-0.5">
+              {readyCount} ready • {posterVersion ? 'Validated' : 'Missing'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2.5 pt-1">
+          <button
+            type="button"
+            disabled={busyAction}
+            onClick={onPrepareClick}
+            className="px-4 py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-[#D9AE39]" /> Prepare New Event / Reset All Teams
+          </button>
+          {publicEvent?.status === 'PREPARED' && (
+            <>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={onRebalanceSets}
+                className="px-4 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Shuffle className="w-3.5 h-3.5 text-[#004B59]" /> Balance Riddle Sets ({setDistribution['1']}/{setDistribution['2']}/{setDistribution['3']})
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={onStart}
+                className="px-4 py-2.5 rounded-xl bg-[#2E6F5E] hover:bg-[#23584A] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" /> Start Round 1 / Start Event
+              </button>
+            </>
+          )}
+          {publicEvent?.status === 'RUNNING' && (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={onPause}
+              className="px-4 py-2.5 rounded-xl bg-[#B88B1E] hover:bg-[#9b7416] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Pause className="w-3.5 h-3.5" /> Pause Event
+            </button>
+          )}
+          {publicEvent?.status === 'PAUSED' && (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={onResume}
+              className="px-4 py-2.5 rounded-xl bg-[#2E6F5E] hover:bg-[#23584A] text-white text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5" /> Resume Event
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Stage Progression Summary */}
+      <div className="fh-card p-5 bg-white space-y-3">
+        <h3 className="text-sm font-extrabold text-[#17364C]">Round Progression Breakdown</h3>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+          {Object.entries(stageCounts).map(([stage, count]) => (
+            <div key={stage} className="rounded-xl border border-[#EFE7D6] bg-[#FFFDF8] p-3 flex items-center justify-between">
+              <span className="font-bold text-[#4E6272] truncate">{stage.replace(/_/g, ' ')}</span>
+              <span className="font-mono font-extrabold text-[#004B59]">{count}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function TeamRecoveryPanel({
+  runId,
+  roster,
+  standings,
+  leases,
+  initialTeamId,
+}: {
+  runId: string | null;
+  roster: RosterTeamRow[];
+  standings: Map<string, StandingEntry>;
+  leases: Map<string, { uid: string; until: number; lastSeen: number }>;
+  initialTeamId?: string | null;
+}) {
+  const { pushToast } = useToast();
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(initialTeamId || roster[0]?.id || '');
+  const [workspace, setWorkspace] = useState<TeamWorkspace | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [scoreDelta, setScoreDelta] = useState(5);
+  const [scoreReason, setScoreReason] = useState('Admin recovery adjustment');
+  const [timeDeltaSec, setTimeDeltaSec] = useState(60);
+  const [taskToReopen, setTaskToReopen] = useState('');
+
+  useEffect(() => {
+    if (initialTeamId) setSelectedTeamId(initialTeamId);
+  }, [initialTeamId]);
+
+  useEffect(() => {
+    if (!selectedTeamId && roster.length > 0) setSelectedTeamId(roster[0].id);
+  }, [roster, selectedTeamId]);
+
+  async function loadProfile(teamId = selectedTeamId) {
+    if (!runId || !teamId) return;
+    setLoading(true);
+    try {
+      const ws = await callInspectTeam(runId, teamId);
+      setWorkspace(ws);
+      setTaskToReopen(ws.completed[ws.completed.length - 1] || '');
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to load team profile');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (runId && selectedTeamId) void loadProfile(selectedTeamId);
+  }, [runId, selectedTeamId]);
+
+  async function runRecoveryCommand(payload: Record<string, unknown>, okMsg: string) {
+    if (!runId || !selectedTeamId) return;
+    setBusy(true);
+    try {
+      await callCommand({ runId, team: selectedTeamId, ...payload });
+      pushToast('success', okMsg);
+      await loadProfile(selectedTeamId);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Recovery action failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const standing = standings.get(selectedTeamId) || null;
+  const lease = leases.get(selectedTeamId) || null;
+
+  return (
+    <div className="space-y-5">
+      <div className="fh-card p-5 bg-white space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#17364C]">Team Recovery & Intervention</h2>
+            <p className="text-xs text-[#4E6272]">
+              Inspect individual team state, revoke stuck login leases, reopen completed tasks, adjust scores or time allowances, and reinstate eliminated teams.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={selectedTeamId}
+              onChange={(e) => setSelectedTeamId(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-[#D7C9AA] bg-[#FFFDF8] text-xs font-bold text-[#17364C]"
+            >
+              {roster.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.id} — {r.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={loading || !runId || !selectedTeamId}
+              onClick={() => void loadProfile(selectedTeamId)}
+              className="px-3 py-2 rounded-xl border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+            </button>
+          </div>
+        </div>
+
+        {!runId ? (
+          <p className="text-xs text-[#5A6E7E]">Prepare an event run first to inspect and recover team workspaces.</p>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Stage</div>
+                <div className="mt-1"><StatusBadge value={standing?.stage || workspace?.stage || 'UNLOCK'} /></div>
+              </div>
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Score / Warnings</div>
+                <div className="font-mono text-sm font-extrabold text-[#17364C] mt-1">
+                  {workspace?.score ?? standing?.score ?? 0} pts • {workspace?.warnings ?? standing?.warnings ?? 0} warn
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">R1 / R2 Progress</div>
+                <div className="font-mono text-sm font-extrabold text-[#004B59] mt-1">
+                  R1 {workspace?.solved?.length ?? standing?.solvedCount ?? 0}/5 • R2 {workspace?.completed?.length ?? standing?.count ?? 0}/25
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3">
+                <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Session Lease</div>
+                <div className="text-xs font-bold text-[#17364C] mt-1">
+                  {lease && lease.until > Date.now() ? 'Active Lease Held' : 'No Active Lease'}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Session & Reinstatement */}
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">Session & Stage Recovery</h3>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void runRecoveryCommand({ action: 'revoke' }, 'Active login session revoked')}
+                    className="px-3 py-2 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-xs font-bold text-[#17364C] cursor-pointer"
+                  >
+                    Revoke / Release Session Lease
+                  </button>
+                  {(workspace?.stage === 'ELIMINATED' || standing?.stage === 'ELIMINATED') && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runRecoveryCommand(
+                          { action: 'reinstate', reason: 'Admin recovery reinstatement' },
+                          'Team reinstated to active stage'
+                        )
+                      }
+                      className="px-3 py-2 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold cursor-pointer"
+                    >
+                      Reinstate Eliminated Team
+                    </button>
+                  )}
+                </div>
+                {workspace?.stationOrder && (
+                  <div className="pt-2 border-t border-[#EFE7D6] text-xs">
+                    <div className="font-bold text-[#5A6E7E] mb-1">Assigned 6-Station Route:</div>
+                    <div className="font-mono text-[11px] text-[#004B59]">{workspace.stationOrder.join(' → ')}</div>
+                  </div>
+                )}
+              </div>
+
+              {/* Score & Time Adjustment */}
+              <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">Score & Time Allowance</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="number"
+                    value={scoreDelta}
+                    onChange={(e) => setScoreDelta(Number(e.target.value))}
+                    className="w-20 px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs"
+                  />
+                  <input
+                    type="text"
+                    value={scoreReason}
+                    onChange={(e) => setScoreReason(e.target.value)}
+                    placeholder="Audit reason"
+                    className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'adjustScore', delta: scoreDelta, reason: scoreReason },
+                        `Score adjusted by ${scoreDelta >= 0 ? '+' : ''}${scoreDelta} pts`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                  >
+                    Apply Score
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="number"
+                    value={timeDeltaSec}
+                    onChange={(e) => setTimeDeltaSec(Number(e.target.value))}
+                    className="w-24 px-2.5 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs"
+                  />
+                  <span className="text-[11px] text-[#5A6E7E]">seconds bonus</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'extendTime', deltaMs: timeDeltaSec * 1000, reason: scoreReason },
+                        `Applied ${timeDeltaSec}s time adjustment`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-xs font-bold text-[#17364C] cursor-pointer"
+                  >
+                    Adjust Time
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Reopen Completed Task */}
+            <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-2.5">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">
+                Reopen Accidentally Closed / Erroneous Task ({workspace?.completed?.length || 0} completed)
+              </h3>
+              {workspace && workspace.completed.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={taskToReopen}
+                    onChange={(e) => setTaskToReopen(e.target.value)}
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white font-mono text-xs font-bold"
+                  >
+                    {workspace.completed.map((tid) => (
+                      <option key={tid} value={tid}>
+                        {tid} {workspace.taskCompletedAt?.[tid] ? `(${formatLocalTime(new Date(workspace.taskCompletedAt[tid]).toISOString())})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={busy || !taskToReopen}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'reopenTask', task: taskToReopen, reason: 'Admin task reopen' },
+                        `Reopened task ${taskToReopen}`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#B4232C] text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" /> Reopen Selected Task
+                  </button>
+                </div>
+              ) : (
+                <p className="text-xs text-[#5A6E7E]">No completed Round 2 tasks to reopen for this team.</p>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
+  const { pushToast } = useToast();
+  const [bank, setBank] = useState<AdminBankPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [tab, setTab] = useState<'r1' | 'tech' | 'phys'>('r1');
+
+  async function loadBank() {
+    setLoading(true);
+    try {
+      setBank(await callGetAdminBank());
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to load question bank');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadBank();
+  }, []);
+
+  const setCounts = useMemo(() => {
+    const c: Record<string, number> = { '1': 0, '2': 0, '3': 0 };
+    roster.forEach((r) => {
+      c[r.set] = (c[r.set] || 0) + 1;
+    });
+    return c;
+  }, [roster]);
+
+  return (
+    <div className="space-y-5">
+      <div className="fh-card p-5 bg-white space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#17364C]">Tasks & Riddle Sets (Organizer View)</h2>
+            <p className="text-xs text-[#4E6272]">
+              Inspect all 3 Hard Round 1 sets, 13 Round 2 technical questions, and 12 physical station tasks with organizer-only answer keys.
+            </p>
+          </div>
+          <div className="flex gap-1.5">
+            {(['r1', 'tech', 'phys'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTab(t)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  tab === t ? 'bg-[#004B59] text-[#FFF4DF]' : 'bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]'
+                }`}
+              >
+                {t === 'r1' ? 'Round 1 Sets (3×5)' : t === 'tech' ? 'Technical (T01–T13)' : 'Physical (F01–F12)'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading || !bank ? (
+          <div className="text-xs text-[#5A6E7E] py-6">Loading encrypted organizer question bank...</div>
+        ) : (
+          <>
+            {tab === 'r1' && (
+              <div className="space-y-4">
+                {(['1', '2', '3'] as const).map((setKey) => (
+                  <div key={setKey} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-sm font-extrabold text-[#004B59]">
+                        Round 1 — Set {setKey} (Hard Edition) • {setCounts[setKey] || 0} teams assigned
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-[#004B59] text-[#D9AE39] font-mono text-xs font-extrabold">
+                        Unlock Code: {bank.unlockCodes[setKey]}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {(bank.sets[setKey] || []).map((q, idx) => (
+                        <div key={q.id} className="rounded-lg bg-white border border-[#EFE7D6] p-3 text-xs space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-extrabold text-[#17364C]">Q{idx + 1} ({q.id})</span>
+                            <span className="font-mono font-bold text-[#1D5B4B]">
+                              Answer: {q.answers.join(' / ')} → {q.char}
+                            </span>
+                          </div>
+                          <p className="text-[#17364C]">{q.prompt}</p>
+                          {q.hint && <p className="italic text-[#5A6E7E]">Hint: {q.hint}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {tab === 'tech' && (
+              <div className="space-y-3">
+                {bank.technical.map((t, idx) => (
+                  <div key={t.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-extrabold text-[#17364C]">
+                        {t.id} — {t.title} {idx < 10 ? '(Sequential Pre-CP1)' : '(Post-CP1 Open)'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-[#E8F5EF] text-[#1D5B4B] font-mono font-bold">
+                        Key: {t.answers[0]}
+                      </span>
+                    </div>
+                    <p className="text-[#17364C] whitespace-pre-wrap">{t.prompt}</p>
+                    {t.code && (
+                      <pre className="p-3 rounded-lg bg-[#002D38] text-[#FFF4DF] font-mono text-[11px] overflow-x-auto">
+                        {t.code}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {tab === 'phys' && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {bank.physical.map((p) => (
+                  <div key={p.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3.5 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-extrabold text-[#17364C]">
+                        {p.id} — {p.title}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-[#FFF3D1] text-[#8F6510] font-bold">
+                        Station: {p.station} (#{p.stationOrder || 1})
+                      </span>
+                    </div>
+                    <p className="text-[#4E6272]">{p.prompt}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function StationsAndStaffPanel({
+  runId,
+  staffList,
+  roster,
+  standings,
+}: {
+  runId: string | null;
+  staffList: StaffProfile[];
+  roster: RosterTeamRow[];
+  standings: Map<string, StandingEntry>;
+}) {
+  const { pushToast } = useToast();
+  const [bank, setBank] = useState<AdminBankPayload | null>(null);
+  const [editingTeam, setEditingTeam] = useState<string | null>(null);
+  const [routeInput, setRouteInput] = useState('');
+
+  useEffect(() => {
+    void callGetAdminBank().then(setBank).catch(() => {});
+  }, []);
+
+  async function saveRoute(teamId: string) {
+    if (!runId) return;
+    const parts = routeInput.split(',').map((s) => s.trim()).filter(Boolean);
+    try {
+      await callCommand({ action: 'updateTeamRoute', runId, team: teamId, stationOrder: parts });
+      pushToast('success', `Updated station route for ${teamId}`);
+      setEditingTeam(null);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Invalid route');
+    }
+  }
+
+  const stations = bank?.stations || [
+    { id: 'Library', label: 'Library', tasks: ['F01', 'F02'] },
+    { id: 'Sports', label: 'Sports', tasks: ['F03', 'F04'] },
+    { id: 'A001', label: 'A001', tasks: ['F05'] },
+    { id: 'SH1', label: 'SH1', tasks: ['F06', 'F07'] },
+    { id: 'A004', label: 'A004', tasks: ['F08', 'F09', 'F10'] },
+    { id: 'Cafeteria', label: 'Cafeteria', tasks: ['F11', 'F12'] },
+  ];
+
+  return (
+    <div className="space-y-5">
+      <div className="fh-card p-5 bg-white space-y-4">
+        <div>
+          <h2 className="text-base font-extrabold text-[#17364C]">6 Physical Stations & Staff Assignments</h2>
+          <p className="text-xs text-[#4E6272]">
+            Tasks within each station block remain consecutive. Teams follow distinct balanced station permutations saved on the active run.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {stations.map((st) => {
+            const assignedVols = staffList.filter((s) => s.role === 'volunteer' && (s.station === st.id || s.station === '*'));
+            return (
+              <div key={st.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-sm text-[#004B59] inline-flex items-center gap-1.5">
+                    <MapPin className="w-4 h-4 text-[#D9AE39]" /> {st.label}
+                  </span>
+                  <span className="font-mono text-[11px] font-bold text-[#8F6510]">{st.tasks.join(' → ')}</span>
+                </div>
+                <div className="text-[11px] text-[#4E6272]">
+                  {st.tasks.map((tid) => {
+                    const p = bank?.physical.find((x) => x.id === tid);
+                    return (
+                      <div key={tid} className="truncate">
+                        <strong>{tid}:</strong> {p?.title || tid}
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="pt-2 border-t border-[#EFE7D6] text-[11px] text-[#5A6E7E]">
+                  Staff:{' '}
+                  {assignedVols.length > 0
+                    ? assignedVols.map((v) => v.email || v.displayName).join(', ')
+                    : 'No volunteer assigned'}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Team Station Routes */}
+      <div className="fh-card p-5 bg-white space-y-3">
+        <h3 className="text-sm font-extrabold text-[#17364C]">Team Station Routes ({roster.length} teams)</h3>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#EFE7D6] text-[10px] uppercase text-[#5A6E7E]">
+                <th className="py-2 pr-3">Team</th>
+                <th className="py-2 pr-3">Assigned 6-Station Order</th>
+                <th className="py-2 text-right">Edit</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F4EEDD]">
+              {roster.map((r) => {
+                const route = standings.get(r.id)?.stationOrder || [];
+                const isEditing = editingTeam === r.id;
+                return (
+                  <tr key={r.id}>
+                    <td className="py-2 pr-3 font-bold text-[#17364C]">
+                      {r.id} — {r.name}
+                    </td>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-[#004B59]">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={routeInput}
+                          onChange={(e) => setRouteInput(e.target.value)}
+                          className="w-full px-2 py-1 rounded border border-[#D7C9AA] bg-white"
+                        />
+                      ) : route.length > 0 ? (
+                        route.join(' → ')
+                      ) : (
+                        'Assigned upon Prepare New Event'
+                      )}
+                    </td>
+                    <td className="py-2 text-right">
+                      {runId && route.length > 0 && (
+                        isEditing ? (
+                          <button
+                            type="button"
+                            onClick={() => void saveRoute(r.id)}
+                            className="px-2.5 py-1 rounded bg-[#004B59] text-[#FFF4DF] text-[11px] font-bold cursor-pointer"
+                          >
+                            Save
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingTeam(r.id);
+                              setRouteInput(route.join(', '));
+                            }}
+                            className="px-2.5 py-1 rounded border border-[#D7C9AA] text-[11px] font-bold cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        )
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ActivityAndExportsPanel({
+  publicEvent,
+  roster,
+  standings,
+  scans,
+  auditLogs,
+}: {
+  publicEvent: PublicEventCurrent | null;
+  roster: RosterTeamRow[];
+  standings: Map<string, StandingEntry>;
+  scans: ScanLogEntry[];
+  auditLogs: Array<{ id: string; action: string; uid: string; at: number }>;
+}) {
+  function downloadWorkbook(filename: string, sheetName: string, rows: Record<string, unknown>[]) {
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, sheetName);
+    XLSX.writeFile(wb, filename);
+  }
+
+  function exportRoster() {
+    downloadWorkbook(
+      `fullhouse-roster-${publicEvent?.shortCode || 'all'}.xlsx`,
+      'Roster',
+      roster.map((r) => ({
+        team_id: r.id,
+        team_name: r.name,
+        login_email: r.email,
+        round1_set: r.set,
+        members: (r.members || []).join(', '),
+      }))
+    );
+  }
+
+  function exportProgress() {
+    const rows = roster.map((r) => {
+      const s = standings.get(r.id);
+      return {
+        team_id: r.id,
+        team_name: r.name,
+        stage: s?.stage || 'UNLOCK',
+        r1_solved: s?.solvedCount ?? 0,
+        r2_completed: s?.count ?? 0,
+        score: s?.score ?? 0,
+        warnings: s?.warnings ?? 0,
+        cp1_elapsed_ms: s?.cp1Elapsed ?? '',
+        cp2_elapsed_ms: s?.cp2Elapsed ?? '',
+        place: s?.place ?? '',
+        station_route: (s?.stationOrder || []).join(' -> '),
+      };
+    });
+    downloadWorkbook(`fullhouse-progress-${publicEvent?.shortCode || 'run'}.xlsx`, 'Progress', rows);
+  }
+
+  function exportAudit() {
+    downloadWorkbook(
+      `fullhouse-audit-${publicEvent?.shortCode || 'run'}.xlsx`,
+      'AuditLogs',
+      auditLogs.map((a) => ({
+        id: a.id,
+        action: a.action,
+        actor_uid: a.uid,
+        timestamp: formatLocalTime(new Date(a.at).toISOString()),
+      }))
+    );
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="fh-card p-5 bg-white space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-extrabold text-[#17364C]">Activity History & Exports</h2>
+            <p className="text-xs text-[#4E6272]">
+              Export roster, live team progress, leaderboard, and audit logs scoped to the active run ({publicEvent?.shortCode || 'none'}).
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={exportRoster}
+              className="px-3 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#D9AE39]" /> Export Roster (.xlsx)
+            </button>
+            <button
+              type="button"
+              onClick={exportProgress}
+              className="px-3 py-2 rounded-xl border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export Progress & Leaderboard (.xlsx)
+            </button>
+            <button
+              type="button"
+              onClick={exportAudit}
+              className="px-3 py-2 rounded-xl border border-[#D7C9AA] bg-[#FFFDF8] hover:border-[#004B59] text-xs font-bold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export Audit Logs (.xlsx)
+            </button>
+          </div>
+        </div>
+
+        {/* Winners & Awards */}
+        {publicEvent && publicEvent.awards.length > 0 && (
+          <div className="rounded-xl border border-[#D9AE39] bg-[#FFF9EE] p-4 space-y-1.5">
+            <div className="text-xs font-extrabold uppercase text-[#8F6510] inline-flex items-center gap-1.5">
+              <Award className="w-4 h-4" /> Official Final Awards
+            </div>
+            <div className="flex flex-wrap gap-3 text-xs font-bold text-[#17364C]">
+              {publicEvent.awards.map((a) => (
+                <span key={a.team} className="px-3 py-1 rounded-full bg-white border border-[#D9AE39]/50">
+                  #{a.rank} {a.name} ({formatLocalTime(new Date(a.at).toISOString())})
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Recent Audit & Scan Logs */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-2 max-h-80 overflow-y-auto">
+            <h3 className="text-xs font-extrabold uppercase text-[#17364C]">Run Audit Logs ({auditLogs.length})</h3>
+            {auditLogs.slice(0, 60).map((a) => (
+              <div key={a.id} className="text-[11px] flex items-center justify-between border-b border-[#EFE7D6] pb-1">
+                <span className="font-mono font-bold text-[#004B59]">{a.action}</span>
+                <span className="text-[#5A6E7E]">{formatLocalTime(new Date(a.at).toISOString())}</span>
+              </div>
+            ))}
+          </div>
+          <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-2 max-h-80 overflow-y-auto">
+            <h3 className="text-xs font-extrabold uppercase text-[#17364C]">QR Scan History ({scans.length})</h3>
+            {scans.slice(0, 60).map((s) => (
+              <div key={s.id} className="text-[11px] flex items-center justify-between border-b border-[#EFE7D6] pb-1">
+                <span>
+                  <strong className="text-[#17364C]">{s.teamName || s.team || 'Unknown'}</strong> • {s.task || '-'} ({s.station || '-'})
+                </span>
+                <span className="font-mono font-bold text-[#004B59]">{s.revoked ? 'REVOKED' : s.outcome}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -63,6 +63,7 @@ export interface Round1DossierState {
   solved: boolean;
   char: string | null;
   prompt: string | null;
+  hint?: string | null;
 }
 
 export interface GridTaskState {
@@ -86,6 +87,8 @@ export interface TeamWorkspace {
   id: string;
   name: string;
   set: string;
+  stationOrder?: string[];
+  activeStation?: string | null;
   stage: TeamStage;
   ready: boolean;
   solved: string[];
@@ -100,13 +103,16 @@ export interface TeamWorkspace {
   retries: number;
   cp1At: number | null;
   cp1Elapsed: number | null;
+  cp1Rank?: number | null;
   cp2At: number | null;
   cp2Elapsed: number | null;
+  cp2Rank?: number | null;
+  timeBonusMs?: number;
   finishedAt: number | null;
   place: number | null;
   eliminationReason?: string | null;
   lastActivity: number | null;
-  question: { id: string; prompt: string; order: number } | null;
+  question: { id: string; prompt: string; hint?: string | null; order: number } | null;
   round1Dossiers: Round1DossierState[];
   grid: GridTaskState[];
 }
@@ -115,6 +121,7 @@ export interface StandingEntry {
   id: string;
   name: string;
   set?: string;
+  stationOrder?: string[];
   stage: TeamStage;
   ready: boolean;
   score: number;
@@ -151,6 +158,8 @@ export interface ScanLogEntry {
   task: string | null;
   taskTitle: string | null;
   station: string | null;
+  revoked?: boolean;
+  revokedAt?: number | null;
 }
 
 export interface RosterTeamRow {
@@ -159,6 +168,15 @@ export interface RosterTeamRow {
   email: string;
   set: string;
   members?: string[];
+  details?: Record<string, string>;
+}
+
+export interface AdminBankPayload {
+  sets: Record<string, Array<{ id: string; prompt: string; hint?: string; answers: string[]; char: string }>>;
+  technical: Array<{ id: string; title: string; prompt: string; code?: string; multiline?: boolean; answers: string[] }>;
+  physical: Array<{ id: string; title: string; prompt: string; station: string; stationOrder?: number }>;
+  stations: Array<{ id: string; label: string; tasks: string[] }>;
+  unlockCodes: Record<string, string>;
 }
 
 export type ConnectionState = 'CONNECTED' | 'RECONNECTING' | 'OFFLINE';

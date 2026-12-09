@@ -255,10 +255,36 @@ export function Round2Bingo({
           <div>
             <h3 className="text-base font-extrabold text-[#1D5B4B]">Checkpoint 1 Qualified — Phase 2 Open!</h3>
             <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
-              All remaining 15 tasks (T11–T13 and F01–F12) are unlocked in any order.
+              Technical tasks T11–T13 are open in any order. Complete your 6 physical stations consecutively in your assigned team route:
+            </p>
+            {Array.isArray(team.stationOrder) && team.stationOrder.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                {team.stationOrder.map((st, idx) => {
+                  const isCurrent = team.activeStation === st;
+                  return (
+                    <span key={st} className="inline-flex items-center gap-1">
+                      <span
+                        className={`px-2 py-0.5 rounded-full border ${
+                          isCurrent
+                            ? 'bg-[#D9AE39] text-[#002D38] border-[#B88B1E]'
+                            : 'bg-white/90 text-[#1D5B4B] border-[#2E6F5E]/30'
+                        }`}
+                      >
+                        {idx + 1}. {st}
+                      </span>
+                      {idx < team.stationOrder!.length - 1 && <span className="text-[#2E6F5E]">→</span>}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            <p className="text-[11px] text-[#24594B] mt-1.5">
+              {team.activeStation
+                ? `Next physical station: ${team.activeStation}`
+                : 'All 6 physical stations completed!'}
               {event.cp2Started === null
-                ? ' Note: Your 25th task completion locks once the host starts Checkpoint 2.'
-                : ' Checkpoint 2 timer is active — finishing your 25th task immediately freezes your team CP2 time!'}
+                ? ' • Note: Final 25th task completion unlocks once Admin starts Checkpoint 2.'
+                : ' • Checkpoint 2 timer is active — finishing your 25th task freezes your team timer independently!'}
             </p>
           </div>
         </div>
@@ -275,10 +301,12 @@ export function Round2Bingo({
               <Sparkles className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-base font-extrabold text-[#1D5B4B]">CHECKPOINT 2 COMPLETE (25/25)</h3>
+              <h3 className="text-base font-extrabold text-[#1D5B4B]">
+                ROUND 2 COMPLETED — CHECKPOINT 2 RESULTS PENDING
+              </h3>
               <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
                 All 16 mystery poster fragments are collected and your independent Checkpoint 2 timer is locked at{' '}
-                <strong className="font-mono">{formatDurationMs(team.cp2Elapsed)}</strong>. Round 3 opens automatically once Checkpoint 2 closes.
+                <strong className="font-mono">{formatDurationMs(team.cp2Elapsed)}</strong>. Round 3 qualification updates automatically once Admin confirms Checkpoint 2.
               </p>
             </div>
           </div>

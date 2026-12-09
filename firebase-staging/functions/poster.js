@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { Jimp } from 'jimp';
 
 const MAX_POSTER_EDGE = 800;
@@ -46,11 +48,14 @@ export async function slicePoster(bytes) {
 }
 
 /**
- * Generates a crisp canonical 400x400 PNG schematic with 16 visually distinct quadrants
- * (distinct teal/gold/navy/crimson colors, corner markers, and diagonal coordinates)
- * so every event run has a valid canonical 4x4 mystery poster ready for testing or default use.
+ * Loads the official FULL HOUSE poster from assets/official-poster.jpg unchanged,
+ * falling back to a generated 400x400 schematic only if the asset file is missing.
  */
 export async function createDefaultPosterBuffer() {
+  const officialUrl = new URL('./assets/official-poster.jpg', import.meta.url);
+  if (existsSync(officialUrl)) {
+    return readFile(officialUrl);
+  }
   const size = 400;
   const img = new Jimp({ width: size, height: size, color: 0x003a48ff });
   const tilePalette = [

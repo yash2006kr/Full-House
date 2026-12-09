@@ -140,8 +140,12 @@ export class FunctionCallError extends Error {
 function normalizeCallableError(err: unknown): FunctionCallError {
   if (err && typeof err === 'object') {
     const rec = err as { message?: string; code?: string; details?: unknown };
-    const cleanMsg = (rec.message || 'Operation failed').replace(/^FirebaseError:\s*/i, '');
-    return new FunctionCallError(cleanMsg, rec.code || 'FUNCTION_ERROR');
+    const code = rec.code || 'FUNCTION_ERROR';
+    let cleanMsg = (rec.message || 'Operation failed').replace(/^FirebaseError:\s*/i, '').trim();
+    if (!cleanMsg || cleanMsg.toLowerCase() === 'internal' || /^internal\s*\[\d+\]$/i.test(cleanMsg)) {
+      cleanMsg = 'Server operation could not be completed. Please retry or check your connection.';
+    }
+    return new FunctionCallError(cleanMsg, code);
   }
   return new FunctionCallError('Unexpected error calling backend');
 }
@@ -243,6 +247,63 @@ export async function callPosterImage(params: {
       height?: number;
       version?: string;
     }>(fns, 'posterImage')(sessionNonce ? { ...params, sessionNonce } : params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callGetAdminBank() {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<unknown, import('../types').AdminBankPayload>(fns, 'getAdminBank')({});
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callInspectTeam(runId: string, team: string) {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<{ runId: string; team: string }, import('../types').TeamWorkspace>(
+      fns,
+      'inspectTeam'
+    )({ runId, team });
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callImportRosterAndProvision(params: {
+  teams: Array<{
+    id: string;
+    name: string;
+    email: string;
+    set: string;
+    members?: string[];
+    details?: Record<string, string>;
+  }>;
+  resetPasswords?: boolean;
+}): Promise<{
+  ok: boolean;
+  count: number;
+  credentials: Array<{ id: string; name: string; email: string; set: string; password: string }>;
+}> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<
+      typeof params,
+      {
+        ok: boolean;
+        count: number;
+        credentials: Array<{ id: string; name: string; email: string; set: string; password: string }>;
+      }
+    >(fns, 'importRosterAndProvision')(params);
     return res.data;
   } catch (err) {
     throw normalizeCallableError(err);

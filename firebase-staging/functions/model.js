@@ -16,13 +16,46 @@ export const brand = {
   host: 'AWS STUDENT BUILDERS GROUP',
 };
 
-export function blankTeam(runId, { id, name, set }) {
+export const STATIONS = [
+  { id: 'Library', label: 'Library', tasks: ['F01', 'F02'] },
+  { id: 'Sports', label: 'Sports', tasks: ['F03', 'F04'] },
+  { id: 'A001', label: 'A001', tasks: ['F05'] },
+  { id: 'SH1', label: 'SH1', tasks: ['F06', 'F07'] },
+  { id: 'A004', label: 'A004', tasks: ['F08', 'F09', 'F10'] },
+  { id: 'Cafeteria', label: 'Cafeteria', tasks: ['F11', 'F12'] },
+];
+
+export const DEFAULT_STATION_ORDER = STATIONS.map((s) => s.id);
+
+export function generateBalancedStationRoutes(count) {
+  const base = [...DEFAULT_STATION_ORDER];
+  // Shuffle base once per run so consecutive runs have fresh route permutations
+  for (let i = base.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [base[i], base[j]] = [base[j], base[i]];
+  }
+  const routes = [];
+  for (let idx = 0; idx < count; idx++) {
+    const shift = idx % base.length;
+    const rotated = [...base.slice(shift), ...base.slice(0, shift)];
+    if (Math.floor(idx / base.length) % 2 === 1) {
+      // Alternate mirror on odd cycles for even stronger load balancing
+      routes.push([...rotated].reverse());
+    } else {
+      routes.push(rotated);
+    }
+  }
+  return routes;
+}
+
+export function blankTeam(runId, { id, name, set, stationOrder }) {
   return {
     schema: 2,
     runId,
     id,
     name,
     set,
+    stationOrder: Array.isArray(stationOrder) && stationOrder.length === 6 ? stationOrder : [...DEFAULT_STATION_ORDER],
     stage: 'UNLOCK',
     ready: false,
     solved: [],
@@ -54,6 +87,21 @@ export function elapsed(run, now) {
   );
 }
 
+export function activeStationInfo(team, bank) {
+  const order = Array.isArray(team.stationOrder) && team.stationOrder.length > 0 ? team.stationOrder : DEFAULT_STATION_ORDER;
+  const completed = new Set(team.completed || []);
+  for (const stationId of order) {
+    const blockTasks = bank.tasks
+      .filter((t) => t.station === stationId)
+      .sort((a, b) => (a.stationOrder || 0) - (b.stationOrder || 0) || a.id.localeCompare(b.id));
+    const nextInBlock = blockTasks.find((t) => !completed.has(t.id));
+    if (nextInBlock) {
+      return { stationId, nextTaskId: nextInBlock.id, blockTasks };
+    }
+  }
+  return { stationId: null, nextTaskId: null, blockTasks: [] };
+}
+
 export function currentTasks(team, run, bank) {
   const tasks = bank.tasks;
   if (team.stage === 'SEQUENTIAL') {
@@ -62,7 +110,11 @@ export function currentTasks(team, run, bank) {
     return next ? [next] : [];
   }
   if (team.stage === 'OPEN') {
-    return tasks.filter((t) => !team.completed.includes(t.id));
+    const completed = new Set(team.completed || []);
+    const openTech = tasks.filter((t) => t.id.startsWith('T') && !completed.has(t.id));
+    const { nextTaskId } = activeStationInfo(team, bank);
+    const nextPhysical = nextTaskId ? tasks.filter((t) => t.id === nextTaskId) : [];
+    return [...openTech, ...nextPhysical];
   }
   return [];
 }
@@ -113,6 +165,7 @@ export function ranking(teams, number, policy) {
     rows.slice(0, split).some((t) => t[field] === null);
   return {
     rows: rows.map((t, i) => ({
+      rank: i + 1,
       id: t.id,
       name: t.name,
       at: number === 1 ? t.cp1At : t.cp2At,
@@ -161,6 +214,7 @@ export function standings(team) {
     id,
     name,
     set,
+    stationOrder: Array.isArray(team.stationOrder) ? team.stationOrder : DEFAULT_STATION_ORDER,
     stage,
     ready: Boolean(ready),
     score,
@@ -230,12 +284,19 @@ export function workspace(team, run, bank) {
       solved: isSolved,
       char: isSolved ? team.solved[idx] : null,
       prompt: unlocked ? item.prompt : null,
+      hint: unlocked ? (item.hint || '') : null,
     };
   });
+  const activeStation = activeStationInfo(team, bank);
   return {
     ...team,
     posterVersion: run.posterVersion ?? null,
-    question: team.stage === 'UNLOCK' && q ? { id: q.id, prompt: q.prompt, order: team.solved.length + 1 } : null,
+    stationOrder: Array.isArray(team.stationOrder) ? team.stationOrder : DEFAULT_STATION_ORDER,
+    activeStation: activeStation.stationId,
+    question:
+      team.stage === 'UNLOCK' && q
+        ? { id: q.id, prompt: q.prompt, hint: q.hint || '', order: team.solved.length + 1 }
+        : null,
     round1Dossiers,
     tasks: currentTasks(team, run, bank).map(publicTask),
     grid: buildAll25Grid(team, run, bank),

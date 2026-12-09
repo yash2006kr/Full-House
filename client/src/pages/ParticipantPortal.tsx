@@ -828,8 +828,15 @@ export function ParticipantPortal() {
           >
             <ShieldAlert className="w-11 h-11 text-[#B4232C] mx-auto" />
             <h2 className="text-xl font-extrabold text-[#B4232C]">
-              {team.eliminationReason || 'Team Eliminated at Checkpoint'}
+              {team.eliminationReason?.includes('Checkpoint 2') || team.cp2Rank
+                ? 'ROUND 2 COMPLETED — YOU WERE NOT SELECTED FOR THE NEXT ROUND.'
+                : team.eliminationReason || 'Team Eliminated at Checkpoint'}
             </h2>
+            {(team.cp2Rank || team.cp1Rank) && (
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-[#B4232C]/30 text-xs font-extrabold text-[#B4232C]">
+                Finalized Rank: #{team.cp2Rank || team.cp1Rank}
+              </div>
+            )}
             <p className="text-sm text-[#4E6272] max-w-lg mx-auto">
               Your team cannot submit further tasks. All confirmed tasks, scores, warnings, and collected fragments from this run are preserved below.
             </p>
@@ -875,6 +882,21 @@ export function ParticipantPortal() {
             )}
             {viewTab === 'ROUND3' && round3Unlocked && (
               <ErrorBoundary sectionName="Round 3 Reveal" compact>
+                <div className="mb-4 rounded-2xl border-2 border-[#2E6F5E] bg-[#E8F5EF] p-4 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm sm:text-base font-extrabold text-[#1D5B4B]">
+                      CONGRATULATIONS! YOU HAVE QUALIFIED FOR ROUND 3!
+                    </div>
+                    <p className="text-xs text-[#24594B]">
+                      Rearrange all 16 fragments inside the single 4×4 matrix and submit before the other finalists.
+                    </p>
+                  </div>
+                  {team.cp2Rank && (
+                    <span className="px-3 py-1 rounded-full bg-white border border-[#2E6F5E]/30 text-xs font-extrabold text-[#1D5B4B]">
+                      CP2 Rank #{team.cp2Rank}
+                    </span>
+                  )}
+                </div>
                 <Round3Reveal team={team} event={publicEvent} />
               </ErrorBoundary>
             )}

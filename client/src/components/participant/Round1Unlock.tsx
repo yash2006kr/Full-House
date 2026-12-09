@@ -252,6 +252,11 @@ export function Round1Unlock({
             <p className="text-base text-[#17364C] font-medium leading-relaxed whitespace-pre-wrap break-words">
               {activeDossier.prompt}
             </p>
+            {activeDossier.hint && (
+              <p className="text-xs sm:text-sm italic text-[#5A6E7E] bg-[#FFFDF8] border border-[#E8DCC0] rounded-xl px-3.5 py-2">
+                Hint: {activeDossier.hint}
+              </p>
+            )}
           </div>
 
           {!activeDossier.solved ? (

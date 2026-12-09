@@ -15,11 +15,13 @@ import * as XLSX from 'xlsx';
 import {
   callCommand,
   callGenerateDefaultPoster,
+  callImportRosterAndProvision,
   callPosterImage,
   callPublishPoster,
   FunctionCallError,
   type PosterManifestTile,
 } from '../../lib/firebase';
+import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { formatDurationMs, formatLocalTime } from '../../lib/time';
 import { useToast } from '../ui/ToastProvider';
 import { FragmentImage, clearPosterFragmentCache } from '../FragmentImage';
@@ -48,6 +50,7 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
     revision: string;
   } | null>(null);
   const [cp2Preview, setCp2Preview] = useState<typeof cp1Preview>(null);
+  const [confirmCp2Open, setConfirmCp2Open] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function loadPreview(num: 1 | 2) {
@@ -213,27 +216,38 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
               onClick={() => void loadPreview(2)}
               className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-xs font-bold text-[#8F6510] cursor-pointer disabled:opacity-45"
             >
-              Preview CP2 Ranking
+              PREVIEW CHECKPOINT 2 RESULTS
             </button>
             {cp2Preview && !event?.cp2 && (
               <button
                 type="button"
                 disabled={busy || cp2Preview.blocked}
-                onClick={() => void confirmCheckpoint(2)}
+                onClick={() => setConfirmCp2Open(true)}
                 className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold cursor-pointer disabled:opacity-45"
               >
-                Confirm &amp; Open Round 3
+                CONFIRM CHECKPOINT 2 &amp; ELIMINATE BOTTOM 5
               </button>
             )}
           </div>
         </div>
 
         <div className="text-xs font-semibold text-[#4E6272]">
-          Status: <strong>{event?.cp2 ? 'FINALIZED (Round 3 Open)' : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
+          Status: <strong>{event?.cp2 ? 'FINALIZED (Round 3 Open — Top 20 Qualified)' : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
         </div>
 
         {cp2Preview && (
           <div className="space-y-2">
+            <div className="flex flex-wrap gap-3 text-xs font-bold text-[#17364C]">
+              <span className="px-2.5 py-1 rounded-full bg-[#E8F5EF] text-[#1D5B4B]">
+                Qualifying (Top {cp2Preview.rows.filter((r) => r.qualified).length})
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-[#FEECEC] text-[#B4232C]">
+                Eliminated (Bottom {cp2Preview.rows.filter((r) => !r.qualified).length})
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-[#FFF9EE] text-[#8F6510]">
+                Pending: {cp2Preview.pendingCount}
+              </span>
+            </div>
             {cp2Preview.blocked && (
               <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
                 Finalization blocked by policy: {cp2Preview.pendingCount} team(s) still working on 25/25{cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}.
@@ -246,7 +260,8 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
                     <th className="px-3 py-2">#</th>
                     <th className="px-3 py-2">Team</th>
                     <th className="px-3 py-2">Tasks</th>
-                    <th className="px-3 py-2">CP2 Stopped Time</th>
+                    <th className="px-3 py-2">Completed At</th>
+                    <th className="px-3 py-2">CP2 Elapsed</th>
                     <th className="px-3 py-2">Projected</th>
                   </tr>
                 </thead>
@@ -256,6 +271,7 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
                       <td className="px-3 py-2 font-mono">{idx + 1}</td>
                       <td className="px-3 py-2 font-bold">{r.name}</td>
                       <td className="px-3 py-2 font-mono">{r.count}/25</td>
+                      <td className="px-3 py-2 font-mono text-[11px]">{r.at ? formatLocalTime(new Date(r.at).toISOString()) : '—'}</td>
                       <td className="px-3 py-2 font-mono">{r.elapsed !== null ? formatDurationMs(r.elapsed) : 'Running'}</td>
                       <td className="px-3 py-2">
                         <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${r.qualified ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FEECEC] text-[#B4232C]'}`}>
@@ -270,6 +286,19 @@ export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmCp2Open}
+        title="Confirm Checkpoint 2 & Eliminate Bottom 5?"
+        description="This will freeze Checkpoint 2, qualify the top 20 teams for Round 3, eliminate the bottom 5 teams, and update all participant portals in real time."
+        confirmLabel="Confirm Checkpoint 2"
+        variant="danger"
+        onCancel={() => setConfirmCp2Open(false)}
+        onConfirm={async () => {
+          setConfirmCp2Open(false);
+          await confirmCheckpoint(2);
+        }}
+      />
     </div>
   );
 }
@@ -440,14 +469,47 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
   const { pushToast } = useToast();
   const [pasteCsv, setPasteCsv] = useState('');
   const [busy, setBusy] = useState(false);
+  const [previewRows, setPreviewRows] = useState<RosterTeamRow[] | null>(null);
+  const [previewErrors, setPreviewErrors] = useState<string[]>([]);
+  const [resetPasswords, setResetPasswords] = useState(false);
+  const [provisionedCreds, setProvisionedCreds] = useState<
+    Array<{ id: string; name: string; email: string; set: string; password: string }> | null
+  >(null);
 
-  async function submitRoster(rows: RosterTeamRow[]) {
+  function validateAndStage(rows: RosterTeamRow[]) {
+    const errs: string[] = [];
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+    const seenEmails = new Set<string>();
+    rows.forEach((r, idx) => {
+      if (!r.id) errs.push(`Row ${idx + 1}: Missing team_id`);
+      if (!r.name) errs.push(`Row ${idx + 1}: Missing team_name`);
+      if (!/^\S+@\S+\.\S+$/.test(r.email)) errs.push(`Row ${idx + 1} (${r.name}): Invalid email "${r.email}"`);
+      if (seenIds.has(r.id.toLowerCase())) errs.push(`Duplicate team_id: ${r.id}`);
+      if (seenNames.has(r.name.toLowerCase())) errs.push(`Duplicate team_name: ${r.name}`);
+      if (seenEmails.has(r.email.toLowerCase())) errs.push(`Duplicate login_email: ${r.email}`);
+      seenIds.add(r.id.toLowerCase());
+      seenNames.add(r.name.toLowerCase());
+      seenEmails.add(r.email.toLowerCase());
+    });
+    setPreviewRows(rows);
+    setPreviewErrors(errs);
+    setProvisionedCreds(null);
+  }
+
+  async function confirmImportProvision() {
+    if (!previewRows || previewRows.length === 0 || previewErrors.length > 0) return;
     setBusy(true);
     try {
-      await callCommand({ action: 'roster', teams: rows });
-      pushToast('success', `Saved ${rows.length} teams to private/roster!`);
+      const res = await callImportRosterAndProvision({
+        teams: previewRows,
+        resetPasswords,
+      });
+      setProvisionedCreds(res.credentials);
+      setPreviewRows(null);
+      pushToast('success', `Provisioned & saved ${res.count} teams to Firebase Auth + Roster!`);
     } catch (err) {
-      pushToast('error', err instanceof FunctionCallError ? err.message : 'Roster update failed');
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Roster import failed');
     } finally {
       setBusy(false);
     }
@@ -456,18 +518,46 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
   function handleFileImport(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    file.arrayBuffer().then((buf) => {
-      const wb = XLSX.read(buf);
-      const sheet = wb.Sheets[wb.SheetNames[0]];
-      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
-      const parsed: RosterTeamRow[] = rawRows.map((r, i) => ({
-        id: String(r.id || `team-${String(i + 1).padStart(2, '0')}`).trim(),
-        name: String(r.name || r['Team Name'] || `Team ${i + 1}`).trim(),
-        email: String(r.email || r['Leader Email'] || '').trim().toLowerCase(),
-        set: String(r.set || ((i % 3) + 1)),
-      }));
-      void submitRoster(parsed);
-    }).catch(() => pushToast('error', 'Unable to parse spreadsheet'));
+    file
+      .arrayBuffer()
+      .then((buf) => {
+        const wb = XLSX.read(buf);
+        const sheetName = wb.Sheets['Teams'] ? 'Teams' : wb.SheetNames[0];
+        const sheet = wb.Sheets[sheetName];
+        const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+        const parsed: RosterTeamRow[] = rawRows
+          .map((r, i) => {
+            const id = String(r.team_id || r.id || `FH${String(i + 1).padStart(3, '0')}`).trim();
+            const name = String(r.team_name || r.name || r['Team Name'] || '').trim();
+            const email = String(r.login_email || r.email || r.leader_email || r['Leader Email'] || '')
+              .trim()
+              .toLowerCase();
+            const rawSet = String(r.set || r.round1_set || '').trim();
+            const set = ['1', '2', '3'].includes(rawSet) ? rawSet : String((i % 3) + 1);
+            const members = [r.leader_name, r.member_2_name, r.member_3_name]
+              .map((m) => String(m || '').trim())
+              .filter(Boolean);
+            const details: Record<string, string> = {};
+            for (const k of [
+              'leader_name',
+              'leader_usn',
+              'leader_department',
+              'leader_phone',
+              'member_2_name',
+              'member_2_usn',
+              'member_2_phone',
+              'member_3_name',
+              'member_3_usn',
+              'member_3_phone',
+            ]) {
+              if (r[k]) details[k] = String(r[k]).trim();
+            }
+            return { id, name, email, set, members, details };
+          })
+          .filter((r) => r.name || r.email);
+        validateAndStage(parsed);
+      })
+      .catch(() => pushToast('error', 'Unable to parse spreadsheet'));
   }
 
   function handleParseCsv() {
@@ -475,26 +565,42 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
     const parsed: RosterTeamRow[] = lines.map((line, i) => {
       const [name, email, set] = line.split(',').map((s) => s.trim());
       return {
-        id: `team-${String(i + 1).padStart(2, '0')}`,
+        id: `FH${String(i + 1).padStart(3, '0')}`,
         name: name || `Team ${i + 1}`,
         email: (email || '').toLowerCase(),
         set: set && ['1', '2', '3'].includes(set) ? set : String((i % 3) + 1),
       };
     });
-    void submitRoster(parsed);
+    validateAndStage(parsed);
   }
 
-  function seed30SampleTeams() {
-    const sample = Array.from({ length: 30 }, (_, idx) => {
-      const n = idx + 1;
-      return {
-        id: `team-${String(n).padStart(2, '0')}`,
-        name: `Team ${String(n).padStart(2, '0')}`,
-        email: `team${String(n).padStart(2, '0')}@dbit.edu`,
-        set: String((idx % 3) + 1),
-      };
-    });
-    void submitRoster(sample);
+  function exportRosterXlsx() {
+    const ws = XLSX.utils.json_to_sheet(
+      roster.map((r) => ({
+        team_id: r.id,
+        team_name: r.name,
+        login_email: r.email,
+        set: r.set,
+        members: (r.members || []).join(', '),
+      }))
+    );
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Teams');
+    XLSX.writeFile(wb, 'full-house-roster.xlsx');
+  }
+
+  function downloadCredsCsv() {
+    if (!provisionedCreds) return;
+    const csv = ['team_id,team_name,login_email,set,password']
+      .concat(provisionedCreds.map((c) => `${c.id},"${c.name.replace(/"/g, '""')}",${c.email},${c.set},${c.password}`))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'fullhouse-team-credentials-PRIVATE.csv';
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   return (
@@ -503,32 +609,117 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#004B59]" /> Master Team Roster ({roster.length} teams)
+              <Users className="w-4 h-4 text-[#004B59]" /> Teams &amp; Roster Import ({roster.length} teams)
             </h3>
-            <p className="text-xs text-[#5A6E7E]">Preserved safely across all Event Resets &amp; new runs.</p>
+            <p className="text-xs text-[#5A6E7E]">
+              Upload <span className="font-mono">FULL_HOUSE_30_TEAM_ROSTER_IMPORT_Nexus1_Nexus2.xlsx</span> to validate, preview, and provision Firebase Auth accounts.
+            </p>
           </div>
           <div className="flex flex-wrap gap-2">
             <label className="px-3.5 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5">
-              <FileUp className="w-3.5 h-3.5 text-[#D9AE39]" /> Import Excel/CSV
+              <FileUp className="w-3.5 h-3.5 text-[#D9AE39]" /> Upload Excel / CSV
               <input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleFileImport} />
             </label>
             <button
               type="button"
-              disabled={busy}
-              onClick={seed30SampleTeams}
-              className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer"
+              onClick={exportRosterXlsx}
+              className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
             >
-              Seed 30 Sample Teams
+              <Download className="w-3.5 h-3.5" /> Export Roster (.xlsx)
             </button>
           </div>
         </div>
 
+        {previewRows && (
+          <div className="rounded-xl border-2 border-[#D9AE39] bg-[#FFFDF8] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-extrabold text-[#17364C]">
+                Import Preview ({previewRows.length} teams detected)
+              </div>
+              <div className="flex items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4E6272]">
+                  <input
+                    type="checkbox"
+                    checked={resetPasswords}
+                    onChange={(e) => setResetPasswords(e.target.checked)}
+                  />
+                  Regenerate passwords for existing accounts
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewRows(null);
+                    setPreviewErrors([]);
+                  }}
+                  className="px-2.5 py-1 rounded border border-[#D7C9AA] text-xs font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || previewErrors.length > 0}
+                  onClick={() => void confirmImportProvision()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#2E6F5E] text-white text-xs font-extrabold cursor-pointer disabled:opacity-45"
+                >
+                  {busy ? 'Provisioning...' : `Confirm & Provision ${previewRows.length} Teams`}
+                </button>
+              </div>
+            </div>
+            {previewErrors.length > 0 && (
+              <div className="p-3 rounded-lg bg-[#FEECEC] border border-[#B4232C]/35 text-xs text-[#B4232C] space-y-1">
+                {previewErrors.map((err, i) => (
+                  <div key={i}>• {err}</div>
+                ))}
+              </div>
+            )}
+            <div className="overflow-x-auto max-h-64 border border-[#EFE7D6] rounded-lg bg-white">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#FFF9EE] font-bold">
+                  <tr>
+                    <th className="px-2.5 py-1.5">ID</th>
+                    <th className="px-2.5 py-1.5">Team Name</th>
+                    <th className="px-2.5 py-1.5">Login Email</th>
+                    <th className="px-2.5 py-1.5">Set</th>
+                    <th className="px-2.5 py-1.5">Members</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE7D6]">
+                  {previewRows.map((t) => (
+                    <tr key={t.id}>
+                      <td className="px-2.5 py-1.5 font-mono">{t.id}</td>
+                      <td className="px-2.5 py-1.5 font-bold">{t.name}</td>
+                      <td className="px-2.5 py-1.5">{t.email}</td>
+                      <td className="px-2.5 py-1.5 font-mono">#{t.set}</td>
+                      <td className="px-2.5 py-1.5 text-[#5A6E7E]">{(t.members || []).join(', ')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {provisionedCreds && (
+          <div className="rounded-xl border border-[#2E6F5E] bg-[#E8F5EF] p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs font-bold text-[#1D5B4B]">
+              Provisioned {provisionedCreds.length} team accounts. Download the temporary credentials CSV now (never commit to Git).
+            </div>
+            <button
+              type="button"
+              onClick={downloadCredsCsv}
+              className="px-3.5 py-2 rounded-lg bg-[#1D5B4B] text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Download Credentials CSV
+            </button>
+          </div>
+        )}
+
         <div className="space-y-2">
           <textarea
-            rows={4}
+            rows={3}
             value={pasteCsv}
             onChange={(e) => setPasteCsv(e.target.value)}
-            placeholder="Team Name, leader@dbit.edu, 1&#10;Cyber Foxes, fox@dbit.edu, 2"
+            placeholder="Team Name, leader@dbit.edu, 1&#10;Nexus1, leader1@dbit.edu, 2"
             className="w-full p-3 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-xs"
           />
           <button
@@ -537,7 +728,7 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
             onClick={handleParseCsv}
             className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer disabled:opacity-45"
           >
-            Save Pasted Roster
+            Preview Pasted CSV
           </button>
         </div>
 
@@ -547,8 +738,9 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
               <tr>
                 <th className="px-3 py-2">ID</th>
                 <th className="px-3 py-2">Team Name</th>
-                <th className="px-3 py-2">Leader Email</th>
+                <th className="px-3 py-2">Login Email</th>
                 <th className="px-3 py-2">R1 Set</th>
+                <th className="px-3 py-2">Members</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EFE7D6]">
@@ -558,6 +750,7 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
                   <td className="px-3 py-2 font-bold">{t.name}</td>
                   <td className="px-3 py-2">{t.email}</td>
                   <td className="px-3 py-2 font-mono">Set #{t.set}</td>
+                  <td className="px-3 py-2 text-[#5A6E7E]">{(t.members || []).join(', ') || '—'}</td>
                 </tr>
               ))}
             </tbody>
@@ -570,9 +763,11 @@ export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
 
 /* ==================== VOLUNTEERS & SCAN HISTORY ==================== */
 export function VolunteersAndScansPanel({
+  runId,
   staffList,
   scans,
 }: {
+  runId: string | null;
   staffList: StaffProfile[];
   scans: ScanLogEntry[];
 }) {
@@ -581,6 +776,7 @@ export function VolunteersAndScansPanel({
   const [station, setStation] = useState('*');
   const [displayName, setDisplayName] = useState('');
   const [role, setRole] = useState<'volunteer' | 'disabled'>('volunteer');
+  const [scanFilter, setScanFilter] = useState<'ALL' | 'APPROVED' | 'FAILED' | 'DUPLICATE' | 'REVOKED'>('ALL');
 
   async function saveStaff(e: React.FormEvent) {
     e.preventDefault();
@@ -594,11 +790,36 @@ export function VolunteersAndScansPanel({
     }
   }
 
+  async function handleRevokeScan(s: ScanLogEntry) {
+    if (!runId || !s.team || !s.task) return;
+    try {
+      await callCommand({
+        action: 'revokeScan',
+        runId,
+        team: s.team,
+        task: s.task,
+        scanId: s.id,
+        reason: 'Admin revoked QR approval',
+      });
+      pushToast('success', `Revoked ${s.task} approval for ${s.teamName || s.team}`);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to revoke approval');
+    }
+  }
+
+  const filteredScans = scans.filter((s) => {
+    if (scanFilter === 'ALL') return true;
+    if (scanFilter === 'REVOKED') return Boolean(s.revoked);
+    if (scanFilter === 'APPROVED') return s.outcome === 'APPROVED' && !s.revoked;
+    if (scanFilter === 'DUPLICATE') return s.outcome === 'ALREADY_APPROVED';
+    return s.outcome !== 'APPROVED' && s.outcome !== 'ALREADY_APPROVED';
+  });
+
   return (
     <div className="space-y-5">
       <div className="saas-card p-5 space-y-4">
         <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-[#004B59]" /> Volunteer Accounts &amp; Station Locks
+          <ShieldCheck className="w-4 h-4 text-[#004B59]" /> Volunteer Accounts &amp; Station Locks ({staffList.filter((s) => s.role !== 'admin').length})
         </h3>
         <form onSubmit={saveStaff} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
           <input
@@ -615,9 +836,9 @@ export function VolunteersAndScansPanel({
             className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
           />
           <select value={station} onChange={(e) => setStation(e.target.value)} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
-            <option value="*">* (All Stations)</option>
-            {Array.from({ length: 12 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`).map((c) => (
-              <option key={c} value={c}>Station {c}</option>
+            <option value="*">* (Roaming / All Stations)</option>
+            {['Library', 'Sports', 'A001', 'SH1', 'A004', 'Cafeteria'].map((c) => (
+              <option key={c} value={c}>Station: {c}</option>
             ))}
           </select>
           <select value={role} onChange={(e) => setRole(e.target.value as 'volunteer' | 'disabled')} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
@@ -634,10 +855,10 @@ export function VolunteersAndScansPanel({
             <div key={s.uid} className="py-2 flex flex-wrap justify-between gap-2">
               <div>
                 <strong>{s.displayName || s.email || s.uid}</strong>{' '}
-                <span className="font-mono text-[11px] text-[#5A6E7E]">({s.uid})</span>
+                <span className="font-mono text-[11px] text-[#5A6E7E]">({s.email || s.uid})</span>
               </div>
               <div className="font-mono">
-                {s.role.toUpperCase()} &bull; Station {s.station}
+                {s.role.toUpperCase()} &bull; Station: {s.station}
               </div>
             </div>
           ))}
@@ -645,7 +866,23 @@ export function VolunteersAndScansPanel({
       </div>
 
       <div className="saas-card p-5 space-y-3">
-        <h3 className="text-sm font-extrabold text-[#17364C]">Live Volunteer Scan History ({scans.length})</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold text-[#17364C]">Live Volunteer Scan History ({filteredScans.length})</h3>
+          <div className="flex flex-wrap gap-1.5">
+            {(['ALL', 'APPROVED', 'DUPLICATE', 'FAILED', 'REVOKED'] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setScanFilter(f)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                  scanFilter === f ? 'bg-[#004B59] text-[#FFF4DF]' : 'bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]'
+                }`}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        </div>
         <div className="overflow-x-auto max-h-96">
           <table className="w-full text-left text-xs">
             <thead className="bg-[#FFF9EE] font-bold">
@@ -653,16 +890,30 @@ export function VolunteersAndScansPanel({
                 <th className="px-3 py-2">Time</th>
                 <th className="px-3 py-2">Volunteer</th>
                 <th className="px-3 py-2">Team / Task</th>
+                <th className="px-3 py-2">Station</th>
                 <th className="px-3 py-2">Outcome</th>
+                <th className="px-3 py-2 text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EFE7D6]">
-              {scans.map((s) => (
+              {filteredScans.map((s) => (
                 <tr key={s.id}>
                   <td className="px-3 py-2 font-mono">{formatLocalTime(new Date(s.at).toISOString())}</td>
                   <td className="px-3 py-2">{s.volunteerName || s.uid}</td>
                   <td className="px-3 py-2">{s.teamName ? `${s.teamName} (${s.task})` : '—'}</td>
-                  <td className="px-3 py-2 font-bold">{s.outcome}</td>
+                  <td className="px-3 py-2 font-mono">{s.station || '—'}</td>
+                  <td className="px-3 py-2 font-bold">{s.revoked ? 'REVOKED' : s.outcome}</td>
+                  <td className="px-3 py-2 text-right">
+                    {runId && s.outcome === 'APPROVED' && !s.revoked && s.team && s.task && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeScan(s)}
+                        className="px-2 py-1 rounded bg-[#FEECEC] text-[#B4232C] text-[11px] font-bold cursor-pointer"
+                      >
+                        Revoke
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

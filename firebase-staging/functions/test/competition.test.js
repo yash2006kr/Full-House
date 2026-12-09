@@ -37,7 +37,7 @@ function harness(posterTiles, policyOverride = policy) {
     Object.entries({
       'staff/host': { role: 'admin', displayName: 'Host Admin', station: '*' },
       'staff/helper': { role: 'volunteer', displayName: 'Roaming Vol', station: '*' },
-      'staff/volF01': { role: 'volunteer', displayName: 'F01 Vol', station: 'F01' },
+      'staff/volLibrary': { role: 'volunteer', displayName: 'Library Vol', station: 'Library' },
       ...Object.fromEntries(Object.entries(teamAccts).map(([k, v]) => ['teamAccounts/' + k, v])),
       'private/roster': { teams: rows },
       'private/config': { policy: policyOverride, posterVersion: 'v1' },
@@ -196,19 +196,33 @@ test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independen
   await h.call('host', 'startCP2');
   let firstStop;
   for (let i = 0; i < 25; i++) {
-    const tasks = bank.tasks.slice(10);
-    if (i % 2) tasks.reverse();
-    for (const t of tasks) {
-      if (t.answers) {
-        assert.equal((await h.player(i, 'answer', { task: t.id, answer: 'wrong' })).correct, false);
-        const ans = t.id === 'T12' ? 'i\ni\ni\ni\n' : t.answers[0];
-        assert.ok((await h.player(i, 'answer', { task: t.id, answer: ans })).correct);
-      } else {
+    // 1. Technical T11..T13 in any order
+    const techOpen = bank.tasks.slice(10, 13);
+    if (i % 2) techOpen.reverse();
+    for (const t of techOpen) {
+      assert.equal((await h.player(i, 'answer', { task: t.id, answer: 'wrong' })).correct, false);
+      const ans = t.id === 'T12' ? 'i\ni\ni\ni\n' : t.answers[0];
+      assert.ok((await h.player(i, 'answer', { task: t.id, answer: ans })).correct);
+    }
+    // 2. Physical F01..F12 in team-specific consecutive stationOrder
+    const route = h.team(i).stationOrder;
+    assert.equal(route.length, 6);
+    if (i === 0) {
+      // Out-of-order station task must be rejected
+      const laterStation = route[1];
+      const laterTask = bank.tasks.find((x) => x.station === laterStation);
+      await assert.rejects(h.player(0, 'qr', { task: laterTask.id }), /Physical task unavailable/);
+    }
+    for (const stationId of route) {
+      const blockTasks = bank.tasks
+        .filter((x) => x.station === stationId)
+        .sort((a, b) => (a.stationOrder || 0) - (b.stationOrder || 0));
+      for (const t of blockTasks) {
         const { token } = await h.player(i, 'qr', { task: t.id });
         assert.match(token, /^FH1:[A-Z0-9]{8}\.[A-Z2-9]{16}$/);
-        if (t.id === 'F02' && i === 0) {
+        if (t.station === 'Sports' && i === 0) {
           // Wrong station volunteer gets UNAUTHORIZED without consuming QR
-          assert.equal((await h.call('volF01', 'scan', { token })).outcome, 'UNAUTHORIZED');
+          assert.equal((await h.call('volLibrary', 'scan', { token })).outcome, 'UNAUTHORIZED');
         }
         assert.equal((await h.call('helper', 'scan', { token })).outcome, 'APPROVED');
         assert.equal((await h.call('helper', 'scan', { token })).outcome, 'ALREADY_APPROVED');

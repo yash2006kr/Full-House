@@ -11,6 +11,8 @@ import {
   currentTasks,
   finishTask,
   leaseAvailable,
+  generateBalancedStationRoutes,
+  DEFAULT_STATION_ORDER,
   requireState as need,
 } from './model.js';
 
@@ -85,6 +87,11 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     'selectPoster',
     'adjustScore',
     'reinstate',
+    'rebalanceSets',
+    'reopenTask',
+    'revokeScan',
+    'updateTeamRoute',
+    'extendTime',
   ];
   if (adminActions.includes(action)) {
     need(admin, 'Administrator required');
@@ -126,8 +133,10 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     tx.set(base, run);
     tx.set(base + '/private/roster', roster);
     tx.set(base + '/private/bank', { sets: bank.sets, tasks: bank.tasks });
-    for (const row of teams) {
-      const team = blankTeam(id, row);
+    const routes = generateBalancedStationRoutes(teams.length);
+    for (let i = 0; i < teams.length; i++) {
+      const row = teams[i];
+      const team = blankTeam(id, { ...row, stationOrder: row.stationOrder || routes[i] });
       tx.set(base + '/teams/' + row.id, workspace(team, run, bank));
       tx.set(base + '/standings/' + row.id, standings(team));
     }
@@ -384,6 +393,122 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     return result({ ok: true, score: target.score });
   }
 
+  if (action === 'rebalanceSets') {
+    need(run.status === 'PREPARED', 'Rebalance Riddle Sets is available before Round 1 starts');
+    const updatedRoster = roster.teams.map((m, idx) => ({ ...m, set: String((idx % 3) + 1) }));
+    tx.set('private/roster', { ...roster, teams: updatedRoster, updatedAt: now });
+    tx.set(base + '/private/roster', { ...roster, teams: updatedRoster, updatedAt: now });
+    for (const m of updatedRoster) {
+      const t = await tx.get(base + '/teams/' + m.id);
+      if (t) {
+        t.set = m.set;
+        save(t);
+      }
+    }
+    record(action, { count: updatedRoster.length });
+    return result({ ok: true, count: updatedRoster.length });
+  }
+
+  if (action === 'reopenTask') {
+    need(safeId(input.team) && safeId(input.task), 'Team and task ID required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const taskId = input.task;
+    need(Array.isArray(target.completed) && target.completed.includes(taskId), 'Task is not currently completed');
+    target.completed = target.completed.filter((id) => id !== taskId);
+    if (target.taskCompletedAt && typeof target.taskCompletedAt === 'object') {
+      const nextCompletedAt = { ...target.taskCompletedAt };
+      delete nextCompletedAt[taskId];
+      target.taskCompletedAt = nextCompletedAt;
+    }
+    const pts = run.policy?.taskPoints ?? 1;
+    target.score = Math.max(0, (target.score || 0) - pts);
+    const tile = poster?.tiles?.find((x) => x.task === taskId);
+    if (tile && Array.isArray(target.fragments)) {
+      target.fragments = target.fragments.filter((fid) => fid !== tile.id);
+    }
+    if (target.completed.length < 10) {
+      target.cp1At = null;
+      target.cp1Elapsed = null;
+      if (target.stage !== 'ELIMINATED') target.stage = 'SEQUENTIAL';
+    } else if (target.completed.length < 25) {
+      target.cp2At = null;
+      target.cp2Elapsed = null;
+      if (target.stage !== 'ELIMINATED') target.stage = run.cp1 ? 'OPEN' : 'CP1_WAIT';
+    }
+    save(target);
+    record(action, { team: target.id, task: taskId, reason: String(input.reason || 'Admin task reopen') });
+    return result({ ok: true, stage: target.stage, completedCount: target.completed.length });
+  }
+
+  if (action === 'revokeScan') {
+    need(safeId(input.team) && safeId(input.task), 'Team and task required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const taskId = input.task;
+    if (Array.isArray(target.completed) && target.completed.includes(taskId)) {
+      target.completed = target.completed.filter((id) => id !== taskId);
+      if (target.taskCompletedAt && typeof target.taskCompletedAt === 'object') {
+        const nextCompletedAt = { ...target.taskCompletedAt };
+        delete nextCompletedAt[taskId];
+        target.taskCompletedAt = nextCompletedAt;
+      }
+      const pts = run.policy?.taskPoints ?? 1;
+      target.score = Math.max(0, (target.score || 0) - pts);
+      const tile = poster?.tiles?.find((x) => x.task === taskId);
+      if (tile && Array.isArray(target.fragments)) {
+        target.fragments = target.fragments.filter((fid) => fid !== tile.id);
+      }
+      if (target.completed.length < 25) {
+        target.cp2At = null;
+        target.cp2Elapsed = null;
+        if (target.stage !== 'ELIMINATED') target.stage = run.cp1 ? 'OPEN' : 'CP1_WAIT';
+      }
+      save(target);
+    }
+    if (safeId(input.scanId)) {
+      const scanDoc = await tx.get(base + '/scans/' + input.scanId);
+      if (scanDoc) {
+        tx.update(base + '/scans/' + input.scanId, { revoked: true, revokedAt: now, revokedBy: uid });
+      }
+    }
+    record(action, { team: target.id, task: taskId, scanId: input.scanId || null, reason: String(input.reason || 'Admin QR approval revoked') });
+    return result({ ok: true });
+  }
+
+  if (action === 'updateTeamRoute') {
+    need(safeId(input.team), 'Team required');
+    const order = input.stationOrder;
+    need(
+      Array.isArray(order) &&
+        order.length === DEFAULT_STATION_ORDER.length &&
+        new Set(order).size === DEFAULT_STATION_ORDER.length &&
+        order.every((s) => DEFAULT_STATION_ORDER.includes(s)),
+      'Provide a valid 6-station permutation'
+    );
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    target.stationOrder = order;
+    save(target);
+    record(action, { team: target.id, stationOrder: order });
+    return result({ ok: true, stationOrder: order });
+  }
+
+  if (action === 'extendTime') {
+    need(safeId(input.team), 'Team required');
+    const deltaMs = Number(input.deltaMs || 0);
+    need(Number.isSafeInteger(deltaMs) && Math.abs(deltaMs) <= 3600000, 'Time adjustment must be within ±60 minutes');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    target.timeBonusMs = (target.timeBonusMs || 0) + deltaMs;
+    if (target.cp2Elapsed !== null) {
+      target.cp2Elapsed = Math.max(0, target.cp2Elapsed - deltaMs);
+    }
+    save(target);
+    record(action, { team: target.id, deltaMs, reason: String(input.reason || 'Admin time adjustment') });
+    return result({ ok: true, timeBonusMs: target.timeBonusMs });
+  }
+
   if (action === 'reinstate') {
     need(safeId(input.team), 'Team required');
     const target = await tx.get(base + '/teams/' + input.team);
@@ -431,6 +556,8 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     for (const row of preview.rows) {
       const t = teams.find((x) => x.id === row.id);
       if (!t) continue;
+      if (n === 1) t.cp1Rank = row.rank;
+      else t.cp2Rank = row.rank;
       if (!row.qualified) {
         t.stage = 'ELIMINATED';
         t.eliminationReason = `Eliminated at Checkpoint ${n} cutoff.`;

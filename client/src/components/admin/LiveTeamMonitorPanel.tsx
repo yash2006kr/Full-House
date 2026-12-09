@@ -32,12 +32,14 @@ export function LiveTeamMonitorPanel({
   standings,
   leases,
   nowMs,
+  onInspectTeam,
 }: {
   runId: string | null;
   roster: RosterTeamRow[];
   standings: Map<string, StandingEntry>;
   leases: Map<string, { uid: string; until: number; lastSeen: number }>;
   nowMs: number;
+  onInspectTeam?: (teamId: string) => void;
 }) {
   const { pushToast } = useToast();
   const [search, setSearch] = useState('');
@@ -356,6 +358,15 @@ export function LiveTeamMonitorPanel({
                       >
                         +5pt
                       </button>
+                      {onInspectTeam && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectTeam(row.id)}
+                          className="px-2 py-1 rounded bg-[#FFFDF8] border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] font-bold text-[10px] cursor-pointer"
+                        >
+                          Profile
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
