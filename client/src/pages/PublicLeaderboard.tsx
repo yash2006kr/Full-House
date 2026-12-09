@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { collection, onSnapshot } from 'firebase/firestore';
-import { Award, Clock, Home, MapPin, Trophy, Users } from 'lucide-react';
-import { getFirestoreDb } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { Award, Clock, Home, Lock, MapPin, Trophy, Users } from 'lucide-react';
+import { getFirebaseAuth, getFirestoreDb } from '../lib/firebase';
 import { useFirestoreEvent } from '../lib/useFirestoreEvent';
 import { computeRunElapsedMs, normalizeBrand, normalizeStanding } from '../lib/normalize';
 import { formatDurationMs } from '../lib/time';
@@ -15,6 +16,28 @@ export function PublicLeaderboard() {
   const { publicEvent, loadingEvent, eventError, connState } = useFirestoreEvent();
   const [standings, setStandings] = useState<StandingEntry[]>([]);
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [isAdminViewer, setIsAdminViewer] = useState(false);
+
+  const showPublicLeaderboard = Boolean(publicEvent?.policySummary?.showPublicLeaderboard);
+  const canViewStandings = showPublicLeaderboard || isAdminViewer;
+
+  useEffect(() => {
+    const auth = getFirebaseAuth();
+    const db = getFirestoreDb();
+    if (!auth || !db) return;
+    return onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setIsAdminViewer(false);
+        return;
+      }
+      try {
+        const snap = await getDoc(doc(db, 'staff', user.uid));
+        setIsAdminViewer(snap.exists() && snap.data()?.role === 'admin');
+      } catch {
+        setIsAdminViewer(false);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
@@ -22,7 +45,7 @@ export function PublicLeaderboard() {
   }, []);
 
   useEffect(() => {
-    if (!publicEvent?.runId) {
+    if (!publicEvent?.runId || !canViewStandings) {
       setStandings([]);
       return;
     }
@@ -49,7 +72,7 @@ export function PublicLeaderboard() {
     });
 
     return () => unsub();
-  }, [publicEvent?.runId]);
+  }, [publicEvent?.runId, canViewStandings]);
 
   const brand = useMemo(() => normalizeBrand(publicEvent?.event), [publicEvent?.event]);
   const liveElapsedMs = useMemo(() => computeRunElapsedMs(publicEvent, nowTick), [publicEvent, nowTick]);
@@ -70,7 +93,7 @@ export function PublicLeaderboard() {
                 {brand.institution} &bull; {brand.department}
               </div>
               <h1 className="text-lg sm:text-2xl font-extrabold tracking-tight text-white break-words">
-                {brand.name} — Live Standings ({brand.host})
+                {brand.name} — {canViewStandings ? 'Live Standings' : 'Results'} ({brand.host})
               </h1>
               <div className="text-xs text-[#FFF4DF]/80 inline-flex items-center gap-1.5 mt-0.5 break-words">
                 <MapPin className="w-3.5 h-3.5 text-[#D9AE39] shrink-0" /> {brand.venue} &bull; {brand.schedule}
@@ -103,7 +126,25 @@ export function PublicLeaderboard() {
           </div>
         )}
 
-        {/* Winner & Runner-Up Cards */}
+        {!loadingEvent && !canViewStandings ? (
+          <div className="fh-card bg-white p-8 sm:p-10 text-center space-y-4 max-w-xl mx-auto">
+            <div className="w-14 h-14 rounded-2xl bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] flex items-center justify-center mx-auto">
+              <Lock className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-extrabold text-[#17364C]">Official Results Announcement Pending</h2>
+            <p className="text-sm text-[#4E6272]">
+              Live standings are hidden for participants and visitors. Official winners will be declared live by the organizers at {brand.venue}.
+            </p>
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wide"
+            >
+              <Home className="w-3.5 h-3.5" /> Back to Competition Portal
+            </Link>
+          </div>
+        ) : (
+          <>
+            {/* Winner & Runner-Up Cards */}
         {(winner || runnerUp) && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {winner && (
@@ -251,6 +292,8 @@ export function PublicLeaderboard() {
                 </tbody>
               </table>
             </div>
+          </>
+        )}
           </>
         )}
       </main>

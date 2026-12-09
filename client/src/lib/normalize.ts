@@ -4,7 +4,7 @@ export const DEFAULT_BRAND: BrandConfig = {
   name: 'FULL HOUSE',
   tagline: 'FILL EVERY BOX TO CLAIM THE HOUSE!',
   supportingTagline: 'THREE ROUNDS. ONE MYSTERY POSTER.',
-  subtitle: 'Christmas Fest 2026',
+  subtitle: 'Carnival 2026',
   venue: 'Seminar Hall A-001',
   schedule: '10 December 2026 | 10:00 AM – 01:00 PM IST',
   institution: 'DON BOSCO INSTITUTE OF TECHNOLOGY',
@@ -74,6 +74,7 @@ export function normalizePublicEvent(raw: unknown): PublicEventCurrent | null {
       tabSwitchPenaltyPoints: Number(pol.tabSwitchPenaltyPoints ?? 2),
       maxTabWarnings: Number(pol.maxTabWarnings ?? 3),
       qrMs: Number(pol.qrMs ?? 180000),
+      showPublicLeaderboard: Boolean(pol.showPublicLeaderboard),
     },
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : undefined,
   };

@@ -51,6 +51,7 @@ export interface PublicEventCurrent {
     tabSwitchPenaltyPoints: number;
     maxTabWarnings: number;
     qrMs: number;
+    showPublicLeaderboard?: boolean;
   };
   updatedAt?: number;
 }
@@ -223,6 +224,7 @@ export interface EventPolicyConfig {
   tabSwitchPenaltyPoints: number;
   maxTabWarnings: number;
   maxAttempts?: number;
+  showPublicLeaderboard?: boolean;
   tie: 'hold' | 'team-id';
   incomplete: 'hold' | 'rank-last';
 }

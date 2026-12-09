@@ -52,6 +52,7 @@ function buildPublicEventSummary(run) {
       tabSwitchPenaltyPoints: run.policy?.tabSwitchPenaltyPoints ?? 2,
       maxTabWarnings: run.policy?.maxTabWarnings ?? 3,
       qrMs: run.policy?.qrMs ?? 180000,
+      showPublicLeaderboard: Boolean(run.policy?.showPublicLeaderboard),
     },
     updatedAt: Date.now(),
   };
@@ -207,6 +208,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       tabSwitchPenaltyPoints,
       maxTabWarnings,
       maxAttempts,
+      showPublicLeaderboard: Boolean(p.showPublicLeaderboard),
     };
     const activeRun = current?.runId ? await tx.get('runs/' + current.runId) : null;
     tx.update('private/config', { policy: normalizedPolicy });

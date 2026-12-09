@@ -425,13 +425,15 @@ export function ParticipantPortal() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <Link
-                to="/leaderboard"
-                className="px-3 py-1.5 rounded-lg border border-[#FFF4DF]/25 bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-              >
-                <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" />
-                <span className="hidden sm:inline">Leaderboard</span>
-              </Link>
+              {Boolean(publicEvent?.policySummary?.showPublicLeaderboard) && (
+                <Link
+                  to="/leaderboard"
+                  className="px-3 py-1.5 rounded-lg border border-[#FFF4DF]/25 bg-[#004B59] hover:bg-[#005969] text-[#FFF4DF] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                >
+                  <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" />
+                  <span className="hidden sm:inline">Leaderboard</span>
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -702,12 +704,14 @@ export function ParticipantPortal() {
               {publicEvent.status === 'PREPARED' ? 'PREPARED' : formatDurationMs(liveElapsedMs)}
             </div>
             <ConnectivityBadge state={connState} />
-            <Link
-              to="/leaderboard"
-              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#004B59] hover:bg-[#005969] border border-[#FFF4DF]/20 text-xs font-semibold text-[#FFF4DF]"
-            >
-              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> Board
-            </Link>
+            {Boolean(publicEvent?.policySummary?.showPublicLeaderboard) && (
+              <Link
+                to="/leaderboard"
+                className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#004B59] hover:bg-[#005969] border border-[#FFF4DF]/20 text-xs font-semibold text-[#FFF4DF]"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> Board
+              </Link>
+            )}
             <button
               type="button"
               onClick={() => void handleLogout()}
@@ -897,12 +901,14 @@ export function ParticipantPortal() {
             <p className="text-sm text-[#4E6272]">
               The event timer has ended. Your confirmed score ({team.score} pts), completed tasks ({team.completed.length}/25), and collected fragments ({team.fragments.length}/16) are saved.
             </p>
-            <Link
-              to="/leaderboard"
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
-            >
-              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
-            </Link>
+            {Boolean(publicEvent?.policySummary?.showPublicLeaderboard) && (
+              <Link
+                to="/leaderboard"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
+              </Link>
+            )}
           </div>
         )}
 
@@ -959,12 +965,14 @@ export function ParticipantPortal() {
                 <div className="font-mono text-base font-extrabold text-[#B4232C]">{warnCount}/{maxWarns}</div>
               </div>
             </div>
-            <Link
-              to="/leaderboard"
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
-            >
-              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
-            </Link>
+            {Boolean(publicEvent?.policySummary?.showPublicLeaderboard) && (
+              <Link
+                to="/leaderboard"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
+              >
+                <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
+              </Link>
+            )}
           </div>
         )}
 

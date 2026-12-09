@@ -1534,6 +1534,15 @@ export function PolicyAndAuditPanel({
                 <span>Retry / Attempt Limit</span>
                 <input type="number" min={5} max={1000} value={formPolicy.maxAttempts ?? 150} onChange={(e) => setFormPolicy({ ...formPolicy, maxAttempts: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
               </label>
+              <label className="col-span-2 flex items-center gap-2 rounded-lg border border-[#D7C9AA] bg-[#FFF9EE] px-3 py-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(formPolicy.showPublicLeaderboard)}
+                  onChange={(e) => setFormPolicy({ ...formPolicy, showPublicLeaderboard: e.target.checked })}
+                  className="rounded border-[#D7C9AA]"
+                />
+                <span className="font-semibold text-[#17364C]">Show Public Live Standings (/leaderboard)</span>
+              </label>
             </div>
             <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold inline-flex items-center gap-1.5 cursor-pointer">
               <Save className="w-3.5 h-3.5" /> Save Policy
@@ -1545,6 +1554,10 @@ export function PolicyAndAuditPanel({
           <form onSubmit={saveBrand} className="saas-card p-5 space-y-3 text-xs">
             <h3 className="text-sm font-extrabold text-[#17364C]">Event Website Details</h3>
             <div className="space-y-2">
+              <label className="block space-y-1">
+                <span>Subtitle / Edition</span>
+                <input value={formBrand.subtitle} onChange={(e) => setFormBrand({ ...formBrand, subtitle: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
               <label className="block space-y-1">
                 <span>Venue</span>
                 <input value={formBrand.venue} onChange={(e) => setFormBrand({ ...formBrand, venue: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
