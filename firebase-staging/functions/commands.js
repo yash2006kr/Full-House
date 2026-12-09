@@ -96,6 +96,12 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     'resetTeam',
     'clearPuzzle',
     'repairFragments',
+    'globalRestartRound',
+    'revokeAllSessions',
+    'solveThroughTask',
+    'resetRetries',
+    'saveSnapshot',
+    'restoreSnapshot',
     'revokeScan',
     'updateTeamRoute',
     'extendTime',
@@ -682,6 +688,140 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       reason: String(input.reason || 'Admin fragment repair'),
     });
     return result({ ok: true, fragmentsCount: repaired.length });
+  }
+
+  if (action === 'resetRetries') {
+    need(safeId(input.team), 'Team required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const prev = { retries: target.retries || 0, attempts: target.attempts || 0 };
+    target.retries = 0;
+    target.attempts = 0;
+    save(target);
+    record(action, { team: target.id, previousValue: prev, newValue: { retries: 0, attempts: 0 }, reason: String(input.reason || 'Admin retry reset') });
+    return result({ ok: true });
+  }
+
+  if (action === 'solveThroughTask') {
+    need(safeId(input.team) && safeId(input.task), 'Team and target task ID required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const idx = bank.tasks.findIndex((t) => t.id === input.task);
+    need(idx >= 0, 'Task not found');
+    const prevCount = target.completed.length;
+    for (let i = 0; i <= idx; i++) {
+      const task = bank.tasks[i];
+      if (!target.completed.includes(task.id)) {
+        if (i < 24 || run.cp2Started !== null) {
+          finishTask(target, run, task, now, poster);
+        }
+      }
+    }
+    save(target);
+    record(action, { team: target.id, task: input.task, previousValue: prevCount, newValue: target.completed.length, reason: String(input.reason || 'Admin solve through task') });
+    return result({ ok: true, completedCount: target.completed.length, stage: target.stage });
+  }
+
+  if (action === 'saveSnapshot') {
+    need(safeId(input.team), 'Team required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const snapId = randomUUID();
+    tx.set(base + '/snapshots/' + snapId, {
+      id: snapId,
+      team: target.id,
+      label: String(input.label || `${target.stage} (${target.completed.length}/25)`),
+      state: target,
+      at: now,
+      by: uid,
+    });
+    record(action, { team: target.id, snapshotId: snapId, reason: String(input.reason || 'Admin snapshot created') });
+    return result({ ok: true, snapshotId: snapId });
+  }
+
+  if (action === 'restoreSnapshot') {
+    need(safeId(input.team) && safeId(input.snapshotId), 'Team and snapshot ID required');
+    const snap = await tx.get(base + '/snapshots/' + input.snapshotId);
+    need(snap && snap.team === input.team && snap.state, 'Snapshot not found for this team');
+    save(snap.state);
+    record(action, { team: input.team, snapshotId: input.snapshotId, reason: String(input.reason || 'Admin snapshot restored') });
+    return result({ ok: true, stage: snap.state.stage });
+  }
+
+  if (action === 'revokeAllSessions') {
+    for (const m of members) {
+      const lease = await tx.get(base + '/leases/' + m.id);
+      if (lease) {
+        tx.del(base + '/leases/' + m.id);
+        tx.del(base + '/identities/' + lease.uid);
+      }
+    }
+    record(action, { reason: String(input.reason || 'Admin revoked all active sessions') });
+    return result({ ok: true });
+  }
+
+  if (action === 'globalRestartRound') {
+    const round = Number(input.round);
+    need([1, 2, 3].includes(round), 'Round 1, 2, or 3 required');
+    const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
+    let updated = 0;
+    for (const t of teams) {
+      if (!t) continue;
+      if (round === 1) {
+        t.solved = [];
+        t.completed = [];
+        t.taskCompletedAt = {};
+        t.fragments = [];
+        t.board = [];
+        t.cp1At = null;
+        t.cp1Elapsed = null;
+        t.cp2At = null;
+        t.cp2Elapsed = null;
+        t.finishedAt = null;
+        t.place = null;
+        t.eliminationReason = null;
+        t.stage = 'UNLOCK';
+        save(t);
+        updated++;
+      } else if (round === 2 && t.stage !== 'ELIMINATED') {
+        t.completed = [];
+        t.taskCompletedAt = {};
+        t.fragments = [];
+        t.board = [];
+        t.cp1At = null;
+        t.cp1Elapsed = null;
+        t.cp2At = null;
+        t.cp2Elapsed = null;
+        t.finishedAt = null;
+        t.place = null;
+        t.stage = t.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
+        save(t);
+        updated++;
+      } else if (round === 3 && ['REVEAL', 'FINISHED'].includes(t.stage) && poster?.tiles?.length === 16) {
+        t.board = shuffled(poster.tiles.map((x) => x.id));
+        t.boardRevision = (t.boardRevision || 0) + 1;
+        t.finishedAt = null;
+        t.place = null;
+        t.stage = 'REVEAL';
+        save(t);
+        updated++;
+      }
+    }
+    if (round === 1) {
+      const nextRun = { ...run, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
+      tx.update(base, { cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
+      syncPublic(nextRun);
+    } else if (round === 2) {
+      const nextRun = { ...run, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
+      tx.update(base, { cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
+      syncPublic(nextRun);
+    } else if (round === 3) {
+      const nextRun = { ...run, awards: [], status: 'RUNNING' };
+      tx.update(base, { awards: [], status: 'RUNNING' });
+      syncPublic(nextRun);
+    }
+    record(action, { round, updated, reason: String(input.reason || `Global Round ${round} restart`) });
+    return result({ ok: true, updated });
   }
 
   if (action === 'reinstate') {

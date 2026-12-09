@@ -347,3 +347,40 @@ export async function callManageRosterTeam(params: {
     throw normalizeCallableError(err, 'Team management');
   }
 }
+
+export async function callSaveAdminBank(params: {
+  sets: Record<string, Array<{ id: string; prompt: string; hint?: string; answers: string[]; char: string }>>;
+  technical: Array<{ id: string; title: string; prompt: string; code?: string; multiline?: boolean; answers: string[] }>;
+  physical: Array<{ id: string; title: string; prompt: string; station: string; stationOrder?: number }>;
+}): Promise<{ ok: boolean }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<typeof params, { ok: boolean }>(fns, 'saveAdminBank')(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err, 'Save question bank');
+  }
+}
+
+export async function callManageVolunteer(params: {
+  op: 'create' | 'update' | 'revokeSession' | 'resetPassword' | 'delete';
+  staffUid?: string;
+  email?: string;
+  displayName?: string;
+  station?: string;
+  role?: 'volunteer' | 'disabled';
+  password?: string;
+}): Promise<{ ok: boolean; uid?: string; password?: string }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<typeof params, { ok: boolean; uid?: string; password?: string }>(
+      fns,
+      'manageVolunteer'
+    )(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err, 'Volunteer management');
+  }
+}

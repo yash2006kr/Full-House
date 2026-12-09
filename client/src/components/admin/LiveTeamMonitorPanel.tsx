@@ -28,18 +28,24 @@ export interface CombinedTeamRow {
 
 export function LiveTeamMonitorPanel({
   runId,
+  eventStatus,
   roster,
   standings,
   leases,
   nowMs,
   onInspectTeam,
+  onStartRound1,
+  onRebalanceSets,
 }: {
   runId: string | null;
+  eventStatus?: string | null;
   roster: RosterTeamRow[];
   standings: Map<string, StandingEntry>;
   leases: Map<string, { uid: string; until: number; lastSeen: number }>;
   nowMs: number;
   onInspectTeam?: (teamId: string) => void;
+  onStartRound1?: () => void;
+  onRebalanceSets?: () => void;
 }) {
   const { pushToast } = useToast();
   const [search, setSearch] = useState('');
@@ -154,6 +160,40 @@ export function LiveTeamMonitorPanel({
       </div>
 
       <div className="saas-card p-4 sm:p-5 space-y-4">
+        {/* Round 1 Waiting Room & Persistent Roster Bar */}
+        <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-extrabold text-[#17364C]">
+              Persistent Roster ({roster.length} teams)
+            </span>
+            <span className="text-[#5A6E7E]">
+              • Round 1 Waiting Room: <strong>{kpis.ready}</strong> ready • <strong>{kpis.loggedIn}</strong> logged in
+            </span>
+          </div>
+          {eventStatus === 'PREPARED' && (
+            <div className="flex flex-wrap gap-2">
+              {onRebalanceSets && (
+                <button
+                  type="button"
+                  onClick={onRebalanceSets}
+                  className="px-3 py-1.5 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] font-bold cursor-pointer"
+                >
+                  Balance Riddle Sets
+                </button>
+              )}
+              {onStartRound1 && (
+                <button
+                  type="button"
+                  onClick={onStartRound1}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] font-extrabold cursor-pointer"
+                >
+                  START ROUND 1
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
         {/* Clean Aligned Filter Toolbar (Zero Sort-By Clipping) */}
         <div
           data-testid="admin-monitor-toolbar"

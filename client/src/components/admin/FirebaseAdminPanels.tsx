@@ -17,6 +17,7 @@ import {
   callGenerateDefaultPoster,
   callImportRosterAndProvision,
   callManageRosterTeam,
+  callManageVolunteer,
   callPosterImage,
   callPublishPoster,
   FunctionCallError,
@@ -954,21 +955,51 @@ export function VolunteersAndScansPanel({
   scans: ScanLogEntry[];
 }) {
   const { pushToast } = useToast();
-  const [staffUid, setStaffUid] = useState('');
-  const [station, setStation] = useState('*');
-  const [displayName, setDisplayName] = useState('');
-  const [role, setRole] = useState<'volunteer' | 'disabled'>('volunteer');
+  const [newEmail, setNewEmail] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newStation, setNewStation] = useState('*');
+  const [newPassword, setNewPassword] = useState('FullHouseVol#2026');
+  const [busyVol, setBusyVol] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<StaffProfile | null>(null);
   const [scanFilter, setScanFilter] = useState<'ALL' | 'APPROVED' | 'FAILED' | 'DUPLICATE' | 'REVOKED'>('ALL');
 
-  async function saveStaff(e: React.FormEvent) {
+  const volunteers = staffList.filter((s) => s.role !== 'admin');
+
+  async function handleCreateVolunteer(e: React.FormEvent) {
     e.preventDefault();
+    setBusyVol(true);
     try {
-      await callCommand({ action: 'staff', staffUid: staffUid.trim(), station: station.trim() || '*', displayName: displayName.trim(), role });
-      pushToast('success', 'Volunteer station assignment saved.');
-      setStaffUid('');
-      setDisplayName('');
+      const res = await callManageVolunteer({
+        op: 'create',
+        email: newEmail.trim().toLowerCase(),
+        displayName: newName.trim() || 'Station Volunteer',
+        station: newStation,
+        password: newPassword.trim() || undefined,
+      });
+      pushToast('success', `Volunteer account ready (${newEmail.trim()}). Password: ${res.password}`);
+      setNewEmail('');
+      setNewName('');
     } catch (err) {
-      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to save staff record');
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to create volunteer');
+    } finally {
+      setBusyVol(false);
+    }
+  }
+
+  async function handleVolunteerAction(
+    s: StaffProfile,
+    op: 'update' | 'revokeSession' | 'resetPassword' | 'delete',
+    extra: Record<string, unknown> = {},
+    okMsg = 'Volunteer updated'
+  ) {
+    setBusyVol(true);
+    try {
+      const res = await callManageVolunteer({ op, staffUid: s.uid, ...extra });
+      pushToast('success', res.password ? `${okMsg}. New password: ${res.password}` : okMsg);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Volunteer action failed');
+    } finally {
+      setBusyVol(false);
     }
   }
 
@@ -1001,51 +1032,141 @@ export function VolunteersAndScansPanel({
     <div className="space-y-5">
       <div className="saas-card p-5 space-y-4">
         <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-[#004B59]" /> Volunteer Accounts &amp; Station Locks ({staffList.filter((s) => s.role !== 'admin').length})
+          <ShieldCheck className="w-4 h-4 text-[#004B59]" /> Volunteer Account Manager ({volunteers.length} volunteers)
         </h3>
-        <form onSubmit={saveStaff} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
+        <form onSubmit={handleCreateVolunteer} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
           <input
-            value={staffUid}
-            onChange={(e) => setStaffUid(e.target.value)}
-            placeholder="Firebase Auth UID"
+            type="email"
+            value={newEmail}
+            onChange={(e) => setNewEmail(e.target.value)}
+            placeholder="Volunteer Email"
             required
             className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
           />
           <input
-            value={displayName}
-            onChange={(e) => setDisplayName(e.target.value)}
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
             placeholder="Volunteer Name"
+            required
             className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
           />
-          <select value={station} onChange={(e) => setStation(e.target.value)} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
+          <select value={newStation} onChange={(e) => setNewStation(e.target.value)} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
             <option value="*">* (Roaming / All Stations)</option>
             {['Library', 'Sports', 'A001', 'SH1', 'A004', 'Cafeteria'].map((c) => (
               <option key={c} value={c}>Station: {c}</option>
             ))}
           </select>
-          <select value={role} onChange={(e) => setRole(e.target.value as 'volunteer' | 'disabled')} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
-            <option value="volunteer">volunteer</option>
-            <option value="disabled">disabled</option>
-          </select>
-          <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer">
-            Save Volunteer
+          <input
+            type="text"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+            placeholder="Initial Password (6+ chars)"
+            minLength={6}
+            className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] font-mono"
+          />
+          <button type="submit" disabled={busyVol} className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer disabled:opacity-50">
+            + Add Volunteer
           </button>
         </form>
 
-        <div className="divide-y divide-[#EFE7D6] text-xs">
-          {staffList.map((s) => (
-            <div key={s.uid} className="py-2 flex flex-wrap justify-between gap-2">
-              <div>
-                <strong>{s.displayName || s.email || s.uid}</strong>{' '}
-                <span className="font-mono text-[11px] text-[#5A6E7E]">({s.email || s.uid})</span>
-              </div>
-              <div className="font-mono">
-                {s.role.toUpperCase()} &bull; Station: {s.station}
-              </div>
-            </div>
-          ))}
+        <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#FFF9EE] font-bold">
+              <tr>
+                <th className="px-3 py-2">Volunteer</th>
+                <th className="px-3 py-2">Station Lock</th>
+                <th className="px-3 py-2">Status</th>
+                <th className="px-3 py-2 text-right">Auth &amp; Session Controls</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EFE7D6]">
+              {volunteers.map((s) => (
+                <tr key={s.uid}>
+                  <td className="px-3 py-2">
+                    <div className="font-bold text-[#17364C]">{s.displayName || 'Volunteer'}</div>
+                    <div className="font-mono text-[11px] text-[#5A6E7E]">{s.email || s.uid}</div>
+                  </td>
+                  <td className="px-3 py-2">
+                    <select
+                      value={s.station}
+                      disabled={busyVol}
+                      onChange={(e) =>
+                        void handleVolunteerAction(s, 'update', { station: e.target.value, role: s.role, displayName: s.displayName }, `Station updated to ${e.target.value}`)
+                      }
+                      className="px-2 py-1 rounded border border-[#D7C9AA] bg-[#FFFDF8] font-mono text-xs"
+                    >
+                      <option value="*">* (All)</option>
+                      {['Library', 'Sports', 'A001', 'SH1', 'A004', 'Cafeteria'].map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </td>
+                  <td className="px-3 py-2 font-mono font-bold">
+                    <span className={s.role === 'disabled' ? 'text-[#B4232C]' : 'text-[#1D5B4B]'}>
+                      {s.role.toUpperCase()}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-right space-x-1 whitespace-nowrap">
+                    <button
+                      type="button"
+                      disabled={busyVol}
+                      onClick={() =>
+                        void handleVolunteerAction(
+                          s,
+                          'update',
+                          { role: s.role === 'disabled' ? 'volunteer' : 'disabled', station: s.station, displayName: s.displayName },
+                          s.role === 'disabled' ? 'Volunteer enabled' : 'Volunteer disabled & tokens revoked'
+                        )
+                      }
+                      className="px-2 py-1 rounded border border-[#D7C9AA] text-[11px] font-bold cursor-pointer"
+                    >
+                      {s.role === 'disabled' ? 'Enable' : 'Disable'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyVol}
+                      onClick={() => void handleVolunteerAction(s, 'revokeSession', {}, 'Active tokens revoked')}
+                      className="px-2 py-1 rounded bg-[#FFF6DB] text-[#8F6510] text-[11px] font-bold cursor-pointer"
+                    >
+                      Revoke Session
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyVol}
+                      onClick={() => void handleVolunteerAction(s, 'resetPassword', {}, 'Password reset')}
+                      className="px-2 py-1 rounded border border-[#D7C9AA] text-[11px] font-bold cursor-pointer"
+                    >
+                      Reset Pw
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyVol}
+                      onClick={() => setDeleteTarget(s)}
+                      className="px-2 py-1 rounded bg-[#FEECEC] text-[#B4232C] text-[11px] font-bold cursor-pointer"
+                    >
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title={`Delete Volunteer ${deleteTarget?.displayName || deleteTarget?.email || ''}?`}
+        description="Deletes their Firebase Authentication login and staff profile while preserving historical QR scan and audit logs."
+        confirmLabel="Delete Volunteer"
+        variant="danger"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          if (target) await handleVolunteerAction(target, 'delete', {}, 'Volunteer login deleted');
+        }}
+      />
 
       <div className="saas-card p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

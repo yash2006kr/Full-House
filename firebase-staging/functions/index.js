@@ -34,6 +34,10 @@ async function admin(req) {
 }
 
 async function loadBank() {
+  const custom = await db.doc('private/bank').get();
+  if (custom.exists && custom.data()?.sets && Array.isArray(custom.data()?.tasks)) {
+    return custom.data();
+  }
   const load = async (name) => JSON.parse(await readFile(new URL('./private/' + name + '.json', import.meta.url), 'utf8'));
   return { sets: await load('sets'), tasks: [...(await load('technical')), ...(await load('physical'))] };
 }
@@ -444,4 +448,118 @@ export const manageRosterTeam = onCall({ ...opts, timeoutSeconds: 60 }, async (r
   }
 
   throw new HttpsError('invalid-argument', 'Unsupported roster operation');
+});
+
+export const saveAdminBank = onCall({ ...opts, timeoutSeconds: 60 }, async (req) => {
+  const uid = await admin(req);
+  const { sets, technical, physical } = req.data || {};
+  if (!sets || typeof sets !== 'object' || !Array.isArray(technical) || !Array.isArray(physical)) {
+    throw new HttpsError('invalid-argument', 'Provide sets, technical, and physical task arrays');
+  }
+  for (const s of ['1', '2', '3']) {
+    if (!Array.isArray(sets[s]) || sets[s].length < 5) {
+      throw new HttpsError('invalid-argument', `Round 1 Set ${s} must contain 5 questions`);
+    }
+  }
+  const tasks = [...technical, ...physical];
+  const payload = { sets, tasks, updatedAt: Date.now(), updatedBy: uid };
+  await db.doc('private/bank').set(payload);
+  const current = (await db.doc('event/current').get()).data();
+  if (current?.runId) {
+    await db.doc(`runs/${current.runId}/private/bank`).set(payload);
+  }
+  await db.collection('adminAudit').doc(randomUUID()).set({
+    uid,
+    action: 'saveAdminBank',
+    at: Date.now(),
+  });
+  return { ok: true };
+});
+
+export const manageVolunteer = onCall({ ...opts, timeoutSeconds: 60 }, async (req) => {
+  const uid = await admin(req);
+  const { op, staffUid, email, displayName, station, role, password } = req.data || {};
+  const auth = getAuth();
+
+  if (op === 'create') {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanName = String(displayName || 'Station Volunteer').trim();
+    const cleanStation = String(station || '*').trim();
+    const pw = String(password || `FullHouseVol#${randomInt(1000, 9999)}`);
+    if (!/^\S+@\S+\.\S+$/.test(cleanEmail) || pw.length < 6) {
+      throw new HttpsError('invalid-argument', 'Valid email and password (6+ chars) required');
+    }
+    let user;
+    try {
+      user = await auth.getUserByEmail(cleanEmail);
+      await auth.updateUser(user.uid, { password: pw, displayName: cleanName, disabled: false, emailVerified: true });
+    } catch {
+      user = await auth.createUser({ email: cleanEmail, password: pw, displayName: cleanName, emailVerified: true });
+    }
+    await db.doc(`staff/${user.uid}`).set({
+      role: 'volunteer',
+      displayName: cleanName,
+      email: cleanEmail,
+      station: cleanStation,
+      updatedAt: Date.now(),
+    });
+    await db.collection('adminAudit').doc(randomUUID()).set({ uid, action: 'createVolunteer', targetUid: user.uid, at: Date.now() });
+    return { ok: true, uid: user.uid, password: pw };
+  }
+
+  if (typeof staffUid !== 'string' || !staffUid || staffUid === uid) {
+    throw new HttpsError('invalid-argument', 'Valid volunteer UID required');
+  }
+  const staffRef = db.doc(`staff/${staffUid}`);
+  const prior = (await staffRef.get()).data();
+  if (prior?.role === 'admin') {
+    throw new HttpsError('permission-denied', 'Cannot modify administrator account here');
+  }
+
+  if (op === 'update') {
+    const nextRole = role === 'disabled' ? 'disabled' : 'volunteer';
+    const nextStation = String(station || prior?.station || '*').trim();
+    const nextName = String(displayName || prior?.displayName || 'Volunteer').trim();
+    await auth.updateUser(staffUid, { disabled: nextRole === 'disabled', displayName: nextName });
+    if (nextRole === 'disabled') {
+      await auth.revokeRefreshTokens(staffUid);
+    }
+    await staffRef.set(
+      {
+        role: nextRole,
+        station: nextStation,
+        displayName: nextName,
+        email: prior?.email || '',
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+    await db.collection('adminAudit').doc(randomUUID()).set({ uid, action: 'updateVolunteer', targetUid: staffUid, role: nextRole, station: nextStation, at: Date.now() });
+    return { ok: true };
+  }
+
+  if (op === 'revokeSession') {
+    await auth.revokeRefreshTokens(staffUid);
+    await db.collection('adminAudit').doc(randomUUID()).set({ uid, action: 'revokeVolunteerSession', targetUid: staffUid, at: Date.now() });
+    return { ok: true };
+  }
+
+  if (op === 'resetPassword') {
+    const pw = String(password || `FullHouseVol#${randomInt(1000, 9999)}`);
+    if (pw.length < 6) throw new HttpsError('invalid-argument', 'Password must be at least 6 characters');
+    await auth.updateUser(staffUid, { password: pw });
+    await auth.revokeRefreshTokens(staffUid);
+    await db.collection('adminAudit').doc(randomUUID()).set({ uid, action: 'resetVolunteerPassword', targetUid: staffUid, at: Date.now() });
+    return { ok: true, password: pw };
+  }
+
+  if (op === 'delete') {
+    await auth.revokeRefreshTokens(staffUid).catch(() => {});
+    await auth.deleteUser(staffUid).catch(() => {});
+    await staffRef.delete();
+    await db.collection('adminAudit').doc(randomUUID()).set({ uid, action: 'deleteVolunteer', targetUid: staffUid, at: Date.now() });
+    return { ok: true };
+  }
+
+  throw new HttpsError('invalid-argument', 'Unsupported volunteer operation');
 });

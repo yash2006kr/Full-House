@@ -545,6 +545,7 @@ export function AdminPortal() {
             {section === 'monitor' && (
               <LiveTeamMonitorPanel
                 runId={publicEvent?.runId ?? null}
+                eventStatus={publicEvent?.status ?? null}
                 roster={roster}
                 standings={standings}
                 leases={leases}
@@ -553,6 +554,8 @@ export function AdminPortal() {
                   setRecoveryTeamId(tid);
                   setSection('recovery');
                 }}
+                onStartRound1={() => void runEventAction('start')}
+                onRebalanceSets={() => void runEventAction('rebalanceSets')}
               />
             )}
             {section === 'overview' && (

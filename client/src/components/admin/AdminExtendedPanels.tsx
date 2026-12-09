@@ -37,6 +37,7 @@ import {
   callCommand,
   callGetAdminBank,
   callInspectTeam,
+  callSaveAdminBank,
   FunctionCallError,
 } from '../../lib/firebase';
 import { computeRunElapsedMs } from '../../lib/normalize';
@@ -793,14 +794,53 @@ export function TeamRecoveryPanel({
                   >
                     Mark Task Complete
                   </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'solveThroughTask', task: taskToComplete, reason: scoreReason },
+                        `Solved through ${taskToComplete}`
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                  >
+                    Solve Through Task
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'resetRetries', reason: scoreReason },
+                        'Reset team retries & attempts'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] bg-white text-xs font-bold cursor-pointer"
+                  >
+                    Reset Retries
+                  </button>
                 </div>
               </div>
 
               <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 space-y-3">
                 <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#17364C]">
-                  Fragments, Puzzle &amp; Individual Team/Round Resets
+                  Fragments, Snapshots, Puzzle &amp; Individual Team/Round Resets
                 </h3>
                 <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void runRecoveryCommand(
+                        { action: 'saveSnapshot', reason: scoreReason },
+                        'Saved recoverable team snapshot'
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                  >
+                    Save Snapshot
+                  </button>
                   <button
                     type="button"
                     disabled={busy}
@@ -869,6 +909,38 @@ export function TeamRecoveryPanel({
                     Reset This Team Only
                   </button>
                 </div>
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-[#EFE7D6]">
+                  <span className="text-[10px] font-extrabold uppercase text-[#B4232C] w-full">Global Recovery (All Teams)</span>
+                  {[1, 2, 3].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        setPendingReset({
+                          label: `Restart Round ${r} for ALL Teams`,
+                          payload: { action: 'globalRestartRound', round: r, reason: scoreReason },
+                        })
+                      }
+                      className="px-2.5 py-1 rounded border border-[#B4232C]/40 bg-[#FEECEC] text-[#B4232C] text-[11px] font-bold cursor-pointer"
+                    >
+                      Restart R{r} (ALL)
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPendingReset({
+                        label: 'Revoke ALL Active Team Sessions',
+                        payload: { action: 'revokeAllSessions', reason: scoreReason },
+                      })
+                    }
+                    className="px-2.5 py-1 rounded border border-[#B4232C]/40 bg-[#FEECEC] text-[#B4232C] text-[11px] font-bold cursor-pointer"
+                  >
+                    Revoke All Sessions
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -896,6 +968,8 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
   const { pushToast } = useToast();
   const [bank, setBank] = useState<AdminBankPayload | null>(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [tab, setTab] = useState<'r1' | 'tech' | 'phys'>('r1');
 
   async function loadBank() {
@@ -913,6 +987,21 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
     void loadBank();
   }, []);
 
+  async function handleSaveBank() {
+    if (!bank) return;
+    setSaving(true);
+    try {
+      await callSaveAdminBank({ sets: bank.sets, technical: bank.technical, physical: bank.physical });
+      pushToast('success', 'Saved question bank updates to Firebase!');
+      setEditing(false);
+      await loadBank();
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to save question bank');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const setCounts = useMemo(() => {
     const c: Record<string, number> = { '1': 0, '2': 0, '3': 0 };
     roster.forEach((r) => {
@@ -926,12 +1015,44 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
       <div className="fh-card p-5 bg-white space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-extrabold text-[#17364C]">Tasks & Riddle Sets (Organizer View)</h2>
+            <h2 className="text-base font-extrabold text-[#17364C]">Tasks & Riddle Sets (Organizer Editor)</h2>
             <p className="text-xs text-[#4E6272]">
-              Inspect all 3 Hard Round 1 sets, 13 Round 2 technical questions, and 12 physical station tasks with organizer-only answer keys.
+              Inspect and edit all 3 Hard Round 1 sets, 13 Round 2 technical questions, and 12 physical station tasks with organizer-only answer keys.
             </p>
           </div>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
+            {bank && (
+              editing ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSaveBank()}
+                    className="px-3 py-1.5 rounded-lg bg-[#2E6F5E] text-white text-xs font-extrabold cursor-pointer"
+                  >
+                    {saving ? 'Saving...' : 'Save Changes'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(false);
+                      void loadBank();
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-[#D7C9AA] text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[#D9AE39] text-[#002D38] text-xs font-extrabold cursor-pointer"
+                >
+                  Edit Questions &amp; Keys
+                </button>
+              )
+            )}
             {(['r1', 'tech', 'phys'] as const).map((t) => (
               <button
                 key={t}
@@ -960,20 +1081,67 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                         Round 1 — Set {setKey} (Hard Edition) • {setCounts[setKey] || 0} teams assigned
                       </div>
                       <span className="px-2.5 py-1 rounded-full bg-[#004B59] text-[#D9AE39] font-mono text-xs font-extrabold">
-                        Unlock Code: {bank.unlockCodes[setKey]}
+                        Unlock Code: {(bank.sets[setKey] || []).map((q) => q.char).join('') || bank.unlockCodes[setKey]}
                       </span>
                     </div>
                     <div className="space-y-2">
                       {(bank.sets[setKey] || []).map((q, idx) => (
-                        <div key={q.id} className="rounded-lg bg-white border border-[#EFE7D6] p-3 text-xs space-y-1">
+                        <div key={q.id} className="rounded-lg bg-white border border-[#EFE7D6] p-3 text-xs space-y-1.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-extrabold text-[#17364C]">Q{idx + 1} ({q.id})</span>
                             <span className="font-mono font-bold text-[#1D5B4B]">
                               Answer: {q.answers.join(' / ')} → {q.char}
                             </span>
                           </div>
-                          <p className="text-[#17364C]">{q.prompt}</p>
-                          {q.hint && <p className="italic text-[#5A6E7E]">Hint: {q.hint}</p>}
+                          {editing ? (
+                            <div className="space-y-2 pt-1">
+                              <textarea
+                                rows={2}
+                                value={q.prompt}
+                                onChange={(e) => {
+                                  const next = { ...bank, sets: { ...bank.sets, [setKey]: bank.sets[setKey].map((x, i) => i === idx ? { ...x, prompt: e.target.value } : x) } };
+                                  setBank(next);
+                                }}
+                                className="w-full p-2 rounded border border-[#D7C9AA] bg-[#FFFDF8]"
+                              />
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <input
+                                  value={q.hint || ''}
+                                  onChange={(e) => {
+                                    const next = { ...bank, sets: { ...bank.sets, [setKey]: bank.sets[setKey].map((x, i) => i === idx ? { ...x, hint: e.target.value } : x) } };
+                                    setBank(next);
+                                  }}
+                                  placeholder="Hint"
+                                  className="px-2 py-1 rounded border border-[#D7C9AA] bg-[#FFFDF8]"
+                                />
+                                <input
+                                  value={q.answers.join(', ')}
+                                  onChange={(e) => {
+                                    const ans = e.target.value.split(',').map((s) => s.trim()).filter(Boolean);
+                                    const next = { ...bank, sets: { ...bank.sets, [setKey]: bank.sets[setKey].map((x, i) => i === idx ? { ...x, answers: ans } : x) } };
+                                    setBank(next);
+                                  }}
+                                  placeholder="Answers (comma-separated)"
+                                  className="px-2 py-1 rounded border border-[#D7C9AA] bg-[#FFFDF8] font-mono"
+                                />
+                                <input
+                                  value={q.char}
+                                  maxLength={1}
+                                  onChange={(e) => {
+                                    const next = { ...bank, sets: { ...bank.sets, [setKey]: bank.sets[setKey].map((x, i) => i === idx ? { ...x, char: e.target.value.toUpperCase() } : x) } };
+                                    setBank(next);
+                                  }}
+                                  placeholder="Code char"
+                                  className="px-2 py-1 rounded border border-[#D7C9AA] bg-[#FFFDF8] font-mono"
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <p className="text-[#17364C]">{q.prompt}</p>
+                              {q.hint && <p className="italic text-[#5A6E7E]">Hint: {q.hint}</p>}
+                            </>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -994,11 +1162,43 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                         Key: {t.answers[0]}
                       </span>
                     </div>
-                    <p className="text-[#17364C] whitespace-pre-wrap">{t.prompt}</p>
-                    {t.code && (
-                      <pre className="p-3 rounded-lg bg-[#002D38] text-[#FFF4DF] font-mono text-[11px] overflow-x-auto">
-                        {t.code}
-                      </pre>
+                    {editing ? (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            value={t.title}
+                            onChange={(e) => setBank({ ...bank, technical: bank.technical.map((x, i) => i === idx ? { ...x, title: e.target.value } : x) })}
+                            className="px-2 py-1 rounded border border-[#D7C9AA] bg-white font-bold"
+                          />
+                          <input
+                            value={t.answers.join(', ')}
+                            onChange={(e) => setBank({ ...bank, technical: bank.technical.map((x, i) => i === idx ? { ...x, answers: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) } : x) })}
+                            className="px-2 py-1 rounded border border-[#D7C9AA] bg-white font-mono"
+                          />
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={t.prompt}
+                          onChange={(e) => setBank({ ...bank, technical: bank.technical.map((x, i) => i === idx ? { ...x, prompt: e.target.value } : x) })}
+                          className="w-full p-2 rounded border border-[#D7C9AA] bg-white"
+                        />
+                        <textarea
+                          rows={3}
+                          value={t.code || ''}
+                          onChange={(e) => setBank({ ...bank, technical: bank.technical.map((x, i) => i === idx ? { ...x, code: e.target.value } : x) })}
+                          placeholder="Optional C/code block"
+                          className="w-full p-2 rounded border border-[#D7C9AA] bg-white font-mono text-[11px]"
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <p className="text-[#17364C] whitespace-pre-wrap">{t.prompt}</p>
+                        {t.code && (
+                          <pre className="p-3 rounded-lg bg-[#002D38] text-[#FFF4DF] font-mono text-[11px] overflow-x-auto">
+                            {t.code}
+                          </pre>
+                        )}
+                      </>
                     )}
                   </div>
                 ))}
@@ -1007,7 +1207,7 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
 
             {tab === 'phys' && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {bank.physical.map((p) => (
+                {bank.physical.map((p, idx) => (
                   <div key={p.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3.5 text-xs space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-extrabold text-[#17364C]">
@@ -1017,7 +1217,23 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                         Station: {p.station} (#{p.stationOrder || 1})
                       </span>
                     </div>
-                    <p className="text-[#4E6272]">{p.prompt}</p>
+                    {editing ? (
+                      <div className="space-y-1.5">
+                        <input
+                          value={p.title}
+                          onChange={(e) => setBank({ ...bank, physical: bank.physical.map((x, i) => i === idx ? { ...x, title: e.target.value } : x) })}
+                          className="w-full px-2 py-1 rounded border border-[#D7C9AA] bg-white font-bold"
+                        />
+                        <textarea
+                          rows={2}
+                          value={p.prompt}
+                          onChange={(e) => setBank({ ...bank, physical: bank.physical.map((x, i) => i === idx ? { ...x, prompt: e.target.value } : x) })}
+                          className="w-full p-2 rounded border border-[#D7C9AA] bg-white"
+                        />
+                      </div>
+                    ) : (
+                      <p className="text-[#4E6272]">{p.prompt}</p>
+                    )}
                   </div>
                 ))}
               </div>
