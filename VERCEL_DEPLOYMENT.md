@@ -1,51 +1,82 @@
-# FULL HOUSE — Vercel Production Deployment Guide
+# FULL HOUSE — Vercel + Firebase Blaze Deployment Guide
 
-This guide configures automatic production and preview deployments on Vercel directly from your private GitHub repository (`full-house-event`).
+This guide configures **Vercel** frontend hosting directly from the existing GitHub repository (`yash2006kr/Full-House`) while keeping the authoritative backend on **Firebase Blaze** (`full-house-event-2026-8f7b6`).
+
+> **Rollback & Preview Safety:** Deploy branch `feat/firebase-blaze-restored` as a **Vercel Preview Deployment** first. Do **not** merge to `main` or overwrite the existing Production deployment until the Firebase Blaze Preview passes end-to-end and two-phone QR rehearsal tests.
 
 ---
 
-## 1. Repository Build Configuration
+## 1. Vercel Project & Build Configuration
 
-Root [`vercel.json`](vercel.json) is pre-configured for the `client/` Vite application:
-- **Framework:** `vite`
+Root [vercel.json](vercel.json) is already configured for the Vite/React SPA in `client/`:
+
+- **Root Directory:** `./` (repository root — **do not** change to `client`, because `vercel.json` runs `--prefix client` and `client/package.json` references the parent workspace)
+- **Framework Preset:** `Vite`
 - **Install Command:** `npm --prefix client ci`
 - **Build Command:** `npm --prefix client run build`
 - **Output Directory:** `client/dist`
-- **SPA Rewrites:** Routes all non-static paths (`/`, `/leaderboard`, `/admin`, `/volunteer`, `/admin/dashboard`, `/volunteer/scanner`) to `/index.html`.
-- **Asset Cache Headers:** Long-term immutable caching for `/assets/*` and 24-hour caching for `/logos/*`.
+- **SPA Rewrites:** All non-asset routes (`/`, `/leaderboard`, `/admin`, `/volunteer`, `/admin/dashboard`, `/volunteer/scanner`) rewrite to `/index.html`.
+- **Cache Headers:** Immutable 1-year caching for `/assets/*` and 24-hour caching for `/logos/*`.
 
 ---
 
-## 2. Import Into Vercel
+## 2. Connect GitHub Repository to Vercel (Preview First)
 
-1. Sign in to Vercel (`https://vercel.com`) and select **Add New -> Project**.
-2. Choose **Import Git Repository** and authorize access to your private GitHub repository **`full-house-event`**.
-3. Confirm Vercel detects root settings from `vercel.json` (leave **Root Directory** at `./`).
+1. Sign in to [vercel.com](https://vercel.com) and select your existing `Full-House` project (or click **Add New → Project** → **Import Git Repository** → `yash2006kr/Full-House`).
+2. Under **Settings → Build & Development Settings**, confirm **Root Directory** is `./` (empty/default) so root `vercel.json` controls the install, build, output directory, and SPA rewrites.
+3. Keep **Production Branch** on `main` so your existing production deployment remains untouched.
+4. Pushing to `feat/firebase-blaze-restored` automatically triggers a **Preview Deployment** (or click **Deployments → Create Deployment** for branch `feat/firebase-blaze-restored`).
 
 ---
 
-## 3. Configure Environment Variables in Vercel
+## 3. Configure Public Firebase Environment Variables in Vercel
 
-Add the following **public** client variables under **Project Settings -> Environment Variables** (Production & Preview):
+Under **Project Settings → Environment Variables**, add these **public** client variables scoped to **Preview** (for `feat/firebase-blaze-restored` testing, and later **Production** at cutover):
 
 | Variable | Value |
 | --- | --- |
-| `VITE_SUPABASE_URL` | Your Supabase Project URL (`https://<project-ref>.supabase.co`) |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Your Supabase Publishable/Anon key |
-| `VITE_EVENT_NAME` | `FULL HOUSE` |
-| `VITE_SCHEDULED_START_ISO` | `2026-12-10T10:00:00+05:30` |
+| `VITE_FIREBASE_API_KEY` | `AIzaSyA1o-ul71a_KScmX5YBINE_hxCIj2naNoY` |
+| `VITE_FIREBASE_AUTH_DOMAIN` | `full-house-event-2026-8f7b6.firebaseapp.com` |
+| `VITE_FIREBASE_PROJECT_ID` | `full-house-event-2026-8f7b6` |
+| `VITE_FIREBASE_STORAGE_BUCKET` | `full-house-event-2026-8f7b6.firebasestorage.app` |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | `520197071283` |
+| `VITE_FIREBASE_APP_ID` | `1:520197071283:web:3c37f9e008d44d4b106bc6` |
+| `VITE_FIREBASE_REGION` | `asia-south1` |
 
-> **Security Rule:** NEVER add `SUPABASE_SERVICE_ROLE_KEY`, `FH_AUTH_SECRET`, `ADMIN_ACCESS_CODE`, or `SUPER_ADMIN_ACCESS_CODE` to Vercel `VITE_*` variables. Any `VITE_*` variable is compiled publicly into the browser JavaScript bundle.
+Optional variables:
+- `VITE_EVENT_NAME` (default `FULL HOUSE`)
+- `VITE_SCHEDULED_START_ISO` (e.g. `2026-12-10T10:00:00+05:30`)
+- `VITE_FIREBASE_APP_CHECK_SITE_KEY` (only if App Check is enforced)
+
+> **Security Rule:** NEVER add `SERVER_HMAC_SECRET`, Firebase Admin SDK credentials, or any service-account JSON to Vercel `VITE_*` variables. Any `VITE_*` variable is bundled into public client JavaScript.
 
 ---
 
-## 4. Deploy & Verify Direct Routes
+## 4. Deploy Firebase Backend Separately (Firebase CLI)
 
-1. Click **Deploy** (or push a commit to `main`).
-2. After deployment completes, test hard navigation and page reload (`F5`) on:
-   - `https://<your-domain>.vercel.app/`
-   - `https://<your-domain>.vercel.app/leaderboard`
-   - `https://<your-domain>.vercel.app/admin`
-   - `https://<your-domain>.vercel.app/volunteer`
-3. Verify zero `404` or CORS errors in DevTools Network/Console, and confirm Supabase Edge Functions respond to `/event/public-info` and `/leaderboard`.
-4. Copy your exact production Vercel URL into Supabase secret `FH_ALLOWED_ORIGINS` (`SUPABASE_DEPLOYMENT.md` Step 4) so Edge Function CORS restricts origins strictly to your live site.
+Vercel hosts only the static React/Vite frontend. All privileged backend logic runs on Firebase Blaze (`asia-south1`):
+
+```powershell
+cd firebase-staging
+firebase deploy --only "firestore:rules,firestore:indexes,storage,functions" --project full-house-event-2026-8f7b6
+```
+
+---
+
+## 5. Authorize Vercel Domains in Firebase Authentication
+
+1. Copy your Vercel Preview URL (e.g., `full-house-git-feat-firebase-blaze-restored-<scope>.vercel.app`) and Production URL.
+2. Open **Firebase Console → `full-house-event-2026` → Authentication → Settings → Authorized domains**.
+3. Click **Add domain** and add your Vercel domain(s).
+
+---
+
+## 6. Verify the Vercel Preview Deployment
+
+1. Trigger a **Redeploy** on the Preview deployment after saving the `VITE_FIREBASE_*` environment variables.
+2. Test hard refresh (`F5`) on:
+   - `https://<preview-domain>.vercel.app/`
+   - `https://<preview-domain>.vercel.app/leaderboard`
+   - `https://<preview-domain>.vercel.app/admin`
+   - `https://<preview-domain>.vercel.app/volunteer`
+3. Sign in as Admin at `/admin`, generate/publish the canonical 16-fragment poster, click **Prepare New Event**, click **Start Event**, and complete a two-phone volunteer QR scan rehearsal before promoting to Production.

@@ -44,5 +44,5 @@ node firebase-staging/functions/scripts/setup-accounts.mjs --project full-house-
 ```
 Credentials are written strictly locally to gitignored `firebase-staging/functions/private/organizer-credentials.csv`.
 
-## 5. Frontend Deployment (Vercel / Hosting)
-Configure **only public Firebase Web SDK** environment variables (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID=full-house-event-2026`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_REGION=asia-south1`). Never put Admin SDK credentials or `SERVER_HMAC_SECRET` in frontend env vars.
+## 5. Frontend Deployment (Vercel)
+The React/Vite frontend in `client/` is hosted directly on **Vercel** via the existing GitHub repository (see [VERCEL_DEPLOYMENT.md](VERCEL_DEPLOYMENT.md)). Configure **only public Firebase Web SDK** environment variables (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID=full-house-event-2026-8f7b6`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_REGION=asia-south1`) on a **Preview Deployment** first, and add the Vercel domain to **Firebase Authentication → Settings → Authorized domains**. Never put Admin SDK credentials or `SERVER_HMAC_SECRET` in Vercel env vars.
