@@ -1,0 +1,640 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  brand,
+  blankTeam,
+  standings,
+  workspace,
+  ranking,
+  elapsed,
+  shuffled,
+  checkBoard,
+  currentTasks,
+  finishTask,
+  leaseAvailable,
+  requireState as need,
+} from './model.js';
+
+const digest = (v) => createHash('sha256').update(v).digest('hex');
+const norm = (s) => String(s).trim().replace(/\r\n/g, '\n').toLowerCase();
+const safeId = (s) => typeof s === 'string' && /^[\w-]{1,100}$/.test(s);
+export const requestIdValid = safeId;
+
+const QR_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function randomShortQr(len = 16) {
+  const bytes = randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += QR_ALPHA[bytes[i] % QR_ALPHA.length];
+  }
+  return out;
+}
+
+function buildPublicEventSummary(run) {
+  return {
+    runId: run.runId,
+    shortCode: run.shortCode || run.runId.slice(0, 8).toUpperCase(),
+    status: run.status,
+    event: run.event || brand,
+    startedAt: run.startedAt ?? null,
+    pausedAt: run.pausedAt ?? null,
+    pausedMs: run.pausedMs ?? 0,
+    cp1: Boolean(run.cp1),
+    cp2: Boolean(run.cp2),
+    cp2Started: run.cp2Started ?? null,
+    cp2StartedAt: run.cp2StartedAt ?? null,
+    posterVersion: run.posterVersion ?? null,
+    awards: Array.isArray(run.awards) ? run.awards : [],
+    policySummary: {
+      cp1ElimCount: run.policy?.cp1ElimCount ?? 5,
+      cp2ElimCount: run.policy?.cp2ElimCount ?? 5,
+      tabSwitchPenaltyPoints: run.policy?.tabSwitchPenaltyPoints ?? 2,
+      maxTabWarnings: run.policy?.maxTabWarnings ?? 3,
+      qrMs: run.policy?.qrMs ?? 180000,
+    },
+    updatedAt: Date.now(),
+  };
+}
+
+// Transaction adapter queues writes until all Firestore reads have completed.
+export async function command(tx, actor, input, bank, now, verifyCode) {
+  const { uid, ip } = actor;
+  const { action, runId, requestId } = input;
+  need(uid && safeId(requestId), 'Authentication and request ID required');
+
+  const current = await tx.get('event/current');
+  const staff = await tx.get('staff/' + uid);
+  const admin = staff?.role === 'admin';
+  const roster = await tx.get('private/roster');
+  const config = await tx.get('private/config');
+  need(roster && config, 'Organizer setup required');
+
+  const adminActions = [
+    'prepare',
+    'start',
+    'pause',
+    'resume',
+    'revoke',
+    'startCP2',
+    'preview',
+    'confirm',
+    'configure',
+    'updateBrand',
+    'roster',
+    'staff',
+    'selectPoster',
+    'adjustScore',
+    'reinstate',
+  ];
+  if (adminActions.includes(action)) {
+    need(admin, 'Administrator required');
+  }
+
+  if (action === 'prepare') {
+    const receipt = 'private/reset/commands/' + digest(uid + requestId);
+    const previous = await tx.get(receipt);
+    if (previous) return previous;
+    need(input.confirm === true && (current?.runId ?? null) === runId, 'Confirm reset against the current run');
+    const teams = roster.teams;
+    need(
+      teams.length > 0 && teams.length <= 100 && teams.every((t) => bank.sets[t.set]?.length === 5),
+      'Check roster and question assignments'
+    );
+    const id = randomUUID();
+    const shortCode = id.replace(/-/g, '').slice(0, 8).toUpperCase();
+    const base = 'runs/' + id;
+    if (current) {
+      tx.update('runs/' + current.runId, { status: 'ARCHIVED', archivedAt: now });
+    }
+    const run = {
+      runId: id,
+      shortCode,
+      event: config.brand || brand,
+      status: 'PREPARED',
+      startedAt: null,
+      pausedAt: null,
+      pausedMs: 0,
+      cp1: false,
+      cp2: false,
+      cp2Started: null,
+      cp2StartedAt: null,
+      posterVersion: config.posterVersion ?? null,
+      policy: config.policy,
+      awards: [],
+      createdAt: now,
+    };
+    tx.set(base, run);
+    tx.set(base + '/private/roster', roster);
+    tx.set(base + '/private/bank', { sets: bank.sets, tasks: bank.tasks });
+    for (const row of teams) {
+      const team = blankTeam(id, row);
+      tx.set(base + '/teams/' + row.id, workspace(team, run, bank));
+      tx.set(base + '/standings/' + row.id, standings(team));
+    }
+    tx.set('event/current', buildPublicEventSummary(run));
+    tx.set(base + '/audit/' + requestId, { action, uid, at: now, previousRun: runId });
+    tx.set(receipt, { runId: id });
+    return { runId: id };
+  }
+
+  if (action === 'roster') {
+    const rows = input.teams;
+    need(Array.isArray(rows) && rows.length > 0 && rows.length <= 100, 'Supply 1–100 team rows');
+    const teams = rows.map((t) => ({
+      id: t.id,
+      name: String(t.name || '').trim(),
+      email: String(t.email || '').trim().toLowerCase(),
+      set: String(t.set || '1'),
+      members: Array.isArray(t.members) ? t.members.map((m) => String(m).trim()).filter(Boolean) : [],
+    }));
+    need(
+      teams.every(
+        (t) =>
+          safeId(t.id) &&
+          t.name.length > 0 &&
+          t.name.length <= 120 &&
+          /^\S+@\S+\.\S+$/.test(t.email) &&
+          bank.sets[t.set]?.length === 5
+      ) &&
+        new Set(teams.map((t) => t.id)).size === teams.length &&
+        new Set(teams.map((t) => t.email)).size === teams.length,
+      'Invalid or duplicate team'
+    );
+    tx.set('private/roster', { teams });
+    tx.set('adminAudit/' + requestId, { uid, action, at: now, count: teams.length });
+    return { ok: true, count: teams.length };
+  }
+
+  if (action === 'configure') {
+    const p = input.policy;
+    need(p && ['hold', 'team-id'].includes(p.tie) && ['hold', 'rank-last'].includes(p.incomplete), 'Choose an explicit cutoff policy');
+    for (const k of ['graceMs', 'taskPoints', 'retryPenalty', 'qrMs']) {
+      need(Number.isSafeInteger(p[k]) && p[k] >= 0, 'Invalid ' + k);
+    }
+    need(p.graceMs >= 60000 && p.graceMs <= 86400000 && p.qrMs >= 30000 && p.qrMs <= 3600000, 'Invalid expiry');
+    const cp1ElimCount = Number.isInteger(p.cp1ElimCount) && p.cp1ElimCount >= 0 ? p.cp1ElimCount : 5;
+    const cp2ElimCount = Number.isInteger(p.cp2ElimCount) && p.cp2ElimCount >= 0 ? p.cp2ElimCount : 5;
+    const tabSwitchPenaltyPoints = Number.isInteger(p.tabSwitchPenaltyPoints) && p.tabSwitchPenaltyPoints >= 0 ? p.tabSwitchPenaltyPoints : 2;
+    const maxTabWarnings = Number.isInteger(p.maxTabWarnings) && p.maxTabWarnings >= 1 ? p.maxTabWarnings : 3;
+    const normalizedPolicy = {
+      ...p,
+      cp1ElimCount,
+      cp2ElimCount,
+      tabSwitchPenaltyPoints,
+      maxTabWarnings,
+    };
+    const activeRun = current?.runId ? await tx.get('runs/' + current.runId) : null;
+    tx.update('private/config', { policy: normalizedPolicy });
+    if (activeRun && ['PREPARED', 'RUNNING', 'PAUSED'].includes(activeRun.status)) {
+      const updatedRun = { ...activeRun, policy: normalizedPolicy };
+      tx.update('runs/' + current.runId, { policy: normalizedPolicy });
+      tx.set('event/current', buildPublicEventSummary(updatedRun));
+    }
+    tx.set('adminAudit/' + requestId, { uid, action, at: now });
+    return { ok: true };
+  }
+
+  if (action === 'updateBrand') {
+    const nextBrand = { ...brand, ...(config.brand || {}), ...(input.brand || {}) };
+    tx.update('private/config', { brand: nextBrand });
+    if (current?.runId) {
+      const activeRun = await tx.get('runs/' + current.runId);
+      if (activeRun) {
+        const updatedRun = { ...activeRun, event: nextBrand };
+        tx.update('runs/' + current.runId, { event: nextBrand });
+        tx.set('event/current', buildPublicEventSummary(updatedRun));
+      }
+    }
+    tx.set('adminAudit/' + requestId, { uid, action, at: now });
+    return { ok: true, brand: nextBrand };
+  }
+
+  if (action === 'staff') {
+    need(safeId(input.staffUid) && input.staffUid !== uid && ['volunteer', 'disabled'].includes(input.role), 'Invalid volunteer');
+    const prior = await tx.get('staff/' + input.staffUid);
+    need(prior?.role !== 'admin', 'Cannot modify administrator');
+    tx.set('staff/' + input.staffUid, {
+      role: input.role,
+      station: String(input.station || '*'),
+      displayName: String(input.displayName || prior?.displayName || 'Station Volunteer'),
+      email: String(input.email || prior?.email || ''),
+    });
+    tx.set('adminAudit/' + requestId, { uid, action, at: now, staffUid: input.staffUid });
+    return { ok: true };
+  }
+
+  if (action === 'selectPoster') {
+    const posterDoc = await tx.get('posters/' + input.version);
+    need(safeId(input.version) && posterDoc?.tiles?.length === 16, 'Validated poster required');
+    tx.update('private/config', { posterVersion: input.version });
+    if (current?.runId) {
+      const activeRun = await tx.get('runs/' + current.runId);
+      if (activeRun && activeRun.status === 'PREPARED') {
+        const updatedRun = { ...activeRun, posterVersion: input.version };
+        tx.update('runs/' + current.runId, { posterVersion: input.version });
+        tx.set('event/current', buildPublicEventSummary(updatedRun));
+      }
+    }
+    return { ok: true };
+  }
+
+  need(current && runId === current.runId, 'EVENT_RUN_MISMATCH');
+  const base = 'runs/' + runId;
+  const run = await tx.get(base);
+  const members = (await tx.get(base + '/private/roster')).teams;
+  bank = await tx.get(base + '/private/bank');
+  const receipt = base + '/commands/' + digest(uid + '|' + requestId);
+  const record = (type, extra = {}) => tx.set(base + '/audit/' + randomUUID(), { action: type, uid, at: now, ...extra });
+  const result = (value) => {
+    tx.set(receipt, { action, value });
+    return value;
+  };
+  const syncPublic = (nextRun) => tx.set('event/current', buildPublicEventSummary(nextRun));
+
+  if (action === 'login') {
+    need(!staff && actor.anonymous, 'Use a participant session');
+    const email = String(input.email || '').trim().toLowerCase();
+    const limitKey = base + '/loginLimits/' + digest(ip || uid);
+    const limit = await tx.get(limitKey);
+    if (limit && limit.until > now && limit.count >= 20) {
+      return { error: 'Too many attempts. Try again in one minute.' };
+    }
+    const row = members.find((t) => t.email === email);
+    if (!row || !verifyCode(input.code)) {
+      tx.set(limitKey, {
+        until: limit?.until > now ? limit.until : now + 60000,
+        count: limit?.until > now ? limit.count + 1 : 1,
+      });
+      record('login-rejected');
+      return { error: 'Invalid team credentials' };
+    }
+    const path = base + '/leases/' + row.id;
+    const lease = await tx.get(path);
+    if (!leaseAvailable(lease, uid, now)) {
+      record('login-rejected', { team: row.id });
+      return { error: 'Team is already signed in on another device' };
+    }
+    const binding = await tx.get(base + '/identities/' + uid);
+    need(!binding || binding.team === row.id, 'Sign out before switching teams');
+    tx.set(path, { uid, until: now + run.policy.graceMs, lastSeen: now, teamName: row.name });
+    tx.set(base + '/identities/' + uid, { team: row.id });
+    record('login', { team: row.id });
+    return { team: row.id, teamName: row.name, runId };
+  }
+
+  const isTeam = !adminActions.includes(action) && action !== 'scan';
+  let team = null;
+  if (isTeam) {
+    need(safeId(input.team), 'Team required');
+    const lease = await tx.get(base + '/leases/' + input.team);
+    need(lease?.uid === uid && lease.until > now, 'Team session expired or revoked');
+    team = await tx.get(base + '/teams/' + input.team);
+    need(team, 'Team workspace missing');
+  }
+  if (action === 'scan') need(staff?.role === 'volunteer' || admin, 'UNAUTHORIZED');
+
+  const seen = await tx.get(receipt);
+  if (seen) {
+    need(seen.action === action, 'Request ID already used');
+    return seen.value;
+  }
+
+  const save = (t) => {
+    t.lastActivity = now;
+    tx.set(base + '/teams/' + t.id, workspace(t, run, bank));
+    tx.set(base + '/standings/' + t.id, standings(t));
+  };
+
+  if (action === 'heartbeat') {
+    tx.update(base + '/leases/' + team.id, { until: now + run.policy.graceMs, lastSeen: now });
+    return { ok: true };
+  }
+
+  if (action === 'release' || action === 'revoke') {
+    const id = team?.id || input.team;
+    need(safeId(id), 'Invalid team');
+    const lease = await tx.get(base + '/leases/' + id);
+    if (lease) {
+      tx.del(base + '/leases/' + id);
+      tx.del(base + '/identities/' + lease.uid);
+    }
+    record(action, { team: id });
+    return result({ ok: true });
+  }
+
+  const poster = run.posterVersion ? await tx.get('posters/' + run.posterVersion) : null;
+
+  if (action === 'start') {
+    need(run.status === 'PREPARED' && poster?.tiles?.length === 16, 'Prepared run with validated poster required');
+    const nextRun = { ...run, status: 'RUNNING', startedAt: now };
+    tx.update(base, { status: 'RUNNING', startedAt: now });
+    syncPublic(nextRun);
+    record(action);
+    return result({ ok: true });
+  }
+
+  if (action === 'ready') {
+    need(run.status === 'PREPARED', 'Run already started');
+    team.ready = Boolean(input.ready ?? true);
+    save(team);
+    return result({ ok: true, ready: team.ready });
+  }
+
+  if (action === 'pause' || action === 'resume') {
+    need(run.status === (action === 'pause' ? 'RUNNING' : 'PAUSED'), 'Invalid timer transition');
+    const patch =
+      action === 'pause'
+        ? { status: 'PAUSED', pausedAt: now }
+        : { status: 'RUNNING', pausedAt: null, pausedMs: (run.pausedMs || 0) + now - run.pausedAt };
+    const nextRun = { ...run, ...patch };
+    tx.update(base, patch);
+    syncPublic(nextRun);
+    record(action);
+    return result({ ok: true });
+  }
+
+  if (action === 'adjustScore') {
+    need(safeId(input.team), 'Team required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    const delta = Number(input.delta || 0);
+    need(Number.isSafeInteger(delta) && Math.abs(delta) <= 1000, 'Invalid score adjustment');
+    target.score = Math.max(0, (target.score || 0) + delta);
+    save(target);
+    record(action, { team: target.id, delta, reason: String(input.reason || 'Admin adjustment') });
+    return result({ ok: true, score: target.score });
+  }
+
+  if (action === 'reinstate') {
+    need(safeId(input.team), 'Team required');
+    const target = await tx.get(base + '/teams/' + input.team);
+    need(target, 'Team not found');
+    need(target.stage === 'ELIMINATED', 'Team is not eliminated');
+    const restoreStage =
+      target.completed.length >= 25 && run.cp2
+        ? 'REVEAL'
+        : target.completed.length >= 25
+          ? 'CHECKPOINT_2_COMPLETE'
+          : target.completed.length >= 10 && run.cp1
+            ? 'OPEN'
+            : target.completed.length >= 10
+              ? 'CP1_WAIT'
+              : target.solved.length >= 5
+                ? 'SEQUENTIAL'
+                : 'UNLOCK';
+    target.stage = restoreStage;
+    target.eliminationReason = null;
+    save(target);
+    record(action, { team: target.id, restoreStage, reason: String(input.reason || 'Admin reinstatement') });
+    return result({ ok: true, stage: restoreStage });
+  }
+
+  need(run.status === 'RUNNING' || (run.status === 'COMPLETED' && action === 'submit'), 'Event is not running');
+
+  if (action === 'startCP2') {
+    need(run.cp1 && !run.cp2 && run.cp2Started === null, 'Checkpoint 2 unavailable');
+    const cp2Started = elapsed(run, now);
+    const nextRun = { ...run, cp2Started, cp2StartedAt: now };
+    tx.update(base, { cp2Started, cp2StartedAt: now });
+    syncPublic(nextRun);
+    record(action, { cp2Started });
+    return result({ ok: true });
+  }
+
+  if (action === 'preview' || action === 'confirm') {
+    const n = input.number;
+    need(n === 1 ? !run.cp1 : n === 2 && run.cp1 && !run.cp2 && run.cp2Started !== null, 'Checkpoint unavailable');
+    const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
+    const preview = ranking(teams, n, run.policy);
+    const revision = digest(JSON.stringify(preview.rows));
+    if (action === 'preview') return { ...preview, revision };
+    need(input.revision === revision && !preview.blocked, 'Refresh preview or resolve incomplete teams / cutoff tie');
+    for (const row of preview.rows) {
+      const t = teams.find((x) => x.id === row.id);
+      if (!t) continue;
+      if (!row.qualified) {
+        t.stage = 'ELIMINATED';
+        t.eliminationReason = `Eliminated at Checkpoint ${n} cutoff.`;
+      } else if (n === 1) {
+        t.stage = 'OPEN';
+      } else {
+        t.stage = 'REVEAL';
+        const allTileIds = poster.tiles.map((x) => x.id);
+        t.board = shuffled(allTileIds);
+        t.fragments = [...allTileIds];
+      }
+      save(t);
+    }
+    const nextRun = { ...run, ['cp' + n]: true };
+    tx.update(base, { ['cp' + n]: true });
+    syncPublic(nextRun);
+    record(action, { number: n, rows: preview.rows });
+    return result({ ok: true });
+  }
+
+  if (action === 'warning') {
+    need(team.stage !== 'ELIMINATED' && team.stage !== 'FINISHED', 'Team inactive');
+    const maxWarnings = run.policy?.maxTabWarnings ?? 3;
+    const penalty = run.policy?.tabSwitchPenaltyPoints ?? 2;
+    team.warnings = (team.warnings || 0) + 1;
+    team.score = Math.max(0, (team.score || 0) - penalty);
+    const eliminated = team.warnings >= maxWarnings;
+    if (eliminated) {
+      team.stage = 'ELIMINATED';
+      team.eliminationReason = 'TAB_SWITCH_LIMIT_REACHED';
+    }
+    tx.set(base + '/warnings/' + randomUUID(), {
+      team: team.id,
+      teamName: team.name,
+      warningNumber: team.warnings,
+      penaltyApplied: penalty,
+      eliminated,
+      at: now,
+    });
+    save(team);
+    record('tab-warning', { team: team.id, warningNumber: team.warnings, eliminated });
+    return result({ ok: true, warnings: team.warnings, maxWarnings, eliminated, penaltyApplied: penalty, score: team.score });
+  }
+
+  if (action === 'answer' || action === 'unlock') {
+    need(team.stage !== 'ELIMINATED' && team.stage !== 'FINISHED', 'Team cannot submit in current stage');
+    need(typeof input.answer === 'string' && input.answer.length <= 2000, 'Invalid answer');
+    let correct = false;
+    let revealedChar = null;
+    if (team.stage === 'UNLOCK') {
+      const set = bank.sets[team.set];
+      if (action === 'unlock') {
+        need(team.solved.length === 5, 'Solve all five first');
+        correct = norm(input.answer) === norm(set.map((q) => q.char).join(''));
+        if (correct) team.stage = 'SEQUENTIAL';
+      } else {
+        const q = set[team.solved.length];
+        need(q && input.task === q.id, 'Question unavailable');
+        correct = q.answers.some((a) => norm(a) === norm(input.answer));
+        if (correct) {
+          team.solved.push(q.char);
+          revealedChar = q.char;
+        }
+      }
+    } else {
+      const task = currentTasks(team, run, bank).find((t) => t.id === input.task);
+      need(action === 'answer' && task?.answers, 'Technical task unavailable');
+      correct = task.answers.some((a) => norm(a) === norm(input.answer));
+      if (correct) finishTask(team, run, task, now, poster);
+    }
+    if (!correct) {
+      team.retries = (team.retries || 0) + 1;
+      team.score = Math.max(0, (team.score || 0) - (run.policy.retryPenalty || 0));
+    }
+    tx.set(base + '/attempts/' + digest(uid + requestId), {
+      team: team.id,
+      teamName: team.name,
+      task: input.task || 'unlock',
+      at: now,
+      answer: input.answer,
+      correct,
+    });
+    save(team);
+    return result({ correct, revealedChar, stage: team.stage, score: team.score });
+  }
+
+  if (action === 'qr') {
+    const task = currentTasks(team, run, bank).find((t) => t.id === input.task);
+    need(task?.station, 'Physical task unavailable');
+    const shortRun = run.shortCode || runId.replace(/-/g, '').slice(0, 8).toUpperCase();
+    const token = randomShortQr(16);
+    const latest = base + '/issued/' + team.id + '_' + task.id;
+    const old = await tx.get(latest);
+    if (old) tx.update(base + '/tokens/' + old.hash, { replaced: true });
+    const hash = digest(token);
+    const until = now + run.policy.qrMs;
+    tx.set(base + '/tokens/' + hash, {
+      team: team.id,
+      teamName: team.name,
+      task: task.id,
+      taskTitle: task.title || task.id,
+      station: task.station,
+      until,
+      used: false,
+      replaced: false,
+    });
+    tx.set(latest, { hash });
+    return result({
+      token: `FH1:${shortRun}.${token}`,
+      until,
+      task: task.id,
+      taskTitle: task.title || task.id,
+      station: task.station,
+    });
+  }
+
+  if (action === 'scan') {
+    const raw = String(input.token || '').trim();
+    const cleaned = raw.startsWith('FH1:') ? raw.slice(4) : raw;
+    const [version, value] = cleaned.split('.');
+    const shortRun = run.shortCode || runId.replace(/-/g, '').slice(0, 8).toUpperCase();
+    const versionMatches = version === shortRun || version === runId;
+    const path = base + '/tokens/' + digest(value || '');
+    const token = versionMatches ? await tx.get(path) : null;
+    let outcome = !value
+      ? 'INVALID'
+      : !versionMatches
+        ? 'EVENT_RUN_MISMATCH'
+        : !token
+          ? 'INVALID'
+          : !admin && staff.station !== token.station && staff.station !== '*'
+            ? 'UNAUTHORIZED'
+            : token.used
+              ? 'ALREADY_APPROVED'
+              : token.replaced || token.until <= now
+                ? 'EXPIRED'
+                : 'APPROVED';
+    let teamName = token?.teamName ?? null;
+    let taskTitle = token?.taskTitle ?? null;
+    if (outcome === 'APPROVED') {
+      const t = await tx.get(base + '/teams/' + token.team);
+      const task = t ? currentTasks(t, run, bank).find((x) => x.id === token.task) : null;
+      if (t) teamName = t.name;
+      if (task) taskTitle = task.title || task.id;
+      if (!t || t.stage === 'ELIMINATED' || t.stage === 'EXPIRED') {
+        outcome = 'INVALID';
+      } else if (t.completed.includes(token.task)) {
+        outcome = 'ALREADY_APPROVED';
+      } else if (!task) {
+        outcome = 'INVALID';
+      } else {
+        finishTask(t, run, task, now, poster);
+        save(t);
+        tx.update(path, { used: true, usedAt: now, usedBy: uid });
+      }
+    }
+    tx.set(base + '/scans/' + digest(uid + requestId), {
+      uid,
+      volunteerName: staff?.displayName || 'Volunteer',
+      at: now,
+      outcome,
+      team: token?.team ?? null,
+      teamName,
+      task: token?.task ?? null,
+      taskTitle,
+      station: token?.station ?? null,
+    });
+    return result({
+      outcome,
+      team: token?.team ?? null,
+      teamName,
+      task: token?.task ?? null,
+      taskTitle,
+    });
+  }
+
+  if (action === 'board' || action === 'submit') {
+    need(team.stage === 'REVEAL' && input.revision === team.boardRevision, 'Refresh your puzzle');
+    const ids = poster.tiles.map((t) => t.id);
+    if (action === 'board') {
+      need(checkBoard(input.board, ids), 'Invalid arrangement');
+      team.board = input.board;
+      team.boardRevision++;
+    } else {
+      const correct = ids.every((id, i) => id === team.board[i]);
+      if (!correct) {
+        return result({ correct: false, alignedCount: ids.filter((id, i) => id === team.board[i]).length });
+      }
+      team.finishedAt = now;
+      team.stage = 'FINISHED';
+      if (run.awards.length < 2) {
+        team.place = run.awards.length + 1;
+        const nextAwards = [
+          ...run.awards,
+          {
+            team: team.id,
+            name: team.name,
+            rank: team.place,
+            at: now,
+            posterVersion: run.posterVersion,
+          },
+        ];
+        const nextStatus = team.place === 2 ? 'COMPLETED' : run.status;
+        const nextRun = { ...run, awards: nextAwards, status: nextStatus };
+        tx.update(base, { awards: nextAwards, ...(team.place === 2 ? { status: 'COMPLETED' } : {}) });
+        syncPublic(nextRun);
+      }
+      tx.set(base + '/submissions/' + team.id, {
+        team: team.id,
+        name: team.name,
+        at: now,
+        rank: team.place,
+        posterVersion: run.posterVersion,
+        status: 'VALIDATED',
+      });
+    }
+    save(team);
+    return result({
+      correct: action === 'submit',
+      ok: true,
+      place: team.place,
+      boardRevision: team.boardRevision,
+    });
+  }
+
+  throw new Error('Unknown command');
+}

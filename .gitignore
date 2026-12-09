@@ -15,10 +15,13 @@ server/data/
 *.sqlite-shm
 .auth_secret
 
-# Environment files
+# Environment & Firebase local emulator state
 .env
 .env.*
 !.env.example
+.secret.local
+firebase-staging/.firebaserc
+.firebase/
 
 # Build & platform local state
 .vercel/

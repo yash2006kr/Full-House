@@ -8,7 +8,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.120.0",
+    "firebase": "^13.4.0",
     "full-house-event-platform": "file:..",
     "html5-qrcode": "^2.3.9",
     "lucide-react": "^0.475.0",

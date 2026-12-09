@@ -1,0 +1,819 @@
+import { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  FileUp,
+  Flag,
+  Play,
+  Puzzle,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
+import * as XLSX from 'xlsx';
+import {
+  callCommand,
+  callGenerateDefaultPoster,
+  callPosterImage,
+  callPublishPoster,
+  FunctionCallError,
+  type PosterManifestTile,
+} from '../../lib/firebase';
+import { formatDurationMs, formatLocalTime } from '../../lib/time';
+import { useToast } from '../ui/ToastProvider';
+import { FragmentImage, clearPosterFragmentCache } from '../FragmentImage';
+import type {
+  BrandConfig,
+  EventPolicyConfig,
+  PublicEventCurrent,
+  RosterTeamRow,
+  ScanLogEntry,
+  StaffProfile,
+} from '../../types';
+
+const TASK_CELL_CODES = [
+  'T01', 'T02', 'T03', 'T04', 'T05', 'T06', 'T07', 'T08', 'T09', 'T10', 'T11', 'T12', 'T13',
+  'F01', 'F02', 'F03', 'F04', 'F05', 'F06', 'F07', 'F08', 'F09', 'F10', 'F11', 'F12',
+];
+
+/* ==================== CHECKPOINT 1 & 2 PANEL ==================== */
+export function CheckpointsPanel({ event }: { event: PublicEventCurrent | null }) {
+  const { pushToast } = useToast();
+  const [cp1Preview, setCp1Preview] = useState<{
+    rows: Array<{ id: string; name: string; at: number | null; elapsed: number | null; count: number; qualified: boolean }>;
+    blocked: boolean;
+    pendingCount: number;
+    tieDetected: boolean;
+    revision: string;
+  } | null>(null);
+  const [cp2Preview, setCp2Preview] = useState<typeof cp1Preview>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function loadPreview(num: 1 | 2) {
+    if (!event?.runId) return;
+    setBusy(true);
+    try {
+      const res = await callCommand<NonNullable<typeof cp1Preview>>({
+        action: 'preview',
+        runId: event.runId,
+        number: num,
+      });
+      if (num === 1) setCp1Preview(res);
+      else setCp2Preview(res);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : `Unable to preview Checkpoint ${num}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function confirmCheckpoint(num: 1 | 2) {
+    const rev = num === 1 ? cp1Preview?.revision : cp2Preview?.revision;
+    if (!event?.runId || !rev) {
+      pushToast('error', `Run Preview Checkpoint ${num} first.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      await callCommand({
+        action: 'confirm',
+        runId: event.runId,
+        number: num,
+        revision: rev,
+      });
+      pushToast('success', `Checkpoint ${num} finalized atomically!`);
+      if (num === 1) setCp1Preview(null);
+      else setCp2Preview(null);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : `Unable to finalize Checkpoint ${num}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStartCp2Timer() {
+    if (!event?.runId) return;
+    setBusy(true);
+    try {
+      await callCommand({ action: 'startCP2', runId: event.runId });
+      pushToast('success', 'Checkpoint 2 per-team timing started!');
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to start Checkpoint 2');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Checkpoint 1 */}
+      <div className="saas-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
+              <Flag className="w-4 h-4 text-[#D9AE39]" /> Checkpoint 1 — Top Qualifiers after T10
+            </h3>
+            <p className="text-xs text-[#5A6E7E]">
+              Ranks teams by elapsed server time from Start Event until T10 completion. Bottom {event?.policySummary?.cp1ElimCount ?? 5} are eliminated.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy || !event?.runId || Boolean(event?.cp1)}
+              onClick={() => void loadPreview(1)}
+              className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-xs font-bold text-[#8F6510] cursor-pointer disabled:opacity-45"
+            >
+              Preview CP1 Ranking
+            </button>
+            {cp1Preview && !event?.cp1 && (
+              <button
+                type="button"
+                disabled={busy || cp1Preview.blocked}
+                onClick={() => void confirmCheckpoint(1)}
+                className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold cursor-pointer disabled:opacity-45"
+              >
+                Confirm &amp; Finalize CP1
+              </button>
+            )}
+          </div>
+        </div>
+
+        {event?.cp1 && (
+          <div className="p-3 rounded-lg bg-[#E8F5EF] border border-[#2E6F5E]/35 text-xs font-bold text-[#1D5B4B]">
+            Checkpoint 1 has been finalized for this run.
+          </div>
+        )}
+
+        {cp1Preview && (
+          <div className="space-y-2">
+            {cp1Preview.blocked && (
+              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
+                Finalization blocked by policy: {cp1Preview.pendingCount} team(s) still pending{cp1Preview.tieDetected ? ' or cutoff tie detected' : ''}. Update cutoff policy in Settings or wait for teams to finish.
+              </div>
+            )}
+            <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#FFF9EE] text-[#17364C] font-bold">
+                  <tr>
+                    <th className="px-3 py-2">#</th>
+                    <th className="px-3 py-2">Team</th>
+                    <th className="px-3 py-2">Tasks</th>
+                    <th className="px-3 py-2">CP1 Elapsed</th>
+                    <th className="px-3 py-2">Projected</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE7D6]">
+                  {cp1Preview.rows.map((r, idx) => (
+                    <tr key={r.id}>
+                      <td className="px-3 py-2 font-mono">{idx + 1}</td>
+                      <td className="px-3 py-2 font-bold">{r.name}</td>
+                      <td className="px-3 py-2 font-mono">{r.count}/25</td>
+                      <td className="px-3 py-2 font-mono">{r.elapsed !== null ? formatDurationMs(r.elapsed) : 'Pending'}</td>
+                      <td className="px-3 py-2">
+                        <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${r.qualified ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FEECEC] text-[#B4232C]'}`}>
+                          {r.qualified ? 'QUALIFY' : 'ELIMINATE'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Checkpoint 2 */}
+      <div className="saas-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
+              <Flag className="w-4 h-4 text-[#2E6F5E]" /> Checkpoint 2 — Explicit Start &amp; Per-Team Stop Timer
+            </h3>
+            <p className="text-xs text-[#5A6E7E]">
+              Host explicitly starts Checkpoint 2. When each team finishes 25/25, only that team&apos;s CP2 timer stops. Bottom {event?.policySummary?.cp2ElimCount ?? 5} are eliminated before Round 3 Reveal.
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {event?.cp1 && event?.cp2Started === null && !event?.cp2 && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleStartCp2Timer()}
+                className="px-4 py-2 rounded-lg bg-[#D9AE39] text-[#002D38] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" /> Start Checkpoint 2
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy || !event?.cp1 || event?.cp2Started === null || Boolean(event?.cp2)}
+              onClick={() => void loadPreview(2)}
+              className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-xs font-bold text-[#8F6510] cursor-pointer disabled:opacity-45"
+            >
+              Preview CP2 Ranking
+            </button>
+            {cp2Preview && !event?.cp2 && (
+              <button
+                type="button"
+                disabled={busy || cp2Preview.blocked}
+                onClick={() => void confirmCheckpoint(2)}
+                className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold cursor-pointer disabled:opacity-45"
+              >
+                Confirm &amp; Open Round 3
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="text-xs font-semibold text-[#4E6272]">
+          Status: <strong>{event?.cp2 ? 'FINALIZED (Round 3 Open)' : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
+        </div>
+
+        {cp2Preview && (
+          <div className="space-y-2">
+            {cp2Preview.blocked && (
+              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
+                Finalization blocked by policy: {cp2Preview.pendingCount} team(s) still working on 25/25{cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}.
+              </div>
+            )}
+            <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#FFF9EE] text-[#17364C] font-bold">
+                  <tr>
+                    <th className="px-3 py-2">#</th>
+                    <th className="px-3 py-2">Team</th>
+                    <th className="px-3 py-2">Tasks</th>
+                    <th className="px-3 py-2">CP2 Stopped Time</th>
+                    <th className="px-3 py-2">Projected</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE7D6]">
+                  {cp2Preview.rows.map((r, idx) => (
+                    <tr key={r.id}>
+                      <td className="px-3 py-2 font-mono">{idx + 1}</td>
+                      <td className="px-3 py-2 font-bold">{r.name}</td>
+                      <td className="px-3 py-2 font-mono">{r.count}/25</td>
+                      <td className="px-3 py-2 font-mono">{r.elapsed !== null ? formatDurationMs(r.elapsed) : 'Running'}</td>
+                      <td className="px-3 py-2">
+                        <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${r.qualified ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FEECEC] text-[#B4232C]'}`}>
+                          {r.qualified ? 'QUALIFY (R3)' : 'ELIMINATE'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ==================== POSTER & 16 FRAGMENTS PANEL ==================== */
+export function PosterManagerPanel({
+  activeVersion,
+}: {
+  activeVersion: string | null | undefined;
+}) {
+  const { pushToast } = useToast();
+  const [selectedVersion, setSelectedVersion] = useState<string>(activeVersion || '');
+  const [manifest, setManifest] = useState<{ version: string; width: number; height: number; tiles: PosterManifestTile[] } | null>(null);
+  const [assignments, setAssignments] = useState<string[]>(() => TASK_CELL_CODES.slice(0, 15));
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (activeVersion && !selectedVersion) setSelectedVersion(activeVersion);
+  }, [activeVersion, selectedVersion]);
+
+  useEffect(() => {
+    if (!selectedVersion) return;
+    callPosterImage({ version: selectedVersion, tile: 'manifest' })
+      .then((res) => {
+        if (res.tiles) {
+          setManifest({
+            version: res.version || selectedVersion,
+            width: res.width || 400,
+            height: res.height || 400,
+            tiles: res.tiles,
+          });
+        }
+      })
+      .catch(() => {});
+  }, [selectedVersion]);
+
+  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const base64 = btoa(bin);
+      const res = await callPublishPoster({ image: base64, tasks: assignments });
+      await callCommand({ action: 'selectPoster', version: res.version });
+      clearPosterFragmentCache();
+      setSelectedVersion(res.version);
+      pushToast('success', `Poster uploaded, sliced into 16 verified unique tiles, and selected (${res.version.slice(0, 8)}).`);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Poster upload/slicing failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGenerateDefault() {
+    setBusy(true);
+    try {
+      const res = await callGenerateDefaultPoster(assignments);
+      await callCommand({ action: 'selectPoster', version: res.version });
+      clearPosterFragmentCache();
+      setSelectedVersion(res.version);
+      pushToast('success', `Canonical default 4×4 poster generated (${res.version.slice(0, 8)}).`);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to generate poster');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const all16Unique = Boolean(manifest && manifest.tiles.length === 16 && new Set(manifest.tiles.map((t) => t.hash)).size === 16);
+
+  return (
+    <div className="space-y-5">
+      <div className="saas-card p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
+            <Puzzle className="w-4 h-4 text-[#004B59]" /> Canonical Poster &amp; 16-Fragment Validator
+          </h3>
+          <p className="text-xs text-[#5A6E7E]">
+            Slices one master image into 16 verified unique PNG tiles stored in Cloud Storage and mapped to one active version ID.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <label className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5">
+            <FileUp className="w-4 h-4 text-[#D9AE39]" /> {busy ? 'Slicing...' : 'Upload Master Poster'}
+            <input type="file" accept="image/png,image/jpeg" className="hidden" onChange={handleFileUpload} />
+          </label>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleGenerateDefault()}
+            className="px-4 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Generate Canonical Default
+          </button>
+        </div>
+      </div>
+
+      {manifest && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-5 saas-card p-4 space-y-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-bold text-[#17364C]">Original Complete Poster</span>
+              <span className="font-mono text-[11px] text-[#5A6E7E]">{manifest.width}×{manifest.height}</span>
+            </div>
+            <div className="rounded-xl overflow-hidden border border-[#E3DCCB] aspect-square bg-[#FFF9EE]">
+              <FragmentImage version={manifest.version} tileId="master" className="w-full h-full object-contain" />
+            </div>
+            <div className={`p-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 ${all16Unique ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FEECEC] text-[#B4232C]'}`}>
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              {all16Unique ? '16/16 Unique SHA-256 Fragments Verified Ready' : 'Poster validation incomplete'}
+            </div>
+          </div>
+
+          <div className="lg:col-span-7 saas-card p-4 space-y-3">
+            <div className="text-xs font-bold text-[#17364C]">4×4 Exact Sliced Tiles (Version {manifest.version.slice(0, 8)})</div>
+            <div className="grid grid-cols-4 gap-2 bg-[#FFF9EE] p-2 rounded-xl border border-[#E3DCCB]">
+              {manifest.tiles.map((t) => (
+                <div key={`${manifest.version}:${t.id}`} className="space-y-1">
+                  <div className="relative aspect-square rounded-lg overflow-hidden border border-[#004B59]/40 bg-white">
+                    <FragmentImage version={manifest.version} tileId={t.id} className="w-full h-full object-cover" />
+                    <span className="absolute top-1 left-1 px-1 rounded bg-[#003A48]/85 text-[#FFF4DF] font-mono text-[9px] font-bold">
+                      R{t.row + 1}C{t.col + 1}
+                    </span>
+                  </div>
+                  <div className="text-[9px] font-mono text-[#5A6E7E] truncate">
+                    {t.task || 'SEALED 16th'} &bull; {(t.hash || '').slice(0, 6)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Task mapping before next publish */}
+      <div className="saas-card p-4 space-y-2">
+        <div className="text-xs font-bold text-[#17364C]">15 Task-Linked Fragment Assignments (Applies on Upload / Generate)</div>
+        <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 text-xs">
+          {assignments.map((code, idx) => (
+            <select
+              key={idx}
+              value={code}
+              onChange={(e) => {
+                const next = [...assignments];
+                next[idx] = e.target.value;
+                setAssignments(next);
+              }}
+              className="px-2 py-1.5 rounded border border-[#D7C9AA] bg-[#FFFDF8] font-mono text-xs"
+            >
+              {TASK_CELL_CODES.map((c) => (
+                <option key={c} value={c}>Tile #{idx + 1}: {c}</option>
+              ))}
+            </select>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ==================== ROSTER & IMPORT PANEL ==================== */
+export function RosterPanel({ roster }: { roster: RosterTeamRow[] }) {
+  const { pushToast } = useToast();
+  const [pasteCsv, setPasteCsv] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function submitRoster(rows: RosterTeamRow[]) {
+    setBusy(true);
+    try {
+      await callCommand({ action: 'roster', teams: rows });
+      pushToast('success', `Saved ${rows.length} teams to private/roster!`);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Roster update failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleFileImport(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    file.arrayBuffer().then((buf) => {
+      const wb = XLSX.read(buf);
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet);
+      const parsed: RosterTeamRow[] = rawRows.map((r, i) => ({
+        id: String(r.id || `team-${String(i + 1).padStart(2, '0')}`).trim(),
+        name: String(r.name || r['Team Name'] || `Team ${i + 1}`).trim(),
+        email: String(r.email || r['Leader Email'] || '').trim().toLowerCase(),
+        set: String(r.set || ((i % 3) + 1)),
+      }));
+      void submitRoster(parsed);
+    }).catch(() => pushToast('error', 'Unable to parse spreadsheet'));
+  }
+
+  function handleParseCsv() {
+    const lines = pasteCsv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const parsed: RosterTeamRow[] = lines.map((line, i) => {
+      const [name, email, set] = line.split(',').map((s) => s.trim());
+      return {
+        id: `team-${String(i + 1).padStart(2, '0')}`,
+        name: name || `Team ${i + 1}`,
+        email: (email || '').toLowerCase(),
+        set: set && ['1', '2', '3'].includes(set) ? set : String((i % 3) + 1),
+      };
+    });
+    void submitRoster(parsed);
+  }
+
+  function seed30SampleTeams() {
+    const sample = Array.from({ length: 30 }, (_, idx) => {
+      const n = idx + 1;
+      return {
+        id: `team-${String(n).padStart(2, '0')}`,
+        name: `Team ${String(n).padStart(2, '0')}`,
+        email: `team${String(n).padStart(2, '0')}@dbit.edu`,
+        set: String((idx % 3) + 1),
+      };
+    });
+    void submitRoster(sample);
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="saas-card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#004B59]" /> Master Team Roster ({roster.length} teams)
+            </h3>
+            <p className="text-xs text-[#5A6E7E]">Preserved safely across all Event Resets &amp; new runs.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <label className="px-3.5 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5">
+              <FileUp className="w-3.5 h-3.5 text-[#D9AE39]" /> Import Excel/CSV
+              <input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleFileImport} />
+            </label>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={seed30SampleTeams}
+              className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-[#8F6510] text-xs font-bold cursor-pointer"
+            >
+              Seed 30 Sample Teams
+            </button>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <textarea
+            rows={4}
+            value={pasteCsv}
+            onChange={(e) => setPasteCsv(e.target.value)}
+            placeholder="Team Name, leader@dbit.edu, 1&#10;Cyber Foxes, fox@dbit.edu, 2"
+            className="w-full p-3 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-xs"
+          />
+          <button
+            type="button"
+            disabled={busy || !pasteCsv.trim()}
+            onClick={handleParseCsv}
+            className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer disabled:opacity-45"
+          >
+            Save Pasted Roster
+          </button>
+        </div>
+
+        <div className="overflow-x-auto max-h-96 border border-[#EFE7D6] rounded-xl">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#FFF9EE] font-bold">
+              <tr>
+                <th className="px-3 py-2">ID</th>
+                <th className="px-3 py-2">Team Name</th>
+                <th className="px-3 py-2">Leader Email</th>
+                <th className="px-3 py-2">R1 Set</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EFE7D6]">
+              {roster.map((t) => (
+                <tr key={t.id}>
+                  <td className="px-3 py-2 font-mono">{t.id}</td>
+                  <td className="px-3 py-2 font-bold">{t.name}</td>
+                  <td className="px-3 py-2">{t.email}</td>
+                  <td className="px-3 py-2 font-mono">Set #{t.set}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ==================== VOLUNTEERS & SCAN HISTORY ==================== */
+export function VolunteersAndScansPanel({
+  staffList,
+  scans,
+}: {
+  staffList: StaffProfile[];
+  scans: ScanLogEntry[];
+}) {
+  const { pushToast } = useToast();
+  const [staffUid, setStaffUid] = useState('');
+  const [station, setStation] = useState('*');
+  const [displayName, setDisplayName] = useState('');
+  const [role, setRole] = useState<'volunteer' | 'disabled'>('volunteer');
+
+  async function saveStaff(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await callCommand({ action: 'staff', staffUid: staffUid.trim(), station: station.trim() || '*', displayName: displayName.trim(), role });
+      pushToast('success', 'Volunteer station assignment saved.');
+      setStaffUid('');
+      setDisplayName('');
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to save staff record');
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="saas-card p-5 space-y-4">
+        <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-[#004B59]" /> Volunteer Accounts &amp; Station Locks
+        </h3>
+        <form onSubmit={saveStaff} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
+          <input
+            value={staffUid}
+            onChange={(e) => setStaffUid(e.target.value)}
+            placeholder="Firebase Auth UID"
+            required
+            className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
+          />
+          <input
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder="Volunteer Name"
+            className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]"
+          />
+          <select value={station} onChange={(e) => setStation(e.target.value)} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
+            <option value="*">* (All Stations)</option>
+            {Array.from({ length: 12 }, (_, i) => `F${String(i + 1).padStart(2, '0')}`).map((c) => (
+              <option key={c} value={c}>Station {c}</option>
+            ))}
+          </select>
+          <select value={role} onChange={(e) => setRole(e.target.value as 'volunteer' | 'disabled')} className="px-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA]">
+            <option value="volunteer">volunteer</option>
+            <option value="disabled">disabled</option>
+          </select>
+          <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer">
+            Save Volunteer
+          </button>
+        </form>
+
+        <div className="divide-y divide-[#EFE7D6] text-xs">
+          {staffList.map((s) => (
+            <div key={s.uid} className="py-2 flex flex-wrap justify-between gap-2">
+              <div>
+                <strong>{s.displayName || s.email || s.uid}</strong>{' '}
+                <span className="font-mono text-[11px] text-[#5A6E7E]">({s.uid})</span>
+              </div>
+              <div className="font-mono">
+                {s.role.toUpperCase()} &bull; Station {s.station}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="saas-card p-5 space-y-3">
+        <h3 className="text-sm font-extrabold text-[#17364C]">Live Volunteer Scan History ({scans.length})</h3>
+        <div className="overflow-x-auto max-h-96">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#FFF9EE] font-bold">
+              <tr>
+                <th className="px-3 py-2">Time</th>
+                <th className="px-3 py-2">Volunteer</th>
+                <th className="px-3 py-2">Team / Task</th>
+                <th className="px-3 py-2">Outcome</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EFE7D6]">
+              {scans.map((s) => (
+                <tr key={s.id}>
+                  <td className="px-3 py-2 font-mono">{formatLocalTime(new Date(s.at).toISOString())}</td>
+                  <td className="px-3 py-2">{s.volunteerName || s.uid}</td>
+                  <td className="px-3 py-2">{s.teamName ? `${s.teamName} (${s.task})` : '—'}</td>
+                  <td className="px-3 py-2 font-bold">{s.outcome}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ==================== SETTINGS & EXPORTS ==================== */
+export function PolicyAndAuditPanel({
+  policy,
+  brand,
+  auditLogs,
+  onExportCsv,
+}: {
+  policy: EventPolicyConfig | null;
+  brand: BrandConfig | null;
+  auditLogs: Array<{ id: string; action: string; uid: string; at: number }>;
+  onExportCsv: () => void;
+}) {
+  const { pushToast } = useToast();
+  const [formPolicy, setFormPolicy] = useState<EventPolicyConfig | null>(policy);
+  const [formBrand, setFormBrand] = useState<BrandConfig | null>(brand);
+
+  useEffect(() => { if (policy) setFormPolicy(policy); }, [policy]);
+  useEffect(() => { if (brand) setFormBrand(brand); }, [brand]);
+
+  async function savePolicy(e: React.FormEvent) {
+    e.preventDefault();
+    if (!formPolicy) return;
+    try {
+      await callCommand({ action: 'configure', policy: formPolicy });
+      pushToast('success', 'Competition policy saved.');
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Save failed');
+    }
+  }
+
+  async function saveBrand(e: React.FormEvent) {
+    e.preventDefault();
+    if (!formBrand) return;
+    try {
+      await callCommand({ action: 'updateBrand', brand: formBrand });
+      pushToast('success', 'Event branding saved.');
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Save failed');
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {formPolicy && (
+          <form onSubmit={savePolicy} className="saas-card p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-extrabold text-[#17364C]">Run Policy &amp; Cutoff Rules</h3>
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span>CP1 Eliminations</span>
+                <input type="number" min={0} max={50} value={formPolicy.cp1ElimCount} onChange={(e) => setFormPolicy({ ...formPolicy, cp1ElimCount: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+              <label className="space-y-1">
+                <span>CP2 Eliminations</span>
+                <input type="number" min={0} max={50} value={formPolicy.cp2ElimCount} onChange={(e) => setFormPolicy({ ...formPolicy, cp2ElimCount: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+              <label className="space-y-1">
+                <span>Incomplete Rule</span>
+                <select value={formPolicy.incomplete} onChange={(e) => setFormPolicy({ ...formPolicy, incomplete: e.target.value as 'hold' | 'rank-last' })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]">
+                  <option value="hold">hold (Wait)</option>
+                  <option value="rank-last">rank-last</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span>Tie-Break Rule</span>
+                <select value={formPolicy.tie} onChange={(e) => setFormPolicy({ ...formPolicy, tie: e.target.value as 'hold' | 'team-id' })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]">
+                  <option value="hold">hold</option>
+                  <option value="team-id">team-id</option>
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span>Lease Grace (ms)</span>
+                <input type="number" value={formPolicy.graceMs} onChange={(e) => setFormPolicy({ ...formPolicy, graceMs: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+              <label className="space-y-1">
+                <span>QR TTL (ms)</span>
+                <input type="number" value={formPolicy.qrMs} onChange={(e) => setFormPolicy({ ...formPolicy, qrMs: Number(e.target.value) })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+            </div>
+            <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold inline-flex items-center gap-1.5 cursor-pointer">
+              <Save className="w-3.5 h-3.5" /> Save Policy
+            </button>
+          </form>
+        )}
+
+        {formBrand && (
+          <form onSubmit={saveBrand} className="saas-card p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-extrabold text-[#17364C]">Event Website Details</h3>
+            <div className="space-y-2">
+              <label className="block space-y-1">
+                <span>Venue</span>
+                <input value={formBrand.venue} onChange={(e) => setFormBrand({ ...formBrand, venue: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+              <label className="block space-y-1">
+                <span>Schedule</span>
+                <input value={formBrand.schedule} onChange={(e) => setFormBrand({ ...formBrand, schedule: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+              <label className="block space-y-1">
+                <span>Host</span>
+                <input value={formBrand.host} onChange={(e) => setFormBrand({ ...formBrand, host: e.target.value })} className="w-full px-2.5 py-1.5 rounded border border-[#D7C9AA]" />
+              </label>
+            </div>
+            <button type="submit" className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold inline-flex items-center gap-1.5 cursor-pointer">
+              <Save className="w-3.5 h-3.5" /> Save Branding
+            </button>
+          </form>
+        )}
+      </div>
+
+      <div className="saas-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-extrabold text-[#17364C]">Audit Logs ({auditLogs.length})</h3>
+          <button
+            type="button"
+            onClick={onExportCsv}
+            className="px-3.5 py-1.5 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-[#8F6510] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" /> Export Standings CSV
+          </button>
+        </div>
+        <div className="overflow-x-auto max-h-80">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#FFF9EE] font-bold">
+              <tr>
+                <th className="px-3 py-2">Time</th>
+                <th className="px-3 py-2">Action</th>
+                <th className="px-3 py-2">Actor UID</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EFE7D6]">
+              {auditLogs.slice(0, 60).map((a) => (
+                <tr key={a.id}>
+                  <td className="px-3 py-2 font-mono">{formatLocalTime(new Date(a.at).toISOString())}</td>
+                  <td className="px-3 py-2 font-bold">{a.action}</td>
+                  <td className="px-3 py-2 font-mono text-[11px]">{a.uid}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}

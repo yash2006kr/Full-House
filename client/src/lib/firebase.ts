@@ -1,0 +1,212 @@
+import { initializeApp, type FirebaseApp } from 'firebase/app';
+import {
+  browserSessionPersistence,
+  connectAuthEmulator,
+  getAuth,
+  setPersistence,
+  type Auth,
+} from 'firebase/auth';
+import { connectFirestoreEmulator, getFirestore, type Firestore } from 'firebase/firestore';
+import { connectFunctionsEmulator, getFunctions, httpsCallable, type Functions } from 'firebase/functions';
+import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
+
+const firebaseConfig = {
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY as string | undefined)?.trim() || '',
+  authDomain: (import.meta.env.VITE_FIREBASE_AUTH_DOMAIN as string | undefined)?.trim() || '',
+  projectId: (import.meta.env.VITE_FIREBASE_PROJECT_ID as string | undefined)?.trim() || '',
+  storageBucket: (import.meta.env.VITE_FIREBASE_STORAGE_BUCKET as string | undefined)?.trim() || '',
+  messagingSenderId: (import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID as string | undefined)?.trim() || '',
+  appId: (import.meta.env.VITE_FIREBASE_APP_ID as string | undefined)?.trim() || '',
+};
+
+const FUNCTIONS_REGION = (import.meta.env.VITE_FIREBASE_REGION as string | undefined)?.trim() || 'asia-south1';
+const USE_EMULATOR = (import.meta.env.VITE_USE_FIREBASE_EMULATOR as string | undefined)?.trim() === 'true';
+const APP_CHECK_KEY = (import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY as string | undefined)?.trim() || '';
+
+export function isFirebaseConfigured(): boolean {
+  if (USE_EMULATOR) return Boolean(firebaseConfig.projectId || 'full-house-staging');
+  return Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId);
+}
+
+let appInst: FirebaseApp | null = null;
+let authInst: Auth | null = null;
+let dbInst: Firestore | null = null;
+let fnInst: Functions | null = null;
+let initialized = false;
+
+function ensureInitialized() {
+  if (initialized) return;
+  initialized = true;
+  if (!isFirebaseConfigured()) return;
+
+  const cfg = USE_EMULATOR && !firebaseConfig.apiKey
+    ? {
+        apiKey: 'demo-emulator-api-key',
+        authDomain: `${firebaseConfig.projectId || 'full-house-staging'}.firebaseapp.com`,
+        projectId: firebaseConfig.projectId || 'full-house-staging',
+        storageBucket: `${firebaseConfig.projectId || 'full-house-staging'}.appspot.com`,
+        messagingSenderId: '000000000000',
+        appId: '1:000000000000:web:emulator',
+      }
+    : firebaseConfig;
+
+  appInst = initializeApp(cfg);
+  if (APP_CHECK_KEY && typeof window !== 'undefined' && !USE_EMULATOR) {
+    initializeAppCheck(appInst, {
+      provider: new ReCaptchaV3Provider(APP_CHECK_KEY),
+      isTokenAutoRefreshEnabled: true,
+    });
+  }
+
+  authInst = getAuth(appInst);
+  void setPersistence(authInst, browserSessionPersistence).catch(() => {});
+
+  dbInst = getFirestore(appInst);
+  fnInst = getFunctions(appInst, FUNCTIONS_REGION);
+
+  if (USE_EMULATOR && typeof window !== 'undefined') {
+    const host = window.location.hostname || '127.0.0.1';
+    connectAuthEmulator(authInst, `http://${host}:9099`, { disableWarnings: true });
+    connectFirestoreEmulator(dbInst, host, 8080);
+    connectFunctionsEmulator(fnInst, host, 5001);
+  }
+}
+
+export function getFirebaseAuth(): Auth | null {
+  ensureInitialized();
+  return authInst;
+}
+
+export function getFirestoreDb(): Firestore | null {
+  ensureInitialized();
+  return dbInst;
+}
+
+export function getFirebaseFunctions(): Functions | null {
+  ensureInitialized();
+  return fnInst;
+}
+
+export function newRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export class FunctionCallError extends Error {
+  code: string;
+  constructor(message: string, code = 'FUNCTION_ERROR') {
+    super(message);
+    this.code = code;
+  }
+}
+
+function normalizeCallableError(err: unknown): FunctionCallError {
+  if (err && typeof err === 'object') {
+    const rec = err as { message?: string; code?: string; details?: unknown };
+    const cleanMsg = (rec.message || 'Operation failed').replace(/^FirebaseError:\s*/i, '');
+    return new FunctionCallError(cleanMsg, rec.code || 'FUNCTION_ERROR');
+  }
+  return new FunctionCallError('Unexpected error calling backend');
+}
+
+export async function callCommand<T = Record<string, unknown>>(payload: Record<string, unknown>): Promise<T> {
+  const fns = getFirebaseFunctions();
+  if (!fns) {
+    throw new FunctionCallError('Firebase is not configured. Check client environment variables.', 'NOT_CONFIGURED');
+  }
+  const fn = httpsCallable<Record<string, unknown>, T>(fns, 'eventCommand');
+  try {
+    const res = await fn({
+      requestId: newRequestId(),
+      ...payload,
+    });
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callSetupStaging(): Promise<{ ok: boolean }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<unknown, { ok: boolean }>(fns, 'setupStaging')({});
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callClaimInitialAdmin(): Promise<{ ok: boolean; role: string; uid: string }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<unknown, { ok: boolean; role: string; uid: string }>(fns, 'claimInitialAdmin')({});
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callPublishPoster(params: { image: string; tasks?: string[] }): Promise<{ version: string; width: number; height: number }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<typeof params, { version: string; width: number; height: number }>(fns, 'publishPoster')(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export async function callGenerateDefaultPoster(tasks?: string[]): Promise<{ version: string; width: number; height: number }> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<{ tasks?: string[] }, { version: string; width: number; height: number }>(
+      fns,
+      'generateDefaultPoster'
+    )(tasks ? { tasks } : {});
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}
+
+export interface PosterManifestTile {
+  id: string;
+  row: number;
+  col: number;
+  hash?: string;
+  task?: string | null;
+}
+
+export async function callPosterImage(params: {
+  version: string;
+  tile: string;
+  runId?: string;
+  team?: string;
+}): Promise<{
+  image?: string;
+  tiles?: PosterManifestTile[];
+  width?: number;
+  height?: number;
+  version?: string;
+}> {
+  const fns = getFirebaseFunctions();
+  if (!fns) throw new FunctionCallError('Firebase not configured');
+  try {
+    const res = await httpsCallable<typeof params, {
+      image?: string;
+      tiles?: PosterManifestTile[];
+      width?: number;
+      height?: number;
+      version?: string;
+    }>(fns, 'posterImage')(params);
+    return res.data;
+  } catch (err) {
+    throw normalizeCallableError(err);
+  }
+}

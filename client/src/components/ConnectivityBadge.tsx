@@ -1,4 +1,4 @@
-import type { ConnectionState } from '../lib/useRealtime';
+import type { ConnectionState } from '../types';
 
 export function ConnectivityBadge({ state }: { state: ConnectionState }) {
   const styles =

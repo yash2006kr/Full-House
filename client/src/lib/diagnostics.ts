@@ -3,7 +3,7 @@ export type DiagnosticCategory =
   | 'ROUND1_QUESTION'
   | 'ROUND2_TASK'
   | 'ROUND3_REVEAL'
-  | 'SUPABASE_API'
+  | 'FIREBASE_API'
   | 'REALTIME'
   | 'ADMIN_ACTION'
   | 'VOLUNTEER_ACTION'
