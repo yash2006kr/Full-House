@@ -370,7 +370,11 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
 
   if (action === 'start') {
     need(run.status === 'PREPARED' && poster?.tiles?.length === 16, 'Prepared run with validated poster required');
+    const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
     const nextRun = { ...run, status: 'RUNNING', startedAt: now };
+    for (const t of teams) {
+      if (t) tx.set(base + '/teams/' + t.id, workspace(t, nextRun, bank));
+    }
     tx.update(base, { status: 'RUNNING', startedAt: now });
     syncPublic(nextRun);
     record(action);

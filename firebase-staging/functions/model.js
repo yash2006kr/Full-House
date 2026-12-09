@@ -271,10 +271,11 @@ export function buildAll25Grid(team, run, bank) {
 
 export function workspace(team, run, bank) {
   const set = bank.sets[team.set] || [];
+  const isPrepared = run.status === 'PREPARED';
   const q = set[team.solved.length];
   const round1Dossiers = set.map((item, idx) => {
-    const isSolved = idx < team.solved.length;
-    const isCurrent = idx === team.solved.length;
+    const isSolved = !isPrepared && idx < team.solved.length;
+    const isCurrent = !isPrepared && idx === team.solved.length;
     const unlocked = isSolved || isCurrent;
     return {
       id: item.id,
@@ -294,11 +295,11 @@ export function workspace(team, run, bank) {
     stationOrder: Array.isArray(team.stationOrder) ? team.stationOrder : DEFAULT_STATION_ORDER,
     activeStation: activeStation.stationId,
     question:
-      team.stage === 'UNLOCK' && q
+      !isPrepared && team.stage === 'UNLOCK' && q
         ? { id: q.id, prompt: q.prompt, hint: q.hint || '', order: team.solved.length + 1 }
         : null,
     round1Dossiers,
-    tasks: currentTasks(team, run, bank).map(publicTask),
+    tasks: isPrepared ? [] : currentTasks(team, run, bank).map(publicTask),
     grid: buildAll25Grid(team, run, bank),
   };
 }

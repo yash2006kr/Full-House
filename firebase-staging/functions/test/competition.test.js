@@ -120,8 +120,10 @@ test('reset archives old run, resets all 30 teams, preserves roster, invalidates
     assert.equal(tm.score, 0);
     assert.deepEqual(tm.solved, []);
     assert.deepEqual(tm.completed, []);
-    assert.equal(tm.question.answers, undefined); // Never leak answer key
+    assert.equal(tm.question, null); // Hidden while run is PREPARED
   }
+  await h.call('host', 'start', { runId: r.runId });
+  assert.equal(h.db.get('runs/' + r.runId + '/teams/' + rows[0].id).question.answers, undefined); // Never leak answer key
   assert.equal(h.db.get('private/roster').teams.length, 30);
   await assert.rejects(h.call('team_uid_0', 'heartbeat', { runId: old, team: 't0', sessionNonce: 'session-nonce-deviceA-0' }), /MISMATCH/);
 });

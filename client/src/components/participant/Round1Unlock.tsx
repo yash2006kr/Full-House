@@ -117,6 +117,18 @@ export function Round1Unlock({
     }
   }
 
+  if (event.status === 'PREPARED') {
+    return (
+      <div className="fh-card p-6 sm:p-8 bg-white text-center space-y-2 border-2 border-[#D9AE39]/60">
+        <KeyRound className="w-8 h-8 text-[#D9AE39] mx-auto" />
+        <h3 className="text-base font-extrabold text-[#17364C]">Round 1 Locked Until Event Starts</h3>
+        <p className="text-xs sm:text-sm text-[#4E6272]">
+          Questions remain hidden until the organizer clicks Start Event. Confirm readiness in the waiting lobby above.
+        </p>
+      </div>
+    );
+  }
+
   if (dossiers.length === 0) {
     return (
       <div className="fh-card p-6 sm:p-8 bg-white text-center space-y-2">
