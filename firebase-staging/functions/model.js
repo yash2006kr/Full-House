@@ -34,6 +34,7 @@ export function blankTeam(runId, { id, name, set }) {
     score: 0,
     warnings: 0,
     retries: 0,
+    attempts: 0,
     cp1At: null,
     cp1Elapsed: null,
     cp2At: null,
@@ -241,8 +242,11 @@ export function workspace(team, run, bank) {
   };
 }
 
-export function leaseAvailable(lease, uid, now) {
-  return !lease || lease.uid === uid || lease.until <= now;
+export function leaseAvailable(lease, uid, sessionHash, now) {
+  if (!lease || lease.until <= now) return true;
+  if (lease.uid !== uid) return false;
+  if (!lease.sessionHash) return true;
+  return Boolean(sessionHash && lease.sessionHash === sessionHash);
 }
 
 export function checkBoard(board, ids) {

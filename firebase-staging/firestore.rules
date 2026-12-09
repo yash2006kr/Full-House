@@ -15,6 +15,10 @@ rules_version = '2';
 //   - station: string ('*' for roaming or station code 'F01'..'F12')
 //   - displayName: string, email: string
 //
+// Collection: teamAccounts/{uid}
+//   - Individual Team Email/Password Auth 1-to-1 mapping (self or admin get only)
+//   - teamId: string, teamName: string, email: string, set: string
+//
 // Collection: private/{docId} (roster, config)
 //   - Admin-only operational roster & policy configuration.
 //
@@ -78,6 +82,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Individual team Email/Password account mappings (self or admin read-only)
+    match /teamAccounts/{uid} {
+      allow get: if isAuthenticated() && (request.auth.uid == uid || isAdmin());
+      allow list, write: if false;
+    }
+
     // Canonical poster manifests (admin-only; never expose slot mapping to participants)
     match /posters/{version} {
       allow read: if isAdmin();
@@ -123,7 +133,7 @@ service cloud.firestore {
       }
 
       match /scans/{scanId} {
-        allow read: if isAdmin() || (isVolunteer() && isActiveRun(runId) && resource.data.uid == request.auth.uid);
+        allow read: if isAdmin() || (isVolunteer() && isActiveRun(runId) && resource != null && 'uid' in resource.data && resource.data.uid == request.auth.uid);
         allow write: if false;
       }
 

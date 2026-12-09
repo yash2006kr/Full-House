@@ -1,37 +1,14 @@
-# FULL HOUSE — Checkpoint 1 & Checkpoint 2 Test Report
+# FULL HOUSE — Checkpoint 1 & Checkpoint 2 Verification
 
-## 1. Root Cause of Earlier Checkpoint Failures & Data Contract Fix
-1. **Stale / Partial Payload Crash (`undefined is not an object (evaluating 'a.event.branding')`):**
-   Caused previously when partial Edge/realtime payloads arrived or optional `branding` keys were absent before initialization completed. Replaced in Firebase rebuild by a strict `event/current` public summary synced on every state transition and validated through `normalizePublicEvent()` + `normalizeBrand()` ([normalize.ts](file:///c:/AWS_stuff/Full_House/client/src/lib/normalize.ts)).
-2. **Real-Time Propagation & Live Policy Changes:**
-   - Every checkpoint confirmation (`confirm`) updates all team documents (`runs/{runId}/teams/{teamId}`), standings projections (`runs/{runId}/standings/{teamId}`), and `event/current` atomically inside one Firestore transaction.
-   - `ParticipantPortal`, `AdminPortal`, and `PublicLeaderboard` subscribe via Firestore `onSnapshot` so qualified/eliminated screens and standings transition live without browser reload.
-   - During E2E testing, we also identified and fixed an edge case in [commands.js](file:///c:/AWS_stuff/Full_House/firebase-staging/functions/commands.js#L185-L190) where saving run policy (`incomplete: 'rank-last'`, `tie: 'team-id'`) via `configure` updated `private/config` but not the active run document; `configure` now propagates live policy updates to active `PREPARED`/`RUNNING`/`PAUSED` runs immediately.
+## Checkpoint Logic & Timing (`model.js` & `commands.js`)
+- **Checkpoint 1 (`T01`–`T10` Sequential):**
+  - `finishTask()` records authoritative server `cp1At = now` and `cp1Elapsed = elapsed(run, now)` at 10 completed tasks and transitions the team to `CP1_WAIT`.
+  - Admin calls `preview` (computes ranking, pending count, cutoff tie detection, and revision hash) before `confirm`, which atomically marks qualified teams `OPEN` (unlocking `T11`–`T13` + `F01`–`F12`) and bottom teams `ELIMINATED`.
+- **Checkpoint 2 (Independent Per-Team Timers):**
+  - Completing the 25th task is blocked until Admin triggers `startCP2` (`run.cp2Started !== null`).
+  - Once started, each team's Checkpoint 2 timer runs independently; completing task #25 freezes **only that team's** `cp2At = now` and `cp2Elapsed = elapsed(run, now) - run.cp2Started` (`CHECKPOINT_2_COMPLETE`), leaving other teams' timers running.
+  - Admin `confirm` for Checkpoint 2 transitions qualified teams to `REVEAL` with 16 shuffled canonical poster fragments in a single 4×4 matrix.
 
----
-
-## 2. Checkpoint 1 Behavior Verified
-- Completing `T10` records `cp1At` + `cp1Elapsed` (server time minus paused duration) and places the team into `CP1_WAIT` (`checkpoint1-wait-banner`) while leaving the remaining 15 tasks locked.
-- Admin **Checkpoints (1 & 2)** tab supports **Preview CP1 Ranking**, enforces cutoff guards (`blocked: true` when `incomplete === 'hold'` and unfinished teams exist, or on cutoff ties), and applies elimination atomically on **Confirm & Finalize CP1**.
-- Qualified teams transition immediately to `OPEN` (`checkpoint1-qualified-banner`, unlocking `T11`–`T13` and `F01`–`F12`); bottom `cp1ElimCount` teams (default `5`) transition to `ELIMINATED` (`participant-eliminated-screen`) while preserving completed tasks, scores, warnings, and collected fragments.
-
----
-
-## 3. Checkpoint 2 & Independent Per-Team Stop Timers Verified
-- Checkpoint 2 never starts automatically — the admin must explicitly click **Start Checkpoint 2** (`action: 'startCP2'`, stamped with server `cp2Started` relative offset).
-- Attempting a team's 25th task before `cp2Started` is rejected (`Host must start Checkpoint 2 before final completion`).
-- Once Checkpoint 2 starts, completing task 25/25 for Team A:
-  - Unlocks the 16th sealed poster tile.
-  - Freezes **only** Team A's `cp2Elapsed` (`stage: 'CHECKPOINT_2_COMPLETE'`, `checkpoint2-complete-banner`).
-  - Leaves other active teams in `stage: 'OPEN'` with running timers (`cp2Elapsed: null`).
-- Admin **Preview CP2 Ranking** sorts fastest-first, allows previewing cutoff (`cp2ElimCount`, default `5`), and **Confirm & Finalize CP2** opens Round 3 (`stage: 'REVEAL'`) only for qualified teams.
-
----
-
-## 4. Automated & Emulator Test Results
-
-| Test Suite / Check | Scope | Outcome |
-| :--- | :--- | :--- |
-| `firebase-staging/functions/test/competition.test.js` | Unit tests for CP1 cutoff, `incomplete`/`tie` `hold` blocking, explicit `startCP2`, independent per-team freeze vs running teams, CP2 cutoff | **PASS (5/5 tests, 0 failures)** |
-| `e2e_firebase_suite.mjs` (Firebase Emulators + Chromium) | 30 seeded teams: `blocked=true` guard verified under `hold`, policy updated via Admin UI to `rank-last`/`team-id`, CP1 confirmed -> verified live auto-unlock on Team 01 (`F01` AVAILABLE without reload), live auto-elimination on Team 12 (`participant-eliminated-screen` without reload), and Leaderboard update; started CP2 -> Team 01 froze `cp2Elapsed` at `CHECKPOINT_2_COMPLETE` while Team 02 stayed `OPEN`; confirmed CP2 -> entered Round 3 | **PASS** |
-| Real-device live network rehearsal | Physical mobile phones on deployed Lovable + live Firebase | **PENDING MANUAL REHEARSAL** |
+## Verification Results
+- `competition.test.js` (test #4): Full 30-team simulation verified sequential `T01..T10` lock, Checkpoint 1 elimination (`5` eliminated, `25` qualified), `startCP2`, `team-0` `cp2Elapsed` remaining frozen while `tick(50)` advanced other teams, and tie/incomplete blocking in test #5.
+- `blaze-e2e.mjs` (Phase 1): Verified Admin `configure`, `preview`, `confirm` for both CP1 and CP2 via Gen 2 Cloud Functions in Firebase Emulator (`demo-fullhouse`).

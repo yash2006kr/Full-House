@@ -3,7 +3,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { getStorage } from 'firebase-admin/storage';
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
 import { defineSecret } from 'firebase-functions/params';
-import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { command } from './commands.js';
 import { createDefaultPosterBuffer, slicePoster } from './poster.js';
@@ -11,13 +11,12 @@ import { brand } from './model.js';
 
 initializeApp();
 const db = getFirestore();
-const code = defineSecret('TEAM_ACCESS_CODE');
+const hmacSecret = defineSecret('SERVER_HMAC_SECRET');
 const opts = {
   region: 'asia-south1',
   maxInstances: 10,
   enforceAppCheck: process.env.ENFORCE_APP_CHECK === 'true',
 };
-const hash = (s) => createHash('sha256').update(s).digest();
 
 function identity(req) {
   if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in required');
@@ -108,13 +107,15 @@ export const setupStaging = onCall(opts, async (req) => {
   return { ok: true };
 });
 
-export const eventCommand = onCall({ ...opts, secrets: [code] }, async (req) => {
+export const eventCommand = onCall({ ...opts, secrets: [hmacSecret] }, async (req) => {
   const uid = identity(req);
   const input = req.data;
   if (!input || typeof input.action !== 'string') {
     throw new HttpsError('invalid-argument', 'Missing action');
   }
-  const secret = (process.env.FUNCTIONS_EMULATOR === 'true' && process.env.TEAM_ACCESS_CODE) || code.value();
+  const pepper =
+    (process.env.FUNCTIONS_EMULATOR === 'true' && (process.env.SERVER_HMAC_SECRET || 'fullhouse-emulator-hmac-secret')) ||
+    hmacSecret.value();
   const bank = ['prepare', 'roster'].includes(input.action) ? await loadBank() : null;
   try {
     return await db.runTransaction(async (tx) => {
@@ -135,7 +136,7 @@ export const eventCommand = onCall({ ...opts, secrets: [code] }, async (req) => 
         input,
         bank,
         Date.now(),
-        (v) => /^\d{4}$/.test(secret) && typeof v === 'string' && timingSafeEqual(hash(v), hash(secret))
+        (v) => createHmac('sha256', pepper).update(String(v)).digest('hex')
       );
       writes.forEach((write) => write());
       return result;
@@ -200,7 +201,7 @@ export const generateDefaultPoster = onCall({ ...opts, memory: '1GiB' }, async (
 
 export const posterImage = onCall(opts, async (req) => {
   const uid = identity(req);
-  const { version, tile, runId, team } = req.data || {};
+  const { version, tile, runId, team, sessionNonce } = req.data || {};
   const valid = (s) => typeof s === 'string' && /^[\w-]{1,100}$/.test(s);
   if (!valid(version) || !valid(tile)) throw new HttpsError('invalid-argument', 'Invalid image');
   const isAdmin = (await db.doc('staff/' + uid).get()).data()?.role === 'admin';
@@ -210,12 +211,18 @@ export const posterImage = onCall(opts, async (req) => {
     const [ptr, run, lease, t] = await db.getAll(
       ...['event/current', base, base + '/leases/' + team, base + '/teams/' + team].map((p) => db.doc(p))
     );
+    const leaseData = lease.data();
+    const sessionMatches =
+      !leaseData?.sessionHash ||
+      (typeof sessionNonce === 'string' &&
+        createHash('sha256').update(sessionNonce).digest('hex') === leaseData.sessionHash);
     if (
       ptr.data()?.runId !== runId ||
       run.data()?.posterVersion !== version ||
-      lease.data()?.uid !== uid ||
-      !(lease.data()?.until > Date.now()) ||
-      !t.data()?.fragments?.includes(tile)
+      leaseData?.uid !== uid ||
+      !(leaseData?.until > Date.now()) ||
+      !sessionMatches ||
+      !(t.data()?.fragments?.includes(tile) || ['REVEAL', 'FINISHED'].includes(t.data()?.stage))
     ) {
       throw new HttpsError('permission-denied', 'Fragment unavailable');
     }

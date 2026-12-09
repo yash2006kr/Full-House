@@ -94,6 +94,41 @@ export function newRequestId(): string {
   return `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
+const SESSION_NONCE_KEY = 'fh_blaze_session_nonce';
+
+export function getTeamSessionNonce(): string | null {
+  try {
+    const val = sessionStorage.getItem(SESSION_NONCE_KEY);
+    return val && val.length >= 16 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createTeamSessionNonce(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const nonce = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  try {
+    sessionStorage.setItem(SESSION_NONCE_KEY, nonce);
+  } catch {
+    // ignore storage errors
+  }
+  return nonce;
+}
+
+export function clearTeamSessionNonce(): void {
+  try {
+    sessionStorage.removeItem(SESSION_NONCE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export class FunctionCallError extends Error {
   code: string;
   constructor(message: string, code = 'FUNCTION_ERROR') {
@@ -117,9 +152,11 @@ export async function callCommand<T = Record<string, unknown>>(payload: Record<s
     throw new FunctionCallError('Firebase is not configured. Check client environment variables.', 'NOT_CONFIGURED');
   }
   const fn = httpsCallable<Record<string, unknown>, T>(fns, 'eventCommand');
+  const sessionNonce = typeof payload.sessionNonce === 'string' ? payload.sessionNonce : getTeamSessionNonce();
   try {
     const res = await fn({
       requestId: newRequestId(),
+      ...(sessionNonce ? { sessionNonce } : {}),
       ...payload,
     });
     return res.data;
@@ -197,14 +234,15 @@ export async function callPosterImage(params: {
 }> {
   const fns = getFirebaseFunctions();
   if (!fns) throw new FunctionCallError('Firebase not configured');
+  const sessionNonce = getTeamSessionNonce();
   try {
-    const res = await httpsCallable<typeof params, {
+    const res = await httpsCallable<typeof params & { sessionNonce?: string }, {
       image?: string;
       tiles?: PosterManifestTile[];
       width?: number;
       height?: number;
       version?: string;
-    }>(fns, 'posterImage')(params);
+    }>(fns, 'posterImage')(sessionNonce ? { ...params, sessionNonce } : params);
     return res.data;
   } catch (err) {
     throw normalizeCallableError(err);

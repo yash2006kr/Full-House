@@ -20,6 +20,21 @@ function strOr(v: unknown, fallback: string): string {
   return typeof v === 'string' && v.trim().length > 0 ? v.trim() : fallback;
 }
 
+export function toMillis(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (v && typeof v === 'object') {
+    const rec = v as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+    if (typeof rec.toMillis === 'function') {
+      const n = rec.toMillis();
+      return Number.isFinite(n) ? n : null;
+    }
+    if (typeof rec.seconds === 'number') {
+      return rec.seconds * 1000 + Math.floor((rec.nanoseconds || 0) / 1e6);
+    }
+  }
+  return null;
+}
+
 export function normalizeBrand(raw: unknown): BrandConfig {
   const r = asObj(raw) || {};
   return {

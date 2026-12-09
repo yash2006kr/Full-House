@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { onAuthStateChanged, signInAnonymously, signOut } from 'firebase/auth';
+import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import {
   AlertTriangle,
@@ -22,9 +22,12 @@ import {
 import type { TeamWorkspace } from '../types';
 import {
   callCommand,
+  clearTeamSessionNonce,
+  createTeamSessionNonce,
   FunctionCallError,
   getFirebaseAuth,
   getFirestoreDb,
+  getTeamSessionNonce,
 } from '../lib/firebase';
 import {
   computeRunElapsedMs,
@@ -96,7 +99,7 @@ export function ParticipantPortal() {
 
   const [showLoginModal, setShowLoginModal] = useState(false);
   const [leaderEmail, setLeaderEmail] = useState('');
-  const [accessCode, setAccessCode] = useState('');
+  const [teamPassword, setTeamPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -197,16 +200,26 @@ export function ParticipantPortal() {
     return () => unsub();
   }, [session, authUid, publicEvent?.runId, pushToast]);
 
-  // Heartbeat every 30s to renew exclusive session lease while active tab stays open
+  // Renew lease immediately on refresh/reconnect + every 30s while active tab stays open
   useEffect(() => {
     if (!session || !authUid || !publicEvent || publicEvent.runId !== session.runId) return;
-    const id = window.setInterval(() => {
+    const ping = () => {
       callCommand({
         action: 'heartbeat',
         runId: session.runId,
         team: session.teamId,
-      }).catch(() => {});
-    }, 30_000);
+      }).catch((err) => {
+        if (err instanceof FunctionCallError && /expired|revoked|another tab/i.test(err.message)) {
+          writeStoredSession(null);
+          clearTeamSessionNonce();
+          setSession(null);
+          setTeam(null);
+          setWorkspaceError(err.message);
+        }
+      });
+    };
+    ping();
+    const id = window.setInterval(ping, 30_000);
     return () => clearInterval(id);
   }, [session, authUid, publicEvent?.runId]);
 
@@ -256,9 +269,8 @@ export function ParticipantPortal() {
     e.preventDefault();
     setLoginError(null);
     const cleanedEmail = leaderEmail.trim().toLowerCase();
-    const cleanedCode = accessCode.trim();
-    if (!cleanedEmail || !/^\d{4}$/.test(cleanedCode)) {
-      setLoginError('Enter your registered Team Leader Email and the 4-digit Common Event Access Code.');
+    if (!cleanedEmail || teamPassword.length < 6) {
+      setLoginError('Enter your registered Team Email and Team Password.');
       return;
     }
     const auth = getFirebaseAuth();
@@ -280,9 +292,8 @@ export function ParticipantPortal() {
         setLoginError('No active competition run is prepared yet. Wait for the organizer to prepare the event.');
         return;
       }
-      if (!auth.currentUser || !auth.currentUser.isAnonymous) {
-        await signInAnonymously(auth);
-      }
+      await signInWithEmailAndPassword(auth, cleanedEmail, teamPassword);
+      const sessionNonce = getTeamSessionNonce() || createTeamSessionNonce();
       const res = await callCommand<{
         team?: string;
         teamName?: string;
@@ -291,11 +302,12 @@ export function ParticipantPortal() {
       }>({
         action: 'login',
         runId: targetRunId,
-        email: cleanedEmail,
-        code: cleanedCode,
+        sessionNonce,
       });
 
       if (res.error || !res.team || !res.runId) {
+        clearTeamSessionNonce();
+        await signOut(auth).catch(() => {});
         setLoginError(res.error || 'Unable to sign in');
         return;
       }
@@ -304,9 +316,11 @@ export function ParticipantPortal() {
       writeStoredSession(nextSess);
       setSession(nextSess);
       setShowLoginModal(false);
-      setAccessCode('');
+      setTeamPassword('');
       pushToast('success', `Welcome, ${res.teamName || 'Team'}!`);
     } catch (err) {
+      clearTeamSessionNonce();
+      await signOut(auth).catch(() => {});
       setLoginError(err instanceof FunctionCallError ? err.message : 'Unable to sign in');
     } finally {
       setLoginBusy(false);
@@ -315,12 +329,13 @@ export function ParticipantPortal() {
 
   async function handleLogout() {
     const active = session;
+    const nonce = getTeamSessionNonce();
     writeStoredSession(null);
     setSession(null);
     setTeam(null);
     prevStageRef.current = null;
     setLeaderEmail('');
-    setAccessCode('');
+    setTeamPassword('');
     setWorkspaceError(null);
     try {
       if (active) {
@@ -328,11 +343,13 @@ export function ParticipantPortal() {
           action: 'release',
           runId: active.runId,
           team: active.teamId,
+          ...(nonce ? { sessionNonce: nonce } : {}),
         });
       }
     } catch {
       // ignore offline release failure
     }
+    clearTeamSessionNonce();
     const auth = getFirebaseAuth();
     if (auth) {
       await signOut(auth).catch(() => {});
@@ -618,7 +635,7 @@ export function ParticipantPortal() {
               <form onSubmit={handleTeamLogin} className="space-y-4">
                 <div className="space-y-1.5">
                   <label htmlFor="fh-leader-email" className="block text-xs font-bold text-[#17364C]">
-                    Team Leader Email
+                    Team Account Email
                   </label>
                   <input
                     id="fh-leader-email"
@@ -627,30 +644,28 @@ export function ParticipantPortal() {
                     autoComplete="email"
                     value={leaderEmail}
                     onChange={(e) => setLeaderEmail(e.target.value)}
-                    placeholder="leader@dbit.edu"
+                    placeholder="team01@dbit.fullhouse"
                     className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                   />
                 </div>
 
                 <div className="space-y-1.5">
-                  <label htmlFor="fh-team-pin" className="block text-xs font-bold text-[#17364C]">
-                    4-Digit Common Event Access Code
+                  <label htmlFor="fh-team-password" className="block text-xs font-bold text-[#17364C]">
+                    Team Password
                   </label>
                   <input
-                    id="fh-team-pin"
+                    id="fh-team-password"
                     type="password"
-                    inputMode="numeric"
-                    maxLength={4}
-                    pattern="\d{4}"
-                    autoComplete="off"
+                    autoComplete="current-password"
+                    minLength={6}
                     required
-                    value={accessCode}
-                    onChange={(e) => setAccessCode(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder="4 digits"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-base font-extrabold tracking-[0.28em] text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                    value={teamPassword}
+                    onChange={(e) => setTeamPassword(e.target.value)}
+                    placeholder="Enter unique team password"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                   />
                   <p className="text-[11px] text-[#5A6E7E]">
-                    Only one active device session per team is allowed at a time.
+                    Each team has an individual Firebase login. Only one active device session per team is allowed at a time.
                   </p>
                 </div>
 

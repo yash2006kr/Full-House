@@ -14,6 +14,9 @@ const rows = Array.from({ length: 30 }, (_, i) => ({
   name: 'Team ' + i,
   set: String((i % 3) + 1),
 }));
+const teamAccts = Object.fromEntries(
+  rows.map((r, i) => ['team_uid_' + i, { teamId: r.id, teamName: r.name, email: r.email, set: r.set }])
+);
 const policy = {
   graceMs: 3600000,
   qrMs: 60000,
@@ -23,19 +26,21 @@ const policy = {
   cp2ElimCount: 5,
   tabSwitchPenaltyPoints: 2,
   maxTabWarnings: 3,
+  maxAttempts: 150,
   tie: 'hold',
   incomplete: 'hold',
 };
 
-function harness(posterTiles) {
+function harness(posterTiles, policyOverride = policy) {
   const poster = { version: 'v1', tiles: posterTiles };
   const db = new Map(
     Object.entries({
       'staff/host': { role: 'admin', displayName: 'Host Admin', station: '*' },
       'staff/helper': { role: 'volunteer', displayName: 'Roaming Vol', station: '*' },
       'staff/volF01': { role: 'volunteer', displayName: 'F01 Vol', station: 'F01' },
+      ...Object.fromEntries(Object.entries(teamAccts).map(([k, v]) => ['teamAccounts/' + k, v])),
       'private/roster': { teams: rows },
-      'private/config': { policy, posterVersion: 'v1' },
+      'private/config': { policy: policyOverride, posterVersion: 'v1' },
       'posters/v1': poster,
     })
   );
@@ -55,11 +60,11 @@ function harness(posterTiles) {
       };
       const value = await command(
         tx,
-        { uid, ip: uid, anonymous: !['helper', 'volF01', 'host'].includes(uid) },
+        { uid, ip: uid, anonymous: false },
         payload,
         bank,
         ++now,
-        (v) => v === 'test-code'
+        (s) => 'h_' + s
       );
       db.clear();
       next.forEach((v, k) => db.set(k, v));
@@ -74,11 +79,11 @@ function harness(posterTiles) {
     runId = (await call('host', 'prepare', { confirm: true })).runId;
     return runId;
   }
-  function login(i, uid = 'device' + i) {
-    return call(uid, 'login', { email: rows[i].email, code: 'test-code' });
+  function login(i, sessionNonce = 'session-nonce-deviceA-' + i) {
+    return call('team_uid_' + i, 'login', { sessionNonce });
   }
-  function player(i, action, data = {}) {
-    return call('device' + i, action, { team: 't' + i, ...data });
+  function player(i, action, data = {}, sessionNonce = 'session-nonce-deviceA-' + i) {
+    return call('team_uid_' + i, action, { team: 't' + i, sessionNonce, ...data });
   }
   const team = (i) => db.get('runs/' + runId + '/teams/t' + i);
   return { db, call, prepare, login, player, team, tick: (ms) => { now += ms; }, run: () => runId };
@@ -118,29 +123,40 @@ test('reset archives old run, resets all 30 teams, preserves roster, invalidates
     assert.equal(tm.question.answers, undefined); // Never leak answer key
   }
   assert.equal(h.db.get('private/roster').teams.length, 30);
-  await assert.rejects(h.call('device0', 'heartbeat', { runId: old, team: 't0' }), /MISMATCH/);
+  await assert.rejects(h.call('team_uid_0', 'heartbeat', { runId: old, team: 't0', sessionNonce: 'session-nonce-deviceA-0' }), /MISMATCH/);
 });
 
-test('single active login per team, concurrent login race, refresh, release, expiry and admin revocation', async () => {
+test('single active login per team, concurrent login race, refresh, release, expiry, admin revocation and maxAttempts limit', async () => {
   const posterTiles = Array.from({ length: 16 }, (_, i) => ({ id: 'p' + i, task: i < 15 ? bank.tasks[i].id : null }));
-  const h = harness(posterTiles);
+  const h = harness(posterTiles, { ...policy, maxAttempts: 4 });
   await h.prepare();
-  const [a, b] = await Promise.all([h.login(0), h.login(0, 'phone2')]);
+  const nonce1 = 'device-A-nonce-0123456789';
+  const nonce2 = 'device-B-nonce-0123456789';
+  const [a, b] = await Promise.all([h.login(0, nonce1), h.login(0, nonce2)]);
   assert.ok(a.team);
   assert.match(b.error, /another device/);
-  // Same device refresh allowed
-  assert.ok((await h.login(0)).team);
-  await h.player(0, 'heartbeat');
+  // Same device refresh allowed with matching sessionNonce
+  assert.ok((await h.login(0, nonce1)).team);
+  await h.player(0, 'heartbeat', {}, nonce1);
   // Explicit release permits second device
-  await h.player(0, 'release');
-  assert.ok((await h.login(0, 'phone2')).team);
+  await h.player(0, 'release', {}, nonce1);
+  assert.ok((await h.login(0, nonce2)).team);
+  // Device A using old nonce cannot mutate lease held by Device B
+  await assert.rejects(h.player(0, 'heartbeat', {}, nonce1), /another tab|expired/);
   // Admin revoke frees session
   await h.call('host', 'revoke', { team: 't0' });
-  assert.ok((await h.login(0)).team);
+  assert.ok((await h.login(0, nonce1)).team);
+  // Enforce maxAttempts
+  await h.call('host', 'start');
+  for (let k = 0; k < 4; k++) {
+    const r = await h.player(0, 'answer', { task: 'Q1', answer: 'wrong' }, nonce1);
+    assert.equal(r.correct, false);
+  }
+  await assert.rejects(h.player(0, 'answer', { task: 'Q1', answer: 'wrong' }, nonce1), /Maximum submission attempts/);
   // Stale grace expiry frees session
   h.tick(policy.graceMs + 1);
-  await assert.rejects(h.player(0, 'heartbeat'), /expired/);
-  assert.ok((await h.login(0, 'phone2')).team);
+  await assert.rejects(h.player(0, 'heartbeat', {}, nonce1), /expired/);
+  assert.ok((await h.login(0, nonce2)).team);
 });
 
 test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independent timers, compact QR outcomes, 16th fragment & atomic 1st/2nd', async () => {

@@ -1,11 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Jimp } from 'jimp';
 
+const MAX_POSTER_EDGE = 800;
+
 export async function slicePoster(bytes) {
-  const image = await Jimp.read(bytes);
-  const { width, height } = image.bitmap;
-  if (width < 4 || height < 4 || width * height > 20000000) {
+  const raw = await Jimp.read(bytes);
+  let image = raw;
+  const maxDim = Math.max(raw.bitmap.width, raw.bitmap.height);
+  if (maxDim < 4 || raw.bitmap.width * raw.bitmap.height > 20000000) {
     throw new Error('Unsupported poster dimensions');
+  }
+  if (maxDim > MAX_POSTER_EDGE) {
+    image = raw.bitmap.width >= raw.bitmap.height
+      ? raw.clone().resize({ w: MAX_POSTER_EDGE })
+      : raw.clone().resize({ h: MAX_POSTER_EDGE });
+  }
+  const { width, height } = image.bitmap;
+  if (width < 16 || height < 16) {
+    throw new Error('Poster dimensions too small');
   }
   const tiles = [];
   const hashes = new Set();

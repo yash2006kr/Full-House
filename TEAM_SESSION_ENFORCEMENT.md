@@ -1,32 +1,13 @@
-# FULL HOUSE — Single Active Login Per Team Enforcement
+# FULL HOUSE — Individual Team Accounts & Single Active Session Enforcement
 
-## 1. Architecture Summary
-Participant sessions enforce **strictly one active login per team per competition run** across devices using Firebase Anonymous Auth, `browserSessionPersistence`, and Firestore transaction leases (`runs/{runId}/leases/{teamId}`).
+## Option 1B Authentication & Session Lease
+- **30 Individual Team Accounts:** Provisioned via [setup-accounts.mjs](file:///c:/AWS_stuff/Full_House/firebase-staging/functions/scripts/setup-accounts.mjs) (`team01@dbit.fullhouse`..`team30@dbit.fullhouse` or custom `roster.json`), mapped 1-to-1 in Firestore `teamAccounts/{uid}` (`allow get: if uid == request.auth.uid || isAdmin(); allow list, write: if false`). Shared 4-digit PIN (`TEAM_ACCESS_CODE`) and anonymous participant login are permanently removed.
+- **Per-Tab Proof-of-Possession (`sessionNonce`):**
+  - On login (`ParticipantPortal.tsx`), the browser signs in with `signInWithEmailAndPassword`, generates a 128-bit `sessionNonce` in `sessionStorage`, and calls `eventCommand({ action: 'login', runId, sessionNonce })`.
+  - `commands.js` computes `sessionHash = sha256(sessionNonce)` and checks `leaseAvailable(lease, uid, sessionHash, now)` atomically inside `db.runTransaction`:
+    - **Second Device Rejected:** Even with the same team Email/Password (`uid`), a different `sessionNonce` fails `leaseAvailable` -> returns `'Team is already signed in on another device'` and records `login-rejected` in `runs/{runId}/audit`.
+    - **Refresh Restored:** Reloading the authorized browser tab retains Firebase Auth (`browserSessionPersistence`) and `sessionNonce` in `sessionStorage`, renewing the lease cleanly.
+    - **Logout & Admin Revoke:** Explicit sign-out runs `action: 'release'` (verifying `sessionHash`); Admin Monitor runs `action: 'revoke'` to clear stuck leases.
 
----
-
-## 2. How Single-Session Locking Works
-
-1. **Tab-Scoped Firebase Persistence ([firebase.ts](file:///c:/AWS_stuff/Full_House/client/src/lib/firebase.ts#L62)):**
-   `setPersistence(auth, browserSessionPersistence)` ensures each browser tab maintains its own Firebase Anonymous UID rather than silently sharing session tokens across tabs/devices.
-2. **Atomic Server Login Transaction ([commands.js](file:///c:/AWS_stuff/Full_House/firebase-staging/functions/commands.js#L247-L275)):**
-   - Participant enters Team Leader Email and 4-digit shared Common Event Access Code (`TEAM_ACCESS_CODE`).
-   - Backend validates email against `private/roster` and compares PIN using SHA-256 + `crypto.timingSafeEqual` (`verifyCode`).
-   - Backend reads `runs/{runId}/leases/{teamId}` and checks `leaseAvailable(lease, uid, now)`.
-   - If another active UID holds an unexpired lease (`until > now`), the server **rejects** the login with `{ error: 'Team is already signed in on another device' }` and logs `login-rejected` in `runs/{runId}/audit`.
-   - Rate-limiting (`runs/{runId}/loginLimits/{ipHash}`) guards against repeated brute-force guesses (`20` failed attempts per 60s window).
-3. **Refresh Restoration & Temporary Network Resilience:**
-   - `ParticipantPortal.tsx` keeps `{ runId, teamId }` in `sessionStorage` alongside Firebase `browserSessionPersistence` UID.
-   - Normal page refresh restores the exact same `uid` and reattaches `onSnapshot` cleanly because `lease.uid === uid`.
-   - Periodic `heartbeat` extends `until = now + graceMs` (default `300000 ms` / 5 minutes) to tolerate transient Wi-Fi drops without opening a window for another phone to hijack an active team.
-4. **Clean Release & Admin Recovery:**
-   - Explicit sign-out triggers `action: 'release'` to free the lease immediately.
-   - Organizers can inspect active leases in **Live Team Monitor** (`AdminPortal.tsx`) and click **Revoke Session** (`action: 'revoke'`) if a device dies mid-event, cleanly audited in `adminAudit`.
-
----
-
-## 3. Verification Results
-- **Unit Test (`competition.test.js`):** Passed `single active login per team, concurrent login race, refresh, release, expiry and admin revocation`.
-- **Chromium E2E (`e2e_firebase_suite.mjs`):**
-  - Team `team01@dbit.test` signed in on Browser Context 1 -> second Browser Context attempting simultaneous login was rejected with `already signed in on another device`.
-  - Reloading Browser Context 1 restored Team 01 cleanly into its live Round 1 workspace.
+## Verification Results
+- Verified in `competition.test.js` (concurrent `Promise.all` race test, refresh, release, revoke, grace expiry) and in Headless Chromium (`blaze-e2e.mjs`: `Team 02` reload restored Q1; 2nd Chromium context rejected with `"Team is already signed in on another device"`).

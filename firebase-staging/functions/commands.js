@@ -56,9 +56,10 @@ function buildPublicEventSummary(run) {
 }
 
 // Transaction adapter queues writes until all Firestore reads have completed.
-export async function command(tx, actor, input, bank, now, verifyCode) {
+export async function command(tx, actor, input, bank, now, hmacDigest) {
   const { uid, ip } = actor;
   const { action, runId, requestId } = input;
+  const hmac = (v) => (typeof hmacDigest === 'function' ? hmacDigest(v) : digest(v));
   need(uid && safeId(requestId), 'Authentication and request ID required');
 
   const current = await tx.get('event/current');
@@ -250,32 +251,40 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
   };
   const syncPublic = (nextRun) => tx.set('event/current', buildPublicEventSummary(nextRun));
 
+  const requestNonce = typeof input.sessionNonce === 'string' ? input.sessionNonce : '';
+  const requestSessionHash = requestNonce.length >= 16 && requestNonce.length <= 256 ? digest(requestNonce) : null;
+
   if (action === 'login') {
-    need(!staff && actor.anonymous, 'Use a participant session');
-    const email = String(input.email || '').trim().toLowerCase();
-    const limitKey = base + '/loginLimits/' + digest(ip || uid);
+    need(!staff && !actor.anonymous, 'Sign in with your team email and password');
+    need(requestSessionHash, 'Valid browser session identifier required');
+    const limitKey = base + '/loginLimits/' + hmac(ip || uid);
     const limit = await tx.get(limitKey);
     if (limit && limit.until > now && limit.count >= 20) {
       return { error: 'Too many attempts. Try again in one minute.' };
     }
-    const row = members.find((t) => t.email === email);
-    if (!row || !verifyCode(input.code)) {
+    const acct = await tx.get('teamAccounts/' + uid);
+    const row = acct?.teamId ? members.find((t) => t.id === acct.teamId) : null;
+    if (!row) {
       tx.set(limitKey, {
         until: limit?.until > now ? limit.until : now + 60000,
         count: limit?.until > now ? limit.count + 1 : 1,
       });
-      record('login-rejected');
-      return { error: 'Invalid team credentials' };
+      record('login-rejected', { reason: 'UNREGISTERED_TEAM_ACCOUNT' });
+      return { error: 'This account is not mapped to an active competition team' };
     }
     const path = base + '/leases/' + row.id;
     const lease = await tx.get(path);
-    if (!leaseAvailable(lease, uid, now)) {
+    if (!leaseAvailable(lease, uid, requestSessionHash, now)) {
       record('login-rejected', { team: row.id });
       return { error: 'Team is already signed in on another device' };
     }
-    const binding = await tx.get(base + '/identities/' + uid);
-    need(!binding || binding.team === row.id, 'Sign out before switching teams');
-    tx.set(path, { uid, until: now + run.policy.graceMs, lastSeen: now, teamName: row.name });
+    tx.set(path, {
+      uid,
+      sessionHash: requestSessionHash,
+      until: now + run.policy.graceMs,
+      lastSeen: now,
+      teamName: row.name,
+    });
     tx.set(base + '/identities/' + uid, { team: row.id });
     record('login', { team: row.id });
     return { team: row.id, teamName: row.name, runId };
@@ -286,7 +295,12 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
   if (isTeam) {
     need(safeId(input.team), 'Team required');
     const lease = await tx.get(base + '/leases/' + input.team);
-    need(lease?.uid === uid && lease.until > now, 'Team session expired or revoked');
+    need(
+      lease?.uid === uid &&
+        lease.until > now &&
+        (!lease.sessionHash || (requestSessionHash && lease.sessionHash === requestSessionHash)),
+      'Team session expired, revoked, or open in another tab'
+    );
     team = await tx.get(base + '/teams/' + input.team);
     need(team, 'Team workspace missing');
   }
@@ -314,6 +328,12 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
     need(safeId(id), 'Invalid team');
     const lease = await tx.get(base + '/leases/' + id);
     if (lease) {
+      if (action === 'release') {
+        need(
+          lease.uid === uid && (!lease.sessionHash || lease.sessionHash === requestSessionHash),
+          'Active device session mismatch'
+        );
+      }
       tx.del(base + '/leases/' + id);
       tx.del(base + '/identities/' + lease.uid);
     }
@@ -458,6 +478,9 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
   if (action === 'answer' || action === 'unlock') {
     need(team.stage !== 'ELIMINATED' && team.stage !== 'FINISHED', 'Team cannot submit in current stage');
     need(typeof input.answer === 'string' && input.answer.length <= 2000, 'Invalid answer');
+    const maxAttempts = run.policy?.maxAttempts ?? 150;
+    need((team.attempts || 0) < maxAttempts, 'Maximum submission attempts reached for this run');
+    team.attempts = (team.attempts || 0) + 1;
     let correct = false;
     let revealedChar = null;
     if (team.stage === 'UNLOCK') {
@@ -485,7 +508,7 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
       team.retries = (team.retries || 0) + 1;
       team.score = Math.max(0, (team.score || 0) - (run.policy.retryPenalty || 0));
     }
-    tx.set(base + '/attempts/' + digest(uid + requestId), {
+    tx.set(base + '/attempts/' + hmac(uid + requestId), {
       team: team.id,
       teamName: team.name,
       task: input.task || 'unlock',
@@ -494,7 +517,7 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
       correct,
     });
     save(team);
-    return result({ correct, revealedChar, stage: team.stage, score: team.score });
+    return result({ correct, revealedChar, stage: team.stage, score: team.score, retries: team.retries });
   }
 
   if (action === 'qr') {
@@ -505,7 +528,7 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
     const latest = base + '/issued/' + team.id + '_' + task.id;
     const old = await tx.get(latest);
     if (old) tx.update(base + '/tokens/' + old.hash, { replaced: true });
-    const hash = digest(token);
+    const hash = hmac(token);
     const until = now + run.policy.qrMs;
     tx.set(base + '/tokens/' + hash, {
       team: team.id,
@@ -533,7 +556,7 @@ export async function command(tx, actor, input, bank, now, verifyCode) {
     const [version, value] = cleaned.split('.');
     const shortRun = run.shortCode || runId.replace(/-/g, '').slice(0, 8).toUpperCase();
     const versionMatches = version === shortRun || version === runId;
-    const path = base + '/tokens/' + digest(value || '');
+    const path = base + '/tokens/' + hmac(value || '');
     const token = versionMatches ? await tx.get(path) : null;
     let outcome = !value
       ? 'INVALID'
