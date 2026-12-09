@@ -6,6 +6,7 @@ import {
   Activity,
   AlertTriangle,
   BookOpen,
+  Clock,
   Flag,
   LayoutDashboard,
   LogOut,
@@ -19,6 +20,7 @@ import {
   Settings,
   Shield,
   Sliders,
+  Square,
   Users,
   Wrench,
   X,
@@ -26,13 +28,14 @@ import {
 import {
   callClaimInitialAdmin,
   callCommand,
+  callInspectTeam,
   FunctionCallError,
   getFirebaseAuth,
   getFirestoreDb,
 } from '../lib/firebase';
 import { useFirestoreEvent } from '../lib/useFirestoreEvent';
 import { computeRunElapsedMs, normalizeBrand, normalizeStanding } from '../lib/normalize';
-import { formatDurationMs } from '../lib/time';
+import { formatDurationMs, formatLocalTime } from '../lib/time';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
 import { ErrorBoundary } from '../components/ui/ErrorBoundary';
 import { StatusBadge } from '../components/ui/StatusBadge';
@@ -60,6 +63,8 @@ import type {
   ScanLogEntry,
   StaffProfile,
   StandingEntry,
+  TeamWorkspace,
+  WarningLogEntry,
 } from '../types';
 
 type AdminSection =
@@ -97,11 +102,18 @@ export function AdminPortal() {
   const [leases, setLeases] = useState<Map<string, { uid: string; until: number; lastSeen: number }>>(new Map());
   const [staffList, setStaffList] = useState<StaffProfile[]>([]);
   const [scans, setScans] = useState<ScanLogEntry[]>([]);
+  const [warnings, setWarnings] = useState<WarningLogEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<Array<{ id: string; action: string; uid: string; at: number }>>([]);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [endConfirmOpen, setEndConfirmOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [recoveryTeamId, setRecoveryTeamId] = useState<string | null>(null);
+  const [profileModalTeam, setProfileModalTeam] = useState<TeamWorkspace | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileReason, setProfileReason] = useState('');
+  const [profileWarningsTo, setProfileWarningsTo] = useState(0);
+  const [profileBusy, setProfileBusy] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
@@ -172,6 +184,7 @@ export function AdminPortal() {
       setStandings(new Map());
       setLeases(new Map());
       setScans([]);
+      setWarnings([]);
       setAuditLogs([]);
       return;
     }
@@ -198,7 +211,10 @@ export function AdminPortal() {
     const u4 = onSnapshot(query(collection(db, 'runs', runId, 'audit'), orderBy('at', 'desc')), (s) => {
       setAuditLogs(s.docs.map((d) => ({ id: d.id, ...(d.data() as { action: string; uid: string; at: number }) })));
     });
-    return () => { u1(); u2(); u3(); u4(); };
+    const u5 = onSnapshot(query(collection(db, 'runs', runId, 'warnings'), orderBy('at', 'desc')), (s) => {
+      setWarnings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<WarningLogEntry, 'id'>) })));
+    });
+    return () => { u1(); u2(); u3(); u4(); u5(); };
   }, [staff?.uid, publicEvent?.runId]);
 
   async function handleLogin(e: React.FormEvent) {
@@ -260,6 +276,25 @@ export function AdminPortal() {
       pushToast('error', err instanceof FunctionCallError ? err.message : `Failed to ${action}`);
     } finally {
       setBusyAction(false);
+    }
+  }
+
+  async function openTeamProfileModal(teamId: string) {
+    if (!publicEvent?.runId) {
+      setRecoveryTeamId(teamId);
+      setSection('recovery');
+      return;
+    }
+    setProfileLoading(true);
+    setProfileReason('');
+    setProfileWarningsTo(0);
+    try {
+      const ws = await callInspectTeam(publicEvent.runId, teamId);
+      setProfileModalTeam(ws);
+    } catch (err) {
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to load team profile');
+    } finally {
+      setProfileLoading(false);
     }
   }
 
@@ -473,18 +508,56 @@ export function AdminPortal() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge value={publicEvent?.status || 'NO_RUN'} />
-            {publicEvent?.startedAt && (
-              <span className="font-mono text-xs font-bold px-2.5 py-1 rounded bg-[#FFF9EE] border border-[#D9AE39]/40">
+            <StatusBadge
+              value={publicEvent?.startedAt ? publicEvent.status : 'EVENT NOT STARTED'}
+              tone={!publicEvent?.startedAt ? 'warning' : undefined}
+            />
+            {publicEvent?.startedAt ? (
+              <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#FFF9EE] border border-[#D9AE39]/45 text-xs font-bold text-[#004B59] tabular-nums">
+                <Clock className="w-3.5 h-3.5 text-[#D9AE39]" />
                 {formatDurationMs(elapsedMs)}
               </span>
+            ) : (
+              <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FFF6DB] border border-[#D9AE39]/55 text-[11px] font-extrabold uppercase tracking-wider text-[#8F6510]">
+                <Clock className="w-3.5 h-3.5" /> EVENT NOT STARTED
+              </span>
+            )}
+            {publicEvent?.status === 'RUNNING' && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => void runEventAction('pause')}
+                className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#FFF6DB] border border-[#D9AE39]/45 text-[#8F6510] text-xs font-bold cursor-pointer disabled:opacity-45"
+              >
+                <Pause className="w-3.5 h-3.5" /> Pause
+              </button>
+            )}
+            {publicEvent?.status === 'PAUSED' && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => void runEventAction('resume')}
+                className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#E8F5EF] border border-[#2E6F5E]/35 text-[#1D5B4B] text-xs font-bold cursor-pointer disabled:opacity-45"
+              >
+                <Play className="w-3.5 h-3.5" /> Resume
+              </button>
+            )}
+            {publicEvent?.runId && !['COMPLETED', 'ARCHIVED'].includes(publicEvent.status) && (
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setEndConfirmOpen(true)}
+                className="hidden sm:inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-[#D94B55]/40 text-[#D94B55] hover:bg-[#FEF2F2] text-xs font-bold cursor-pointer disabled:opacity-45"
+              >
+                <Square className="w-3.5 h-3.5" /> End Event
+              </button>
             )}
             <ConnectivityBadge state={connState} />
           </div>
         </header>
 
         <main className="p-3 sm:p-6 space-y-5 max-w-7xl w-full mx-auto">
-          {/* Separated Prepare New Run vs Start/Pause/Resume Control Strip */}
+          {/* Separated Prepare New Run vs Start/Pause/Resume/End Control Strip */}
           <div className="saas-card p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white">
             <div className="text-xs">
               <div className="font-bold text-[#17364C]">
@@ -517,18 +590,7 @@ export function AdminPortal() {
                 </button>
               )}
 
-              {publicEvent?.status === 'RUNNING' && (
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  onClick={() => void runEventAction('pause')}
-                  className="px-3.5 py-2 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Pause className="w-3.5 h-3.5" /> Pause Event
-                </button>
-              )}
-
-              {publicEvent?.status === 'PAUSED' && (
+              {publicEvent?.status === 'PAUSED' ? (
                 <button
                   type="button"
                   disabled={busyAction}
@@ -536,6 +598,27 @@ export function AdminPortal() {
                   className="px-3.5 py-2 rounded-lg bg-[#E8F5EF] border border-[#2E6F5E] text-[#1D5B4B] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <Play className="w-3.5 h-3.5" /> Resume Event
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busyAction || publicEvent?.status !== 'RUNNING'}
+                  title={publicEvent?.status === 'RUNNING' ? 'Pause event timer' : 'Start event first to pause'}
+                  onClick={() => void runEventAction('pause')}
+                  className="px-3.5 py-2 rounded-lg bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  <Pause className="w-3.5 h-3.5" /> Pause Event
+                </button>
+              )}
+
+              {publicEvent?.runId && !['COMPLETED', 'ARCHIVED'].includes(publicEvent.status) && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => setEndConfirmOpen(true)}
+                  className="px-3.5 py-2 rounded-lg bg-white border border-[#D94B55]/45 text-[#B4232C] hover:bg-[#FEECEC] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  <Square className="w-3.5 h-3.5" /> End Event
                 </button>
               )}
             </div>
@@ -550,10 +633,7 @@ export function AdminPortal() {
                 standings={standings}
                 leases={leases}
                 nowMs={nowTick}
-                onInspectTeam={(tid) => {
-                  setRecoveryTeamId(tid);
-                  setSection('recovery');
-                }}
+                onInspectTeam={(tid) => void openTeamProfileModal(tid)}
                 onStartRound1={() => void runEventAction('start')}
                 onRebalanceSets={() => void runEventAction('rebalanceSets')}
               />
@@ -568,6 +648,7 @@ export function AdminPortal() {
                 policy={policy}
                 auditLogs={auditLogs}
                 scans={scans}
+                warnings={warnings}
                 posterVersion={posterVersion || publicEvent?.posterVersion || null}
                 nowTick={nowTick}
                 busyAction={busyAction}
@@ -578,6 +659,7 @@ export function AdminPortal() {
                 onEnd={() => void runEventAction('end')}
                 onRebalanceSets={() => void runEventAction('rebalanceSets')}
                 onOpenCheckpoints={() => setSection('checkpoints')}
+                onInspectTeam={(tid) => void openTeamProfileModal(tid)}
                 onSync={() => pushToast('success', 'Firestore realtime listeners are synchronized.')}
               />
             )}
@@ -641,6 +723,183 @@ export function AdminPortal() {
         onCancel={() => setResetConfirmOpen(false)}
         onConfirm={handlePrepareNewRun}
       />
+
+      <ConfirmDialog
+        open={endConfirmOpen}
+        title="End Competition?"
+        description="Stops the competition clock and marks unfinished teams as expired. Completed scores, ranks, and awards are preserved."
+        confirmLabel="End Event"
+        variant="danger"
+        onCancel={() => setEndConfirmOpen(false)}
+        onConfirm={async () => {
+          setEndConfirmOpen(false);
+          await runEventAction('end');
+        }}
+      />
+
+      {/* Team Profile & Disciplinary History Modal */}
+      {(profileModalTeam || profileLoading) && (
+        <div className="fixed inset-0 z-50 bg-[#172033]/50 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className="bg-white w-full sm:max-w-2xl rounded-t-2xl sm:rounded-xl border border-[#E5E9F0] p-6 space-y-5 max-h-[90vh] overflow-y-auto relative shadow-2xl">
+            <button
+              type="button"
+              onClick={() => setProfileModalTeam(null)}
+              className="absolute top-4 right-4 p-1.5 text-[#687386] hover:text-[#172033] cursor-pointer"
+              aria-label="Close team profile"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            {profileLoading || !profileModalTeam ? (
+              <div className="py-10 text-center text-xs text-[#5A6E7E]">Loading team profile &amp; disciplinary audit...</div>
+            ) : (
+              <>
+                <div>
+                  <div className="font-mono text-xs text-[#004B59] font-bold">
+                    {profileModalTeam.id} &bull; Riddle Set #{profileModalTeam.set}
+                  </div>
+                  <h3 className="text-xl font-bold text-[#172033]">{profileModalTeam.name}</h3>
+                  <div className="flex flex-wrap items-center gap-2 mt-1">
+                    <StatusBadge value={profileModalTeam.stage} />
+                    <span className="text-xs font-bold text-[#8F6510]">{profileModalTeam.score} pts</span>
+                    <span className="text-xs text-[#5A6E7E]">Retries: {profileModalTeam.retries}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB]">
+                    <div className="text-[#5A6E7E]">Tasks Done</div>
+                    <div className="text-lg font-bold tabular-nums">{profileModalTeam.completed.length}/25</div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB]">
+                    <div className="text-[#5A6E7E]">Fragments</div>
+                    <div className="text-lg font-bold tabular-nums">{profileModalTeam.fragments.length}/16</div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB]">
+                    <div className="text-[#5A6E7E]">CP1 / CP2 Rank</div>
+                    <div className="text-lg font-bold tabular-nums">
+                      #{profileModalTeam.cp1Rank ?? '—'} / #{profileModalTeam.cp2Rank ?? '—'}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB]">
+                    <div className="text-[#5A6E7E]">Tab Warnings</div>
+                    <div className="text-lg font-bold tabular-nums text-[#B4232C]">
+                      {profileModalTeam.warnings}/{policy?.maxTabWarnings ?? 3}
+                    </div>
+                  </div>
+                </div>
+
+                {profileModalTeam.eliminationReason && (
+                  <div className="rounded-lg bg-[#FEECEC] border border-[#B4232C]/30 p-3 text-xs text-[#B4232C] font-semibold">
+                    Elimination Reason: {profileModalTeam.eliminationReason}
+                  </div>
+                )}
+
+                {(profileModalTeam.stage === 'ELIMINATED' || profileModalTeam.warnings > 0) && (
+                  <div className="rounded-xl bg-[#FFF6DB] border border-[#D9AE39]/60 p-3.5 space-y-2.5 text-xs">
+                    <div className="font-bold text-[#8F6510]">
+                      {profileModalTeam.stage === 'ELIMINATED'
+                        ? 'Reinstate Eliminated Team & Reset Warnings'
+                        : 'Reset Tab-Switch Warnings'}
+                    </div>
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <select
+                        value={profileWarningsTo}
+                        onChange={(e) => setProfileWarningsTo(Number(e.target.value))}
+                        className="px-2.5 py-1.5 rounded-lg bg-white border border-[#D7C9AA]"
+                      >
+                        <option value={0}>Reset warnings to 0/{policy?.maxTabWarnings ?? 3}</option>
+                        <option value={1}>Reset warnings to 1/{policy?.maxTabWarnings ?? 3}</option>
+                        <option value={2}>Reset warnings to 2/{policy?.maxTabWarnings ?? 3}</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={profileReason}
+                        onChange={(e) => setProfileReason(e.target.value)}
+                        placeholder="Mandatory audit reason..."
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-white border border-[#D7C9AA]"
+                      />
+                      <button
+                        type="button"
+                        disabled={profileBusy || !profileReason.trim()}
+                        onClick={async () => {
+                          if (!publicEvent?.runId) return;
+                          setProfileBusy(true);
+                          try {
+                            await callCommand({
+                              action: 'adjustWarnings',
+                              runId: publicEvent.runId,
+                              team: profileModalTeam.id,
+                              warnings: profileWarningsTo,
+                              reason: profileReason.trim(),
+                            });
+                            if (profileModalTeam.stage === 'ELIMINATED') {
+                              await callCommand({
+                                action: 'reinstate',
+                                runId: publicEvent.runId,
+                                team: profileModalTeam.id,
+                                reason: profileReason.trim(),
+                              }).catch(() => {});
+                            }
+                            pushToast('success', 'Team warnings / reinstatement updated.');
+                            await openTeamProfileModal(profileModalTeam.id);
+                          } catch (err) {
+                            pushToast('error', err instanceof FunctionCallError ? err.message : 'Recovery failed');
+                          } finally {
+                            setProfileBusy(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#004B59] text-[#FFF4DF] font-bold cursor-pointer disabled:opacity-45"
+                      >
+                        {profileModalTeam.stage === 'ELIMINATED' ? 'Reinstate & Save' : 'Reset Warnings'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-[#172033]">
+                    Team Audit Trail ({profileModalTeam.teamAudit?.length || 0})
+                  </div>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto text-xs">
+                    {!profileModalTeam.teamAudit || profileModalTeam.teamAudit.length === 0 ? (
+                      <div className="p-3 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB] text-[#5A6E7E]">
+                        No team audit entries yet.
+                      </div>
+                    ) : (
+                      profileModalTeam.teamAudit.map((a) => (
+                        <div key={a.id} className="p-2.5 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB] flex justify-between gap-2">
+                          <span>
+                            <strong className="font-mono text-[#004B59]">{a.action}</strong>{' '}
+                            <span className="text-[#4E6272]">{a.reason || (a.task ? `Task ${a.task}` : '')}</span>
+                          </span>
+                          <span className="text-[#5A6E7E] shrink-0 tabular-nums">
+                            {formatLocalTime(new Date(a.at).toISOString())}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex justify-end gap-2 pt-2 border-t border-[#EFE7D6]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryTeamId(profileModalTeam.id);
+                      setProfileModalTeam(null);
+                      setSection('recovery');
+                    }}
+                    className="px-4 py-2 rounded-lg bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
+                  >
+                    Open Full Team Recovery (Levels 1–5)
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

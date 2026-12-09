@@ -35,7 +35,9 @@ import type {
   StaffProfile,
   StandingEntry,
   TeamWorkspace,
+  WarningLogEntry,
 } from '../../types';
+import { ViolationsPanel } from './ViolationsPanel';
 import {
   callCommand,
   callGetAdminBank,
@@ -60,6 +62,7 @@ export function OverviewControlsPanel({
   policy,
   auditLogs,
   scans,
+  warnings = [],
   posterVersion,
   nowTick,
   busyAction,
@@ -70,6 +73,7 @@ export function OverviewControlsPanel({
   onEnd,
   onRebalanceSets,
   onOpenCheckpoints,
+  onInspectTeam,
   onSync,
 }: {
   publicEvent: PublicEventCurrent | null;
@@ -80,6 +84,7 @@ export function OverviewControlsPanel({
   policy: EventPolicyConfig | null;
   auditLogs: Array<{ id: string; action: string; uid: string; at: number }>;
   scans: ScanLogEntry[];
+  warnings?: WarningLogEntry[];
   posterVersion: string | null;
   nowTick: number;
   busyAction: boolean;
@@ -90,6 +95,7 @@ export function OverviewControlsPanel({
   onEnd: () => void;
   onRebalanceSets: () => void;
   onOpenCheckpoints: () => void;
+  onInspectTeam?: (teamId: string) => void;
   onSync: () => void;
 }) {
   const { pushToast } = useToast();
@@ -458,17 +464,7 @@ export function OverviewControlsPanel({
               </button>
             </>
           )}
-          {publicEvent?.status === 'RUNNING' && (
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={onPause}
-              className="px-4 py-2 rounded-lg bg-[#D9AE39] hover:bg-[#c89e2e] text-[#002D38] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <Pause className="w-3.5 h-3.5" /> Pause
-            </button>
-          )}
-          {publicEvent?.status === 'PAUSED' && (
+          {publicEvent?.status === 'PAUSED' ? (
             <button
               type="button"
               disabled={busyAction}
@@ -476,6 +472,16 @@ export function OverviewControlsPanel({
               className="px-4 py-2 rounded-lg bg-[#2E6F5E] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <Play className="w-3.5 h-3.5" /> Resume
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={busyAction || publicEvent?.status !== 'RUNNING'}
+              title={publicEvent?.status === 'RUNNING' ? 'Pause competition timer' : 'Start event first to pause'}
+              onClick={onPause}
+              className="px-4 py-2 rounded-lg bg-[#D9AE39] hover:bg-[#c89e2e] text-[#002D38] text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-45"
+            >
+              <Pause className="w-3.5 h-3.5" /> Pause
             </button>
           )}
           <button
@@ -485,7 +491,7 @@ export function OverviewControlsPanel({
           >
             Checkpoints (1 &amp; 2)
           </button>
-          {(publicEvent?.status === 'RUNNING' || publicEvent?.status === 'PAUSED') && (
+          {publicEvent?.runId && !['COMPLETED', 'ARCHIVED'].includes(publicEvent.status) && (
             <button
               type="button"
               disabled={busyAction}
@@ -625,6 +631,14 @@ export function OverviewControlsPanel({
           </div>
         </div>
       </div>
+
+      {/* Live Team Warnings & Violations Panel */}
+      <ViolationsPanel
+        warnings={warnings}
+        standings={standings}
+        maxWarnings={policy?.maxTabWarnings ?? 3}
+        onInspectTeam={onInspectTeam || (() => {})}
+      />
 
       <ConfirmDialog
         open={confirmEndOpen}

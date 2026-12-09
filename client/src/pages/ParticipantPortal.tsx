@@ -739,37 +739,42 @@ export function ParticipantPortal() {
           <div className="flex items-center gap-1.5 bg-[#FFF9EE] p-1 rounded-xl border border-[#E8DCC0] self-start md:self-auto">
             <button
               type="button"
+              disabled={publicEvent.status === 'PREPARED'}
               onClick={() => setViewTab('ROUND1')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                viewTab === 'ROUND1' ? 'bg-[#004B59] text-[#FFF4DF]' : 'text-[#4E6272]'
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                publicEvent.status === 'PREPARED'
+                  ? 'text-[#A0ACB6] cursor-not-allowed'
+                  : viewTab === 'ROUND1'
+                    ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
+                    : 'text-[#4E6272] cursor-pointer'
               }`}
             >
               1. Unlock
             </button>
             <button
               type="button"
-              disabled={!round2Unlocked}
+              disabled={publicEvent.status === 'PREPARED' || !round2Unlocked}
               onClick={() => setViewTab('ROUND2')}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                viewTab === 'ROUND2'
-                  ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
-                  : round2Unlocked
-                    ? 'text-[#4E6272] cursor-pointer'
-                    : 'text-[#A0ACB6] cursor-not-allowed'
+                publicEvent.status === 'PREPARED' || !round2Unlocked
+                  ? 'text-[#A0ACB6] cursor-not-allowed'
+                  : viewTab === 'ROUND2'
+                    ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
+                    : 'text-[#4E6272] cursor-pointer'
               }`}
             >
               2. Bingo
             </button>
             <button
               type="button"
-              disabled={!round3Unlocked}
+              disabled={publicEvent.status === 'PREPARED' || !round3Unlocked}
               onClick={() => setViewTab('ROUND3')}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
-                viewTab === 'ROUND3'
-                  ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
-                  : round3Unlocked
-                    ? 'text-[#4E6272] cursor-pointer'
-                    : 'text-[#A0ACB6] cursor-not-allowed'
+                publicEvent.status === 'PREPARED' || !round3Unlocked
+                  ? 'text-[#A0ACB6] cursor-not-allowed'
+                  : viewTab === 'ROUND3'
+                    ? 'bg-[#004B59] text-[#FFF4DF] cursor-pointer'
+                    : 'text-[#4E6272] cursor-pointer'
               }`}
             >
               3. Reveal
@@ -777,27 +782,127 @@ export function ParticipantPortal() {
           </div>
         </div>
 
-        {/* Ready Lobby Banner while run is PREPARED */}
-        {publicEvent.status === 'PREPARED' && (
-          <div className="fh-card p-5 bg-white border-2 border-[#D9AE39] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="text-lg font-extrabold text-[#17364C]">Event Waiting Lobby ({brand.venue})</h2>
-              <p className="text-xs sm:text-sm text-[#4E6272]">
-                Round 1 opens automatically when the organizer clicks <strong>Start Event</strong>. Confirm readiness below!
-              </p>
+        {/* Full Event Waiting Lobby while run is PREPARED — never show Round 1 questions until organizer clicks Start */}
+        {publicEvent.status === 'PREPARED' && team.stage !== 'ELIMINATED' && (
+          <div className="fh-card bg-white p-5 sm:p-8 space-y-6 border-2 border-[#D9AE39]/60">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#EFE7D6] pb-5">
+              <div className="space-y-1.5">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FFF6DB] border border-[#D9AE39]/45 text-[11px] font-extrabold uppercase tracking-wider text-[#8F6510]">
+                  <Sparkles className="w-3.5 h-3.5" /> Event Waiting Lobby
+                </span>
+                <h2 className="text-2xl sm:text-3xl font-extrabold text-[#17364C] tracking-tight">
+                  WELCOME TO FULL HOUSE!
+                </h2>
+                <p className="text-sm sm:text-base font-semibold text-[#004B59]">
+                  Your team is signed in and verified. Round 1 begins automatically when the organizer starts the event!
+                </p>
+              </div>
+
+              <div className="rounded-2xl bg-[#003A48] text-[#FFF4DF] p-4 min-w-[235px] space-y-1.5 border border-[#D9AE39]/45">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold uppercase text-[#D9AE39]">Event Status</span>
+                  <StatusBadge value="AWAITING START" tone="warning" />
+                </div>
+                <div className="font-mono text-base sm:text-lg font-extrabold text-white">
+                  AWAITING ORGANIZER START
+                </div>
+                <div className="text-[11px] text-[#FFF4DF]/75">
+                  Stay on this screen — Round 1 opens automatically when started
+                </div>
+              </div>
             </div>
-            <button
-              type="button"
-              disabled={readyBusy}
-              onClick={() => void handleToggleReady(!team.ready)}
-              className={`px-6 py-3 rounded-xl text-xs font-extrabold uppercase tracking-wider cursor-pointer shrink-0 ${
-                team.ready
-                  ? 'bg-[#E8F5EF] border-2 border-[#2E6F5E] text-[#1D5B4B]'
-                  : 'bg-[#004B59] text-[#FFF4DF]'
+
+            <div
+              className={`rounded-2xl p-5 border-2 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                team.ready ? 'bg-[#E8F5EF] border-[#2E6F5E]' : 'bg-[#FFF9EE] border-[#D9AE39]'
               }`}
             >
-              {team.ready ? 'READY CONFIRMED ✓ (Cancel)' : 'WE ARE READY!'}
-            </button>
+              <div className="space-y-1">
+                <div className="text-xs font-extrabold uppercase tracking-wider text-[#17364C] flex items-center gap-2">
+                  {team.ready ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-[#2E6F5E]" />
+                      <span className="text-[#1D5B4B]">READY FOR ROUND 1</span>
+                    </>
+                  ) : (
+                    <span>Round 1 Readiness Check-In</span>
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm text-[#344B5E]">
+                  {team.ready
+                    ? `Confirmed for ${team.name}! Stay connected — Round 1 questions will unlock automatically when the administrator launches the event.`
+                    : `When your team members are seated inside ${brand.venue} and ready, press the button below so organizers know you are set.`}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={readyBusy || connState === 'OFFLINE'}
+                onClick={() => void handleToggleReady(!team.ready)}
+                className={`px-6 py-3.5 rounded-xl text-xs sm:text-sm font-extrabold uppercase tracking-wider cursor-pointer shrink-0 disabled:opacity-50 ${
+                  team.ready
+                    ? 'bg-white border-2 border-[#2E6F5E] text-[#1D5B4B]'
+                    : 'bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] shadow-md'
+                }`}
+              >
+                {readyBusy ? 'Updating...' : team.ready ? 'Not Ready Yet (Cancel)' : 'WE ARE READY!'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] p-4 space-y-2">
+                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Lobby Instructions</div>
+                <ul className="space-y-1.5 text-[#344B5E]">
+                  <li>&bull; Team: <strong className="text-[#004B59]">{team.name}</strong> ({team.id}) &bull; Riddle Set #{team.set}</li>
+                  <li>&bull; Connection: <strong>{connState}</strong></li>
+                  <li>&bull; Venue: <strong>{brand.venue}</strong></li>
+                </ul>
+              </div>
+              <div className="rounded-xl bg-[#FFF6DB]/75 border border-[#D9AE39]/60 p-4 space-y-2">
+                <div className="font-extrabold text-[#8F6510] uppercase tracking-wider flex items-center gap-1.5">
+                  <ShieldAlert className="w-3.5 h-3.5" /> Anti-Cheating &amp; Penalty Policy
+                </div>
+                <ul className="space-y-1.5 text-[#344B5E]">
+                  <li>
+                    &bull; Leaving/switching tabs during live play: <strong>-{publicEvent.policySummary?.tabSwitchPenaltyPoints ?? 2} pts</strong> per switch
+                  </li>
+                  <li>
+                    &bull; <strong>{maxWarns} Tab-Switch Warnings = Automatic Elimination</strong>
+                  </li>
+                  <li>&bull; Questions stay hidden until the organizer starts the competition</li>
+                </ul>
+              </div>
+              <div className="rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] p-4 space-y-2">
+                <div className="font-extrabold text-[#17364C] uppercase tracking-wider">Schedule ({brand.schedule})</div>
+                <ul className="space-y-1 text-[#344B5E]">
+                  <li>&bull; <strong>Round 1:</strong> UNLOCK (5 Sequential Clues)</li>
+                  <li>&bull; <strong>Round 2:</strong> BINGO MAYHEM + Checkpoints 1 &amp; 2</li>
+                  <li>&bull; <strong>Round 3:</strong> 4×4 Poster Reveal &amp; Awards</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Pause & Concluded Notices */}
+        {publicEvent.status === 'PAUSED' && (
+          <div className="rounded-xl bg-[#FFF6DB] border-2 border-[#D9AE39] p-4 flex items-center gap-2.5 text-xs sm:text-sm font-semibold text-[#8F6510]">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>The competition is temporarily paused by organizers. All submissions resume once restarted.</span>
+          </div>
+        )}
+
+        {(publicEvent.status === 'COMPLETED' || team.stage === 'EXPIRED') && team.stage !== 'ELIMINATED' && team.stage !== 'FINISHED' && (
+          <div className="fh-card bg-white border-2 border-[#004B59]/40 p-6 text-center space-y-3">
+            <h2 className="text-xl font-extrabold text-[#17364C]">Competition Concluded</h2>
+            <p className="text-sm text-[#4E6272]">
+              The event timer has ended. Your confirmed score ({team.score} pts), completed tasks ({team.completed.length}/25), and collected fragments ({team.fragments.length}/16) are saved.
+            </p>
+            <Link
+              to="/leaderboard"
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-[#D9AE39]" /> View Live Leaderboard
+            </Link>
           </div>
         )}
 
@@ -863,8 +968,11 @@ export function ParticipantPortal() {
           </div>
         )}
 
-        {/* Active Round Workspace */}
-        {team.stage !== 'ELIMINATED' && (
+        {/* Active Round Workspace — strictly gated until organizer starts the event */}
+        {publicEvent.status !== 'PREPARED' &&
+          team.stage !== 'ELIMINATED' &&
+          team.stage !== 'EXPIRED' &&
+          !(publicEvent.status === 'COMPLETED' && team.stage !== 'FINISHED') && (
           <>
             {viewTab === 'ROUND1' && (
               <ErrorBoundary sectionName="Round 1 Unlock" compact>

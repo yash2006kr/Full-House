@@ -139,6 +139,16 @@ export interface TeamAuditEntry {
   newValue?: unknown;
 }
 
+export interface WarningLogEntry {
+  id: string;
+  team: string;
+  teamName?: string;
+  warningNumber: number;
+  penaltyApplied: number;
+  eliminated: boolean;
+  at: number;
+}
+
 export interface StandingEntry {
   id: string;
   name: string;

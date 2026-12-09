@@ -398,7 +398,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
   }
 
   if (action === 'end') {
-    need(run.status === 'RUNNING' || run.status === 'PAUSED', 'Event must be running or paused to end');
+    need(['PREPARED', 'RUNNING', 'PAUSED'].includes(run.status), 'Event must be prepared, running, or paused to end');
     const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
     for (const t of teams) {
       if (!t) continue;
