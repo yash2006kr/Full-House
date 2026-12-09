@@ -1545,7 +1545,7 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                       <div className="flex items-center gap-2">
                         {!previewParticipant && (
                           <span className="px-2 py-0.5 rounded bg-[#E8F5EF] text-[#1D5B4B] font-mono font-bold">
-                            Key: {t.answers[0]}
+                            Key: {t.answers.join(' / ')}
                           </span>
                         )}
                         {editing && bank.technical.length > 10 && (
