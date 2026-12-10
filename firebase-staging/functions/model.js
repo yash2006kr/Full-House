@@ -148,7 +148,33 @@ export function ranking(teams, number, policy, override = {}) {
   const field = number === 1 ? 'cp1Elapsed' : 'cp2Elapsed';
   const rows = teams
     .filter((t) => t.stage !== 'ELIMINATED')
-    .sort((a, b) => (a[field] ?? Infinity) - (b[field] ?? Infinity) || a.id.localeCompare(b.id));
+    .sort((a, b) => {
+      const aEl = a[field];
+      const bEl = b[field];
+      const aDone = aEl !== null && aEl !== undefined;
+      const bDone = bEl !== null && bEl !== undefined;
+      if (aDone && !bDone) return -1;
+      if (!aDone && bDone) return 1;
+      if (aDone && bDone && aEl !== bEl) return aEl - bEl;
+
+      const bCount = Array.isArray(b.completed) ? b.completed.length : (b.count ?? 0);
+      const aCount = Array.isArray(a.completed) ? a.completed.length : (a.count ?? 0);
+      if (bCount !== aCount) return bCount - aCount;
+
+      const bScore = b.score ?? 0;
+      const aScore = a.score ?? 0;
+      if (bScore !== aScore) return bScore - aScore;
+
+      const bSolved = Array.isArray(b.solved) ? b.solved.length : (b.solvedCount ?? 0);
+      const aSolved = Array.isArray(a.solved) ? a.solved.length : (a.solvedCount ?? 0);
+      if (bSolved !== aSolved) return bSolved - aSolved;
+
+      const aAct = a.lastActivity ?? Infinity;
+      const bAct = b.lastActivity ?? Infinity;
+      if (aAct !== bAct) return aAct - bAct;
+
+      return String(a.name || a.id).localeCompare(String(b.name || b.id));
+    });
   const rawElim =
     Number.isInteger(override?.elimCount) && override.elimCount >= 0
       ? override.elimCount
@@ -159,13 +185,24 @@ export function ranking(teams, number, policy, override = {}) {
   const incompleteRule = ['hold', 'rank-last'].includes(override?.incomplete) ? override.incomplete : policy.incomplete;
   const tieRule = ['hold', 'team-id'].includes(override?.tie) ? override.tie : policy.tie;
   const split = rows.length - elimCount;
-  const pending = rows.some((t) => t[field] === null);
-  const tie = split > 0 && split < rows.length && rows[split - 1][field] === rows[split][field];
+  const pending = rows.some((t) => t[field] === null || t[field] === undefined);
+  const left = split > 0 ? rows[split - 1] : null;
+  const right = split > 0 && split < rows.length ? rows[split] : null;
+  const tie = Boolean(
+    left &&
+      right &&
+      (left[field] ?? null) === (right[field] ?? null) &&
+      (Array.isArray(left.completed) ? left.completed.length : (left.count ?? 0)) ===
+        (Array.isArray(right.completed) ? right.completed.length : (right.count ?? 0)) &&
+      (left.score ?? 0) === (right.score ?? 0) &&
+      (Array.isArray(left.solved) ? left.solved.length : (left.solvedCount ?? 0)) ===
+        (Array.isArray(right.solved) ? right.solved.length : (right.solvedCount ?? 0))
+  );
   const blocked =
     split < 1 ||
     (pending && incompleteRule !== 'rank-last') ||
     (tie && tieRule !== 'team-id') ||
-    (!override?.allowPartialAdvance && rows.slice(0, split).some((t) => t[field] === null));
+    (!override?.allowPartialAdvance && rows.slice(0, split).some((t) => t[field] === null || t[field] === undefined));
   return {
     rows: rows.map((t, i) => ({
       rank: i + 1,
@@ -174,10 +211,12 @@ export function ranking(teams, number, policy, override = {}) {
       at: number === 1 ? t.cp1At : t.cp2At,
       elapsed: t[field],
       count: t.completed?.length ?? 0,
+      score: t.score ?? 0,
+      solvedCount: t.solved?.length ?? 0,
       qualified: i < split,
     })),
     blocked,
-    pendingCount: rows.filter((t) => t[field] === null).length,
+    pendingCount: rows.filter((t) => t[field] === null || t[field] === undefined).length,
     tieDetected: tie,
     elimCount,
   };

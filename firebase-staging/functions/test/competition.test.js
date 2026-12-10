@@ -285,6 +285,20 @@ test('unapproved tie and incomplete policy hold eliminations', () => {
   assert.equal(inlinePrev.blocked, false);
   assert.equal(inlinePrev.rows.filter((r) => r.qualified).length, 4);
   assert.equal(inlinePrev.rows.filter((r) => !r.qualified).length, 8);
+
+  // Pending teams MUST rank by tasks completed, score, and Round 1 solved count (never put 0/25 ahead of 11/25!)
+  const leaderboardOrderTeams = [
+    { id: 't1', name: 'Navigators', cp1Elapsed: null, completed: [], score: 0, solved: [] },
+    { id: 't2', name: 'Wildflowers', cp1Elapsed: null, completed: Array(11).fill('T'), score: 11, solved: Array(5).fill('A') },
+    { id: 't3', name: 'Byte busters', cp1Elapsed: null, completed: Array(10).fill('T'), score: 10, solved: Array(5).fill('A') },
+    { id: 't4', name: 'Champion', cp1Elapsed: 5000, completed: Array(13).fill('T'), score: 13, solved: Array(5).fill('A') },
+  ];
+  const ordered = ranking(leaderboardOrderTeams, 1, policy, { elimCount: 1, incomplete: 'rank-last', tie: 'team-id', allowPartialAdvance: true });
+  assert.deepEqual(
+    ordered.rows.map((r) => r.name),
+    ['Champion', 'Wildflowers', 'Byte busters', 'Navigators']
+  );
+  assert.equal(ordered.rows[3].qualified, false);
 });
 
 test('recovery applyState, snapshots, maxAttempts policy and end event lifecycle', async () => {
