@@ -1158,16 +1158,28 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
   }
 
   if (action === 'board' || action === 'submit') {
-    need(team.stage === 'REVEAL' && input.revision === team.boardRevision, 'Refresh your puzzle');
+    need(team.stage === 'REVEAL', 'Refresh your puzzle');
     const ids = poster.tiles.map((t) => t.id);
     if (action === 'board') {
       need(checkBoard(input.board, ids), 'Invalid arrangement');
       team.board = input.board;
-      team.boardRevision++;
+      team.boardRevision = (team.boardRevision || 0) + 1;
     } else {
+      if (Array.isArray(input.board)) {
+        need(checkBoard(input.board, ids), 'Invalid arrangement');
+        team.board = input.board;
+        team.boardRevision = (team.boardRevision || 0) + 1;
+      } else {
+        need(input.revision === team.boardRevision, 'Refresh your puzzle');
+      }
       const correct = ids.every((id, i) => id === team.board[i]);
       if (!correct) {
-        return result({ correct: false, alignedCount: ids.filter((id, i) => id === team.board[i]).length });
+        if (Array.isArray(input.board)) save(team);
+        return result({
+          correct: false,
+          alignedCount: ids.filter((id, i) => id === team.board[i]).length,
+          boardRevision: team.boardRevision,
+        });
       }
       team.finishedAt = now;
       team.stage = 'FINISHED';

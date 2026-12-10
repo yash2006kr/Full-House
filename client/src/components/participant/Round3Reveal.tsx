@@ -30,6 +30,7 @@ export function Round3Reveal({
   const [board, setBoard] = useState<string[]>(team.board || []);
   const [revision, setRevision] = useState<number>(team.boardRevision || 0);
   const [saving, setSaving] = useState(false);
+  const [syncPendingRetry, setSyncPendingRetry] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [selectedSwapIdx, setSelectedSwapIdx] = useState<number | null>(null);
   const [lastCheckAligned, setLastCheckAligned] = useState<number | null>(null);
@@ -40,43 +41,105 @@ export function Round3Reveal({
   dragRef.current = drag;
   const startCoordRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
 
+  const boardRef = useRef<string[]>(team.board || []);
+  const serverRevisionRef = useRef<number>(team.boardRevision || 0);
+  const lastAckRevisionRef = useRef<number>(team.boardRevision || 0);
+  const dirtyRef = useRef(false);
+  const debounceTimerRef = useRef<number | null>(null);
+  const inFlightRef = useRef<Promise<void> | null>(null);
+  const selectedSwapIdxRef = useRef<number | null>(null);
+  selectedSwapIdxRef.current = selectedSwapIdx;
+
   useEffect(() => {
-    if (!drag?.active && !saving) {
-      setBoard(team.board || []);
-      setRevision(team.boardRevision || 0);
+    const incomingRev = team.boardRevision || 0;
+    serverRevisionRef.current = Math.max(serverRevisionRef.current, incomingRev);
+    const externalAdminUpdate =
+      team.stage !== 'REVEAL' || (!dirtyRef.current && !inFlightRef.current && incomingRev > lastAckRevisionRef.current);
+    if (externalAdminUpdate && !drag?.active) {
+      const next = team.board || [];
+      boardRef.current = next;
+      lastAckRevisionRef.current = incomingRev;
+      dirtyRef.current = false;
+      setBoard(next);
+      setRevision(incomingRev);
       setSelectedSwapIdx(null);
       setLastCheckAligned(null);
+      setSyncPendingRetry(false);
     }
-  }, [team.board, team.boardRevision, team.stage, drag?.active, saving]);
+  }, [team.board, team.boardRevision, team.stage, drag?.active]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
 
   const isFinished = team.stage === 'FINISHED';
-  const canEdit = team.stage === 'REVEAL' && (event.status === 'RUNNING' || event.status === 'COMPLETED') && !saving && !submitting;
+  const canEdit = team.stage === 'REVEAL' && (event.status === 'RUNNING' || event.status === 'COMPLETED') && !submitting;
 
-  async function commitSwap(idxA: number, idxB: number) {
-    if (!canEdit || idxA === idxB || idxA < 0 || idxB < 0 || idxA >= board.length || idxB >= board.length) return;
-    const prevBoard = [...board];
-    const nextBoard = [...board];
-    [nextBoard[idxA], nextBoard[idxB]] = [nextBoard[idxB], nextBoard[idxA]];
-    setBoard(nextBoard);
-    setSaving(true);
-    try {
-      const res = await callCommand<{ ok: boolean; boardRevision: number }>({
-        action: 'board',
-        runId: team.runId,
-        team: team.id,
-        board: nextBoard,
-        revision,
-      });
-      if (typeof res.boardRevision === 'number') {
-        setRevision(res.boardRevision);
-      }
-    } catch (err) {
-      setBoard(prevBoard);
-      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to save tile swap');
-    } finally {
-      setSaving(false);
+  async function flushBoardSync(): Promise<void> {
+    if (inFlightRef.current) {
+      return inFlightRef.current;
     }
+    const runLoop = (async () => {
+      setSaving(true);
+      try {
+        while (dirtyRef.current) {
+          const snapshot = [...boardRef.current];
+          dirtyRef.current = false;
+          const res = await callCommand<{ ok: boolean; boardRevision: number }>({
+            action: 'board',
+            runId: team.runId,
+            team: team.id,
+            board: snapshot,
+            revision: serverRevisionRef.current,
+          });
+          if (typeof res.boardRevision === 'number') {
+            serverRevisionRef.current = Math.max(serverRevisionRef.current, res.boardRevision);
+            lastAckRevisionRef.current = Math.max(lastAckRevisionRef.current, res.boardRevision);
+            setRevision(res.boardRevision);
+          }
+          setSyncPendingRetry(false);
+        }
+      } catch {
+        // Keep local swaps intact on transient 5G/network drop; Submit sends the latest board directly.
+        dirtyRef.current = true;
+        setSyncPendingRetry(true);
+      } finally {
+        setSaving(false);
+        inFlightRef.current = null;
+      }
+    })();
+    inFlightRef.current = runLoop;
+    return runLoop;
   }
+
+  function scheduleBoardSync() {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+    }
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      void flushBoardSync();
+    }, 180);
+  }
+
+  function commitSwap(idxA: number, idxB: number) {
+    const cur = boardRef.current;
+    if (!canEdit || idxA === idxB || idxA < 0 || idxB < 0 || idxA >= cur.length || idxB >= cur.length) return;
+    const nextBoard = [...cur];
+    [nextBoard[idxA], nextBoard[idxB]] = [nextBoard[idxB], nextBoard[idxA]];
+    boardRef.current = nextBoard;
+    dirtyRef.current = true;
+    setBoard(nextBoard);
+    setSyncPendingRetry(false);
+    scheduleBoardSync();
+  }
+
+  const commitSwapRef = useRef(commitSwap);
+  commitSwapRef.current = commitSwap;
 
   function findSlotIndex(clientX: number, clientY: number): number | null {
     const els = document.elementsFromPoint(clientX, clientY);
@@ -135,18 +198,18 @@ export function Round3Reveal({
       if (cur.active) {
         const target = findSlotIndex(e.clientX, e.clientY);
         if (target !== null && target !== cur.sourceIdx) {
-          void commitSwap(cur.sourceIdx, target);
+          commitSwapRef.current(cur.sourceIdx, target);
         }
       } else {
         // Tap / click-to-swap accessible fallback
-        if (selectedSwapIdx === null) {
+        const curSel = selectedSwapIdxRef.current;
+        if (curSel === null) {
           setSelectedSwapIdx(cur.sourceIdx);
-        } else if (selectedSwapIdx === cur.sourceIdx) {
+        } else if (curSel === cur.sourceIdx) {
           setSelectedSwapIdx(null);
         } else {
-          const from = selectedSwapIdx;
           setSelectedSwapIdx(null);
-          void commitSwap(from, cur.sourceIdx);
+          commitSwapRef.current(curSel, cur.sourceIdx);
         }
       }
     };
@@ -159,18 +222,33 @@ export function Round3Reveal({
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
     };
-  }, [Boolean(drag), selectedSwapIdx, board, revision]);
+  }, [Boolean(drag)]);
 
   async function handleSubmitPuzzle() {
-    if (!canEdit || board.length !== 16) return;
+    if (!canEdit || boardRef.current.length !== 16) return;
     setSubmitting(true);
     try {
-      const res = await callCommand<{ correct: boolean; alignedCount?: number; place?: number | null }>({
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (inFlightRef.current) {
+        await inFlightRef.current.catch(() => {});
+      }
+      const res = await callCommand<{ correct: boolean; alignedCount?: number; place?: number | null; boardRevision?: number }>({
         action: 'submit',
         runId: team.runId,
         team: team.id,
-        revision,
+        board: [...boardRef.current],
+        revision: serverRevisionRef.current,
       });
+      if (typeof res.boardRevision === 'number') {
+        serverRevisionRef.current = Math.max(serverRevisionRef.current, res.boardRevision);
+        lastAckRevisionRef.current = Math.max(lastAckRevisionRef.current, res.boardRevision);
+        dirtyRef.current = false;
+        setRevision(res.boardRevision);
+        setSyncPendingRetry(false);
+      }
       if (res.correct) {
         if (res.place === 1) {
           pushToast('success', 'FULL HOUSE WINNER — 1ST PLACE!');
@@ -250,7 +328,11 @@ export function Round3Reveal({
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5A6E7E]">
               {saving ? (
                 <>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#004B59]" /> Saving...
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#004B59]" /> Syncing...
+                </>
+              ) : syncPendingRetry ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 text-[#8F6510]" /> Saved locally (will sync on submit)
                 </>
               ) : (
                 <>

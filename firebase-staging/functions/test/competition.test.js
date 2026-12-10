@@ -234,6 +234,10 @@ test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independen
     assert.equal(t.stage, 'REVEAL');
     assert.equal(new Set(t.board).size, 16);
     assert.notDeepEqual(t.board, canonicalOrder);
+    // Simulate rapid double swap / cellular retry with stale revision: must succeed smoothly without Refresh error
+    const tmpSwap = [...t.board];
+    [tmpSwap[0], tmpSwap[1]] = [tmpSwap[1], tmpSwap[0]];
+    await h.player(i, 'board', { board: tmpSwap, revision: t.boardRevision });
     await h.player(i, 'board', { board: canonicalOrder, revision: t.boardRevision });
   }
   // Simultaneous submit by 3 teams -> strictly 1st Winner and 2nd Runner-Up only
