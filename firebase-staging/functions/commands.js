@@ -599,11 +599,12 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
   }
 
   if (action === 'resetTeamRound') {
-    need(safeId(input.team) && (input.round === 1 || input.round === 2), 'Team and round (1 or 2) required');
+    need(safeId(input.team) && [1, 2, 3].includes(Number(input.round)), 'Team and round (1, 2, or 3) required');
+    const roundNum = Number(input.round);
     const target = await tx.get(base + '/teams/' + input.team);
     need(target, 'Team not found');
     const prevStage = target.stage;
-    if (input.round === 1) {
+    if (roundNum === 1) {
       target.solved = [];
       target.stage = 'UNLOCK';
       target.completed = [];
@@ -617,7 +618,9 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       target.finishedAt = null;
       target.place = null;
       target.eliminationReason = null;
-    } else {
+      target.retries = 0;
+      target.attempts = 0;
+    } else if (roundNum === 2) {
       target.completed = [];
       target.taskCompletedAt = {};
       target.fragments = [];
@@ -630,14 +633,24 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       target.place = null;
       target.eliminationReason = null;
       target.stage = target.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
+    } else {
+      need(poster?.tiles?.length === 16, 'Validated 16-tile poster required for Round 3 reset');
+      const allTileIds = poster.tiles.map((x) => x.id);
+      target.board = shuffled(allTileIds);
+      target.boardRevision = (target.boardRevision || 0) + 1;
+      target.fragments = [...allTileIds];
+      target.finishedAt = null;
+      target.place = null;
+      target.eliminationReason = null;
+      target.stage = 'REVEAL';
     }
     save(target);
     record(action, {
       team: target.id,
-      round: input.round,
+      round: roundNum,
       previousValue: prevStage,
       newValue: target.stage,
-      reason: String(input.reason || `Admin Round ${input.round} reset`),
+      reason: String(input.reason || `Admin Round ${roundNum} reset`),
     });
     return result({ ok: true, stage: target.stage });
   }
@@ -769,6 +782,16 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     const round = Number(input.round);
     need([1, 2, 3].includes(round), 'Round 1, 2, or 3 required');
     const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
+    const addedPausedMs = run.status === 'PAUSED' && run.pausedAt !== null && run.pausedAt !== undefined
+      ? Math.max(0, now - run.pausedAt)
+      : 0;
+    const basePausedMs = (run.pausedMs || 0) + addedPausedMs;
+    const resumePatch = {
+      status: 'RUNNING',
+      pausedAt: null,
+      pausedMs: basePausedMs,
+      endedAt: null,
+    };
     let updated = 0;
     for (const t of teams) {
       if (!t) continue;
@@ -785,10 +808,15 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         t.finishedAt = null;
         t.place = null;
         t.eliminationReason = null;
+        t.retries = 0;
+        t.attempts = 0;
         t.stage = 'UNLOCK';
         save(t);
         updated++;
-      } else if (round === 2 && t.stage !== 'ELIMINATED') {
+      } else if (
+        round === 2 &&
+        (t.stage !== 'ELIMINATED' || String(t.eliminationReason || '').includes('Checkpoint'))
+      ) {
         t.completed = [];
         t.taskCompletedAt = {};
         t.fragments = [];
@@ -799,30 +827,39 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         t.cp2Elapsed = null;
         t.finishedAt = null;
         t.place = null;
+        t.eliminationReason = null;
         t.stage = t.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
         save(t);
         updated++;
-      } else if (round === 3 && ['REVEAL', 'FINISHED'].includes(t.stage) && poster?.tiles?.length === 16) {
-        t.board = shuffled(poster.tiles.map((x) => x.id));
+      } else if (
+        round === 3 &&
+        ['CHECKPOINT_2_COMPLETE', 'REVEAL', 'FINISHED'].includes(t.stage) &&
+        poster?.tiles?.length === 16
+      ) {
+        const allTileIds = poster.tiles.map((x) => x.id);
+        t.board = shuffled(allTileIds);
         t.boardRevision = (t.boardRevision || 0) + 1;
+        t.fragments = [...allTileIds];
         t.finishedAt = null;
         t.place = null;
+        t.eliminationReason = null;
         t.stage = 'REVEAL';
         save(t);
         updated++;
       }
     }
     if (round === 1) {
-      const nextRun = { ...run, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
-      tx.update(base, { cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
+      const nextRun = { ...run, ...resumePatch, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
+      tx.update(base, { ...resumePatch, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
       syncPublic(nextRun);
     } else if (round === 2) {
-      const nextRun = { ...run, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
-      tx.update(base, { cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
+      const nextRun = { ...run, ...resumePatch, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] };
+      tx.update(base, { ...resumePatch, cp1: false, cp2: false, cp2Started: null, cp2StartedAt: null, awards: [] });
       syncPublic(nextRun);
     } else if (round === 3) {
-      const nextRun = { ...run, awards: [], status: 'RUNNING' };
-      tx.update(base, { awards: [], status: 'RUNNING' });
+      const cp2Flag = updated > 0 ? true : run.cp2;
+      const nextRun = { ...run, ...resumePatch, cp2: cp2Flag, awards: [] };
+      tx.update(base, { ...resumePatch, cp2: cp2Flag, awards: [] });
       syncPublic(nextRun);
     }
     record(action, { round, updated, reason: String(input.reason || `Global Round ${round} restart`) });
@@ -936,7 +973,9 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         t.stage = 'REVEAL';
         const allTileIds = poster.tiles.map((x) => x.id);
         t.board = shuffled(allTileIds);
+        t.boardRevision = (t.boardRevision || 0) + 1;
         t.fragments = [...allTileIds];
+        t.eliminationReason = null;
       }
       save(t);
     }
@@ -944,8 +983,14 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       override.elimCount !== undefined
         ? { ...run.policy, [n === 1 ? 'cp1ElimCount' : 'cp2ElimCount']: preview.elimCount }
         : run.policy;
-    const nextRun = { ...run, ['cp' + n]: true, policy: nextPolicy };
-    tx.update(base, { ['cp' + n]: true, ...(override.elimCount !== undefined ? { policy: nextPolicy } : {}) });
+    const addedPausedMs = run.status === 'PAUSED' && run.pausedAt !== null && run.pausedAt !== undefined
+      ? Math.max(0, now - run.pausedAt)
+      : 0;
+    const statusPatch = run.status === 'PAUSED'
+      ? { status: 'RUNNING', pausedAt: null, pausedMs: (run.pausedMs || 0) + addedPausedMs }
+      : {};
+    const nextRun = { ...run, ...statusPatch, ['cp' + n]: true, policy: nextPolicy };
+    tx.update(base, { ...statusPatch, ['cp' + n]: true, ...(override.elimCount !== undefined ? { policy: nextPolicy } : {}) });
     syncPublic(nextRun);
     record(action, { number: n, elimCount: preview.elimCount, rows: preview.rows });
     return result({ ok: true, elimCount: preview.elimCount });

@@ -62,6 +62,16 @@ export function Round2Bingo({
   const all25Complete = team.completed.length >= 25;
 
   useEffect(() => {
+    if (team.completed.length === 0) {
+      setSelectedTaskId(null);
+      setAnswerInput('');
+      setQrState(null);
+      setEnlargeQr(false);
+      setRevealedTileId(null);
+    }
+  }, [team.completed.length]);
+
+  useEffect(() => {
     const prev = prevFragsRef.current;
     const newlyAdded = team.fragments.find((fid) => !prev.has(fid));
     if (newlyAdded) {

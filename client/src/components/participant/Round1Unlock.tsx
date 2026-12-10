@@ -27,6 +27,7 @@ export function Round1Unlock({
   useEffect(() => {
     setSelectedOrder(Math.min(Math.max(1, team.solved.length + 1), Math.max(1, dossiers.length)));
     setAnswerText('');
+    if (team.solved.length === 0) setUnlockCode('');
     setInlineError(null);
   }, [team.solved.length, dossiers.length]);
 

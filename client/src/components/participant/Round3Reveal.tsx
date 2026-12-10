@@ -44,8 +44,10 @@ export function Round3Reveal({
     if (!drag?.active && !saving) {
       setBoard(team.board || []);
       setRevision(team.boardRevision || 0);
+      setSelectedSwapIdx(null);
+      setLastCheckAligned(null);
     }
-  }, [team.board, team.boardRevision, drag?.active, saving]);
+  }, [team.board, team.boardRevision, team.stage, drag?.active, saving]);
 
   const isFinished = team.stage === 'FINISHED';
   const canEdit = team.stage === 'REVEAL' && (event.status === 'RUNNING' || event.status === 'COMPLETED') && !saving && !submitting;

@@ -1137,6 +1137,19 @@ export function TeamRecoveryPanel({
                     disabled={busy}
                     onClick={() =>
                       setPendingReset({
+                        label: `Reset Round 3 for ${selectedTeamId}`,
+                        payload: { action: 'resetTeamRound', round: 3, reason: scoreReason },
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-[#E8F5EF] border border-[#2E6F5E]/40 text-[#1D5B4B] text-xs font-bold cursor-pointer"
+                  >
+                    Reset Team Round 3
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      setPendingReset({
                         label: `Full Single-Team Reset (${selectedTeamId})`,
                         payload: { action: 'resetTeam', reason: scoreReason },
                       })

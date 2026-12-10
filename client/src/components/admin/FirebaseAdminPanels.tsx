@@ -282,10 +282,28 @@ export function CheckpointsPanel({
         {cp1Preview && (
           <div className="space-y-2">
             {cp1Preview.blocked && (
-              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
-                {cp1ElimInput >= cp1Preview.rows.length
-                  ? `Cannot eliminate ${cp1ElimInput} of ${cp1Preview.rows.length} teams — lower the Eliminate Bottom count above.`
-                  : `Finalization blocked: ${cp1Preview.pendingCount} team(s) still pending${cp1Preview.tieDetected ? ' or cutoff tie detected' : ''}. Increase "Eliminate Bottom" to eliminate pending teams or enable "Allow advancing incomplete teams" above.`}
+              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {cp1ElimInput >= cp1Preview.rows.length
+                    ? `Cannot eliminate ${cp1ElimInput} of ${cp1Preview.rows.length} teams — lower the Eliminate Bottom count above.`
+                    : `Finalization blocked: ${cp1Preview.pendingCount} team(s) still pending${cp1Preview.tieDetected ? ' or cutoff tie detected' : ''}. Increase "Eliminate Bottom" to eliminate pending teams or enable "Allow advancing incomplete teams" above.`}
+                </span>
+                {cp1Preview.pendingCount > 0 && cp1Preview.pendingCount < cp1Preview.rows.length && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const val = cp1Preview.pendingCount;
+                      setCp1ElimTouched(true);
+                      setCp1ElimInput(val);
+                      setCp1RankPendingLast(true);
+                      void loadPreview(1, { elimCount: val, rankLast: true });
+                    }}
+                    className="px-3 py-1 rounded-lg bg-[#B4232C] text-white text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    Eliminate All {cp1Preview.pendingCount} Pending &amp; Unlock
+                  </button>
+                )}
               </div>
             )}
             <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">
@@ -450,10 +468,28 @@ export function CheckpointsPanel({
               </span>
             </div>
             {cp2Preview.blocked && (
-              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold">
-                {cp2ElimInput >= cp2Preview.rows.length
-                  ? `Cannot eliminate ${cp2ElimInput} of ${cp2Preview.rows.length} teams — lower the Eliminate Bottom count above.`
-                  : `Finalization blocked: ${cp2Preview.pendingCount} team(s) still working on 25/25${cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}. Increase "Eliminate Bottom" to eliminate pending teams or enable "Allow advancing incomplete teams" above.`}
+              <div className="p-3 rounded-lg bg-[#FEECEC] text-[#B4232C] text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {cp2ElimInput >= cp2Preview.rows.length
+                    ? `Cannot eliminate ${cp2ElimInput} of ${cp2Preview.rows.length} teams — lower the Eliminate Bottom count above.`
+                    : `Finalization blocked: ${cp2Preview.pendingCount} team(s) still working on 25/25${cp2Preview.tieDetected ? ' or cutoff tie detected' : ''}. Eliminate all pending teams or enable "Allow advancing incomplete teams" to unlock Confirm Checkpoint 2.`}
+                </span>
+                {cp2Preview.pendingCount > 0 && cp2Preview.pendingCount < cp2Preview.rows.length && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const val = cp2Preview.pendingCount;
+                      setCp2ElimTouched(true);
+                      setCp2ElimInput(val);
+                      setCp2RankPendingLast(true);
+                      void loadPreview(2, { elimCount: val, rankLast: true });
+                    }}
+                    className="px-3 py-1 rounded-lg bg-[#B4232C] text-white text-[11px] font-bold cursor-pointer shrink-0"
+                  >
+                    Eliminate All {cp2Preview.pendingCount} Pending &amp; Unlock
+                  </button>
+                )}
               </div>
             )}
             <div className="overflow-x-auto border border-[#EFE7D6] rounded-xl">

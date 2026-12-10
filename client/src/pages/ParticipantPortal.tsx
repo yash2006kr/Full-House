@@ -178,9 +178,17 @@ export function ParticipantPortal() {
         setWorkspaceError(null);
 
         if (prev === 'CP1_WAIT' && validated.stage === 'OPEN') {
-          pushToast('success', 'Checkpoint 1 Qualified! All remaining 15 tasks are unlocked.');
+          pushToast('success', 'Checkpoint 1 Qualified! All 12 fun tasks are unlocked.');
         } else if (prev && prev !== 'REVEAL' && validated.stage === 'REVEAL') {
-          pushToast('success', 'Round 3 Poster Reveal unlocked!');
+          pushToast('success', 'Round 3 Poster Reveal started!');
+        } else if (prev && prev !== 'UNLOCK' && validated.stage === 'UNLOCK') {
+          pushToast('info', 'Round 1 has been restarted by the organizer.');
+        } else if (
+          prev &&
+          ['CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE', 'REVEAL', 'FINISHED', 'ELIMINATED'].includes(prev) &&
+          validated.stage === 'SEQUENTIAL'
+        ) {
+          pushToast('info', 'Round 2 has been restarted by the organizer.');
         } else if (prev && prev !== 'ELIMINATED' && validated.stage === 'ELIMINATED') {
           pushToast('error', validated.eliminationReason || 'Team eliminated at checkpoint.');
         }
@@ -188,7 +196,7 @@ export function ParticipantPortal() {
         if (validated.stage === 'UNLOCK') setViewTab('ROUND1');
         else if (validated.stage === 'REVEAL' || validated.stage === 'FINISHED') setViewTab('ROUND3');
         else if (['SEQUENTIAL', 'CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE'].includes(validated.stage)) {
-          setViewTab((cur) => (cur === 'ROUND1' && prev === 'UNLOCK' ? 'ROUND2' : cur === 'ROUND3' ? 'ROUND2' : 'ROUND2'));
+          setViewTab('ROUND2');
         }
       },
       (err) => {

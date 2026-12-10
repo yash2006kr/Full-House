@@ -234,19 +234,35 @@ test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independen
     assert.equal(t.stage, 'REVEAL');
     assert.equal(new Set(t.board).size, 16);
     assert.notDeepEqual(t.board, canonicalOrder);
-    await h.player(i, 'board', { board: canonicalOrder, revision: 0 });
+    await h.player(i, 'board', { board: canonicalOrder, revision: t.boardRevision });
   }
   // Simultaneous submit by 3 teams -> strictly 1st Winner and 2nd Runner-Up only
   await Promise.all([
-    h.player(0, 'submit', { revision: 1 }),
-    h.player(1, 'submit', { revision: 1 }),
-    h.player(2, 'submit', { revision: 1 }),
+    h.player(0, 'submit', { revision: h.team(0).boardRevision }),
+    h.player(1, 'submit', { revision: h.team(1).boardRevision }),
+    h.player(2, 'submit', { revision: h.team(2).boardRevision }),
   ]);
   const awards = h.db.get('runs/' + h.run()).awards;
   assert.deepEqual(awards.map((x) => x.rank), [1, 2]);
   assert.equal(h.team(0).place, 1);
   assert.equal(h.team(1).place, 2);
   assert.equal(h.team(2).place, null);
+
+  // Global Restart Round 3/2/1 resumes RUNNING even from COMPLETED and pushes teams directly into the restarted round
+  await h.call('host', 'globalRestartRound', { round: 3, reason: 'Replay Round 3' });
+  assert.equal(h.db.get('runs/' + h.run()).status, 'RUNNING');
+  assert.equal(h.team(0).stage, 'REVEAL');
+  assert.equal(h.db.get('runs/' + h.run()).awards.length, 0);
+
+  await h.call('host', 'globalRestartRound', { round: 2, reason: 'Replay Round 2' });
+  assert.equal(h.db.get('runs/' + h.run()).status, 'RUNNING');
+  assert.equal(h.team(0).stage, 'SEQUENTIAL');
+  assert.equal(h.team(0).completed.length, 0);
+
+  await h.call('host', 'globalRestartRound', { round: 1, reason: 'Replay Round 1' });
+  assert.equal(h.db.get('runs/' + h.run()).status, 'RUNNING');
+  assert.equal(h.team(0).stage, 'UNLOCK');
+  assert.equal(h.team(0).solved.length, 0);
 });
 
 test('unapproved tie and incomplete policy hold eliminations', () => {
