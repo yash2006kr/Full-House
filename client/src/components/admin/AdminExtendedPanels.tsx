@@ -828,12 +828,6 @@ export function TeamRecoveryPanel({
                     </button>
                   )}
                 </div>
-                {workspace?.stationOrder && (
-                  <div className="pt-2 border-t border-[#EFE7D6] text-xs">
-                    <div className="font-bold text-[#5A6E7E] mb-1">Assigned 6-Station Route:</div>
-                    <div className="font-mono text-[11px] text-[#004B59]">{workspace.stationOrder.join(' → ')}</div>
-                  </div>
-                )}
                 <div className="pt-2 border-t border-[#EFE7D6] space-y-2">
                   <div className="text-[11px] font-extrabold uppercase tracking-wider text-[#17364C]">
                     Level 3 — Direct Stage Transition (Apply State)
@@ -1540,7 +1534,7 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                   <div key={t.id} className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-4 text-xs space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-extrabold text-[#17364C]">
-                        {t.id} — {t.title} {idx < 10 ? '(Sequential Pre-CP1)' : '(Post-CP1 Open)'}
+                        {t.id} — {t.title} {idx < 13 ? '(Sequential Pre-CP1)' : '(Post-CP1 Open)'}
                       </span>
                       <div className="flex items-center gap-2">
                         {!previewParticipant && (
@@ -1548,7 +1542,7 @@ export function TasksAndRiddlesPanel({ roster }: { roster: RosterTeamRow[] }) {
                             Key: {t.answers.join(' / ')}
                           </span>
                         )}
-                        {editing && bank.technical.length > 10 && (
+                        {editing && bank.technical.length > 13 && (
                           <button
                             type="button"
                             onClick={() => setBank({ ...bank, technical: bank.technical.filter((_, i) => i !== idx) })}

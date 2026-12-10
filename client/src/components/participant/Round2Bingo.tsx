@@ -75,8 +75,8 @@ export function Round2Bingo({
   }, [team.fragments]);
 
   const cp2TimerMs = useMemo(() => {
-    if (event.cp2Started === null) return null;
     if (team.cp2Elapsed !== null) return team.cp2Elapsed;
+    if (event.cp2Started === null) return null;
     const totalRunElapsed = computeRunElapsedMs(event, nowTick);
     return Math.max(0, totalRunElapsed - event.cp2Started);
   }, [event, team.cp2Elapsed, nowTick]);
@@ -171,23 +171,23 @@ export function Round2Bingo({
               </span>
               {team.stage === 'SEQUENTIAL' && (
                 <span className="px-2.5 py-0.5 rounded-full bg-[#FFF6DB] border border-[#D9AE39]/50 text-[#8F6510] text-[11px] font-bold">
-                  Phase 1: Sequential T01–T10
+                  Phase 1: Sequential T01–T13
                 </span>
               )}
               {team.stage === 'OPEN' && (
                 <span className="px-2.5 py-0.5 rounded-full bg-[#E8F5EF] border border-[#2E6F5E]/30 text-[#1D5B4B] text-[11px] font-bold">
-                  Phase 2: All 15 Open Tasks
+                  Phase 2: All 12 Fun Tasks Open
                 </span>
               )}
             </div>
             <h2 className="text-base sm:text-lg font-bold text-[#17364C]">
               {team.stage === 'SEQUENTIAL'
-                ? 'Complete T01 to T10 in order to reach Checkpoint 1'
+                ? 'Complete T01 to T13 in order to reach Checkpoint 1'
                 : isWaitingCp1
                   ? 'Checkpoint 1 reached — waiting for organizer qualification decision'
                   : isCp2Complete
                     ? 'Checkpoint 2 Complete — Awaiting Round 3 clearance from organizer'
-                    : 'Complete remaining technical & QR-verified fun tasks (any order)'}
+                    : 'All 12 QR-verified fun tasks are unlocked in any order'}
             </h2>
           </div>
 
@@ -237,7 +237,7 @@ export function Round2Bingo({
           <div>
             <h3 className="text-base font-bold text-[#17364C]">Checkpoint 1 Reached!</h3>
             <p className="text-xs sm:text-sm text-[#4E6272] mt-0.5 leading-relaxed">
-              Your T10 completion time is recorded ({formatDurationMs(team.cp1Elapsed)}). The remaining 15 tasks unlock automatically when the organizer confirms Checkpoint 1.
+              Your T13 completion time is recorded ({formatDurationMs(team.cp1Elapsed)}). All 12 physical fun tasks unlock automatically when the organizer confirms Checkpoint 1.
             </p>
           </div>
         </div>
@@ -255,36 +255,7 @@ export function Round2Bingo({
           <div>
             <h3 className="text-base font-extrabold text-[#1D5B4B]">Checkpoint 1 Qualified — Phase 2 Open!</h3>
             <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
-              Technical tasks T11–T13 are open in any order. Complete your 6 physical stations consecutively in your assigned team route:
-            </p>
-            {Array.isArray(team.stationOrder) && team.stationOrder.length > 0 && (
-              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
-                {team.stationOrder.map((st, idx) => {
-                  const isCurrent = team.activeStation === st;
-                  return (
-                    <span key={st} className="inline-flex items-center gap-1">
-                      <span
-                        className={`px-2 py-0.5 rounded-full border ${
-                          isCurrent
-                            ? 'bg-[#D9AE39] text-[#002D38] border-[#B88B1E]'
-                            : 'bg-white/90 text-[#1D5B4B] border-[#2E6F5E]/30'
-                        }`}
-                      >
-                        {idx + 1}. {st}
-                      </span>
-                      {idx < team.stationOrder!.length - 1 && <span className="text-[#2E6F5E]">→</span>}
-                    </span>
-                  );
-                })}
-              </div>
-            )}
-            <p className="text-[11px] text-[#24594B] mt-1.5">
-              {team.activeStation
-                ? `Next physical station: ${team.activeStation}`
-                : 'All 6 physical stations completed!'}
-              {event.cp2Started === null
-                ? ' • Note: Final 25th task completion unlocks once Admin starts Checkpoint 2.'
-                : ' • Checkpoint 2 timer is active — finishing your 25th task freezes your team timer independently!'}
+              All 12 QR-verified physical fun tasks (F01–F12) are unlocked at once in any order. Complete each activity with its station volunteer and finish all 25/25 tasks to reach Checkpoint 2!
             </p>
           </div>
         </div>

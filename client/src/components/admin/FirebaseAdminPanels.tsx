@@ -4,7 +4,6 @@ import {
   Download,
   FileUp,
   Flag,
-  Play,
   Puzzle,
   RefreshCw,
   Save,
@@ -151,19 +150,6 @@ export function CheckpointsPanel({
     }
   }
 
-  async function handleStartCp2Timer() {
-    if (!event?.runId) return;
-    setBusy(true);
-    try {
-      await callCommand({ action: 'startCP2', runId: event.runId });
-      pushToast('success', 'Checkpoint 2 per-team timing started!');
-    } catch (err) {
-      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to start Checkpoint 2');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const cp1ElimActiveCount = cp1Preview ? cp1Preview.rows.filter((r) => !r.qualified).length : cp1ElimInput;
   const cp2ElimActiveCount = cp2Preview ? cp2Preview.rows.filter((r) => !r.qualified).length : cp2ElimInput;
   const cp2QualActiveCount = cp2Preview ? cp2Preview.rows.filter((r) => r.qualified).length : Math.max(0, cp2KnownTotal - cp2ElimInput);
@@ -180,10 +166,10 @@ export function CheckpointsPanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
-              <Flag className="w-4 h-4 text-[#D9AE39]" /> Checkpoint 1 — Top Qualifiers after T10
+              <Flag className="w-4 h-4 text-[#D9AE39]" /> Checkpoint 1 — Top Qualifiers after T13
             </h3>
             <p className="text-xs text-[#5A6E7E]">
-              Ranks {cp1KnownTotal} active team(s) by elapsed time from Start Event until T10 completion. Bottom {cp1ElimActiveCount} will be eliminated.
+              Ranks {cp1KnownTotal} active team(s) by elapsed time from Start Event until T13 completion. Bottom {cp1ElimActiveCount} will be eliminated.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -339,26 +325,16 @@ export function CheckpointsPanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-extrabold text-[#17364C] flex items-center gap-2">
-              <Flag className="w-4 h-4 text-[#2E6F5E]" /> Checkpoint 2 — Explicit Start &amp; Per-Team Stop Timer
+              <Flag className="w-4 h-4 text-[#2E6F5E]" /> Checkpoint 2 — Final Cut after All 25 Tasks
             </h3>
             <p className="text-xs text-[#5A6E7E]">
-              Host explicitly starts Checkpoint 2. When each team finishes 25/25, only that team&apos;s CP2 timer stops. Bottom {cp2ElimActiveCount} of {cp2KnownTotal} will be eliminated before Round 3 Reveal.
+              Ranks teams upon completing all 25/25 tasks. Bottom {cp2ElimActiveCount} of {cp2KnownTotal} will be eliminated before Round 3 Reveal.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
-            {event?.cp1 && event?.cp2Started === null && !event?.cp2 && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleStartCp2Timer()}
-                className="px-4 py-2 rounded-lg bg-[#D9AE39] text-[#002D38] text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" /> Start Checkpoint 2
-              </button>
-            )}
             <button
               type="button"
-              disabled={busy || !event?.cp1 || event?.cp2Started === null || Boolean(event?.cp2)}
+              disabled={busy || !event?.cp1 || Boolean(event?.cp2)}
               onClick={() => void loadPreview(2)}
               className="px-3.5 py-2 rounded-lg bg-[#FFF9EE] border border-[#D9AE39] text-xs font-bold text-[#8F6510] cursor-pointer disabled:opacity-45"
             >
@@ -378,10 +354,10 @@ export function CheckpointsPanel({
         </div>
 
         <div className="text-xs font-semibold text-[#4E6272]">
-          Status: <strong>{event?.cp2 ? `FINALIZED (Round 3 Open)` : event?.cp2Started !== null ? 'ACTIVE — Independent Team Timers Running' : 'NOT STARTED YET'}</strong>
+          Status: <strong>{event?.cp2 ? `FINALIZED (Round 3 Open)` : event?.cp1 ? 'ACTIVE — Preview & Confirm Cutoff After 25/25 Completion' : 'WAITING FOR CHECKPOINT 1'}</strong>
         </div>
 
-        {!event?.cp2 && event?.cp1 && event?.cp2Started !== null && (
+        {!event?.cp2 && event?.cp1 && (
           <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3.5 flex flex-wrap items-center gap-3 text-xs">
             <label className="inline-flex items-center gap-2 font-bold text-[#17364C]">
               <span>Eliminate Bottom</span>

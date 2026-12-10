@@ -405,9 +405,9 @@ export function ParticipantPortal() {
   if (!session || !team || !publicEvent) {
     const schedule = [
       { time: '10:00 – 10:30 AM', activity: 'Round 1: UNLOCK', notes: 'Solve 5 sequential clues to assemble your 5-character Grid Code' },
-      { time: '10:30 – 11:15 AM', activity: 'Round 2: BINGO MAYHEM (Sequential T01–T10)', notes: 'Complete sequential technical tasks in Seminar Hall A-001' },
-      { time: '11:15 – 11:30 AM', activity: 'Checkpoint 1', notes: 'Elimination review & qualification to open 15 grid challenges' },
-      { time: '11:30 AM – 12:30 PM', activity: 'Open Grid & Checkpoint 2', notes: 'Complete remaining T11–T13 & QR-verified Fun tasks' },
+      { time: '10:30 – 11:15 AM', activity: 'Round 2: BINGO MAYHEM (Sequential T01–T13)', notes: 'Complete sequential technical tasks in Seminar Hall A-001' },
+      { time: '11:15 – 11:30 AM', activity: 'Checkpoint 1', notes: 'Elimination review & qualification to unlock all 12 fun challenges' },
+      { time: '11:30 AM – 12:30 PM', activity: 'Open Fun Grid & Checkpoint 2', notes: 'Complete all 12 QR-verified Fun tasks (F01–F12) in any order' },
       { time: '12:30 – 01:00 PM', activity: 'Round 3: THE REVEAL & Awards', notes: 'Swap fragments inside the 4×4 matrix to claim Winner & Runner-Up' },
     ];
 
@@ -560,7 +560,7 @@ export function ParticipantPortal() {
                 </div>
                 <h3 className="text-base font-extrabold text-[#17364C]">BINGO MAYHEM</h3>
                 <p className="text-xs sm:text-sm text-[#4E6272] leading-relaxed">
-                  Complete T01–T10 sequentially to reach Checkpoint 1, then complete remaining technical &amp; QR-verified fun tasks through Checkpoint 2!
+                  Complete T01–T13 sequentially to reach Checkpoint 1, then complete all 12 QR-verified fun tasks through Checkpoint 2!
                 </p>
               </div>
 

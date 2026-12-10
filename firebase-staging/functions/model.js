@@ -20,9 +20,9 @@ export const STATIONS = [
   { id: 'Library', label: 'Library', tasks: ['F01', 'F02'] },
   { id: 'Sports', label: 'Sports', tasks: ['F03', 'F04'] },
   { id: 'A001', label: 'A001', tasks: ['F05'] },
-  { id: 'SH1', label: 'SH1', tasks: ['F06', 'F07'] },
+  { id: 'SH1', label: 'SH1', tasks: ['F06', 'F12'] },
   { id: 'A004', label: 'A004', tasks: ['F08', 'F09', 'F10'] },
-  { id: 'Cafeteria', label: 'Cafeteria', tasks: ['F11', 'F12'] },
+  { id: 'Cafeteria', label: 'Cafeteria', tasks: ['F11', 'F07'] },
 ];
 
 export const DEFAULT_STATION_ORDER = STATIONS.map((s) => s.id);
@@ -105,26 +105,19 @@ export function activeStationInfo(team, bank) {
 export function currentTasks(team, run, bank) {
   const tasks = bank.tasks;
   if (team.stage === 'SEQUENTIAL') {
-    const seq = tasks.slice(0, 10);
+    const seq = tasks.slice(0, 13);
     const next = seq.find((t) => !team.completed.includes(t.id));
     return next ? [next] : [];
   }
   if (team.stage === 'OPEN') {
     const completed = new Set(team.completed || []);
-    const openTech = tasks.filter((t) => t.id.startsWith('T') && !completed.has(t.id));
-    const { nextTaskId } = activeStationInfo(team, bank);
-    const nextPhysical = nextTaskId ? tasks.filter((t) => t.id === nextTaskId) : [];
-    return [...openTech, ...nextPhysical];
+    return tasks.filter((t) => !completed.has(t.id));
   }
   return [];
 }
 
 export function finishTask(team, run, task, now, poster) {
   requireState(!team.completed.includes(task.id), 'Already complete');
-  requireState(
-    team.completed.length !== 24 || run.cp2Started !== null,
-    'Host must start Checkpoint 2 before final completion'
-  );
   team.completed.push(task.id);
   team.taskCompletedAt = { ...(team.taskCompletedAt || {}), [task.id]: now };
   team.score += run.policy.taskPoints;
@@ -132,7 +125,7 @@ export function finishTask(team, run, task, now, poster) {
   if (fragment && !team.fragments.includes(fragment.id)) {
     team.fragments.push(fragment.id);
   }
-  if (team.completed.length === 10) {
+  if (team.completed.length === 13) {
     team.cp1At = now;
     team.cp1Elapsed = elapsed(run, now);
     team.stage = run.cp1 ? 'OPEN' : 'CP1_WAIT';
@@ -143,8 +136,11 @@ export function finishTask(team, run, task, now, poster) {
       team.fragments.push(sealed.id);
     }
     team.cp2At = now;
-    team.cp2Elapsed = Math.max(0, elapsed(run, now) - (run.cp2Started ?? 0));
-    team.stage = 'CHECKPOINT_2_COMPLETE';
+    team.cp2Elapsed =
+      run.cp2Started !== null && run.cp2Started !== undefined
+        ? Math.max(0, elapsed(run, now) - run.cp2Started)
+        : elapsed(run, now);
+    team.stage = run.cp2 ? 'REVEAL' : 'CHECKPOINT_2_COMPLETE';
   }
 }
 
@@ -263,10 +259,10 @@ export function buildAll25Grid(team, run, bank) {
       id: task.id,
       index: idx,
       category: task.id.startsWith('T') ? 'TECHNICAL' : 'FUN',
-      sequentialOrder: idx < 10 ? idx + 1 : null,
+      sequentialOrder: idx < 13 ? idx + 1 : null,
       validationType: task.station ? 'PHYSICAL' : 'TEXT',
       status: isCompleted ? 'COMPLETED' : isAvailable ? 'AVAILABLE' : 'LOCKED',
-      title: canView ? task.title || task.id : idx < 10 ? `Tech #${idx + 1}` : task.id,
+      title: canView ? task.title || task.id : idx < 13 ? `Tech #${idx + 1}` : task.id,
       prompt: canView ? task.prompt : null,
       code: canView ? task.code || '' : '',
       station: canView ? task.station || null : null,

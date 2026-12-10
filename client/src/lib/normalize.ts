@@ -74,7 +74,7 @@ export function normalizePublicEvent(raw: unknown): PublicEventCurrent | null {
       tabSwitchPenaltyPoints: Number(pol.tabSwitchPenaltyPoints ?? 2),
       maxTabWarnings: Number(pol.maxTabWarnings ?? 3),
       qrMs: Number(pol.qrMs ?? 180000),
-      showPublicLeaderboard: Boolean(pol.showPublicLeaderboard),
+      showPublicLeaderboard: pol.showPublicLeaderboard !== false,
     },
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : undefined,
   };

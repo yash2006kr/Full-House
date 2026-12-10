@@ -52,7 +52,7 @@ function buildPublicEventSummary(run) {
       tabSwitchPenaltyPoints: run.policy?.tabSwitchPenaltyPoints ?? 2,
       maxTabWarnings: run.policy?.maxTabWarnings ?? 3,
       qrMs: run.policy?.qrMs ?? 180000,
-      showPublicLeaderboard: Boolean(run.policy?.showPublicLeaderboard),
+      showPublicLeaderboard: run.policy?.showPublicLeaderboard !== false,
     },
     updatedAt: Date.now(),
   };
@@ -208,7 +208,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
       tabSwitchPenaltyPoints,
       maxTabWarnings,
       maxAttempts,
-      showPublicLeaderboard: Boolean(p.showPublicLeaderboard),
+      showPublicLeaderboard: p.showPublicLeaderboard !== false,
     };
     const activeRun = current?.runId ? await tx.get('runs/' + current.runId) : null;
     tx.update('private/config', { policy: normalizedPolicy });
@@ -466,7 +466,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     if (tile && Array.isArray(target.fragments)) {
       target.fragments = target.fragments.filter((fid) => fid !== tile.id);
     }
-    if (target.completed.length < 10) {
+    if (target.completed.length < 13) {
       target.cp1At = null;
       target.cp1Elapsed = null;
       if (target.stage !== 'ELIMINATED') target.stage = 'SEQUENTIAL';
@@ -585,7 +585,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     const prevWarnings = target.warnings || 0;
     target.warnings = nextWarnings;
     if (target.stage === 'ELIMINATED' && String(target.eliminationReason || '').includes('warnings') && nextWarnings < (run.policy?.maxTabWarnings ?? 3)) {
-      target.stage = target.completed.length >= 25 && run.cp2 ? 'REVEAL' : target.completed.length >= 10 && run.cp1 ? 'OPEN' : target.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
+      target.stage = target.completed.length >= 25 && run.cp2 ? 'REVEAL' : target.completed.length >= 13 && run.cp1 ? 'OPEN' : target.solved.length >= 5 ? 'SEQUENTIAL' : 'UNLOCK';
       target.eliminationReason = null;
     }
     save(target);
@@ -719,9 +719,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
     for (let i = 0; i <= idx; i++) {
       const task = bank.tasks[i];
       if (!target.completed.includes(task.id)) {
-        if (i < 24 || run.cp2Started !== null) {
-          finishTask(target, run, task, now, poster);
-        }
+        finishTask(target, run, task, now, poster);
       }
     }
     save(target);
@@ -841,9 +839,9 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         ? 'REVEAL'
         : target.completed.length >= 25
           ? 'CHECKPOINT_2_COMPLETE'
-          : target.completed.length >= 10 && run.cp1
+          : target.completed.length >= 13 && run.cp1
             ? 'OPEN'
-            : target.completed.length >= 10
+            : target.completed.length >= 13
               ? 'CP1_WAIT'
               : target.solved.length >= 5
                 ? 'SEQUENTIAL'
@@ -911,7 +909,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
   if (action === 'preview' || action === 'confirm') {
     need(['RUNNING', 'PAUSED'].includes(run.status), 'Start the event first before running checkpoints');
     const n = input.number;
-    need(n === 1 ? !run.cp1 : n === 2 && run.cp1 && !run.cp2 && run.cp2Started !== null, 'Checkpoint unavailable');
+    need(n === 1 ? !run.cp1 : n === 2 && run.cp1 && !run.cp2, 'Checkpoint unavailable');
     const teams = await Promise.all(members.map((m) => tx.get(base + '/teams/' + m.id)));
     const override = {};
     if (Number.isInteger(input.elimCount) && input.elimCount >= 0) override.elimCount = input.elimCount;
@@ -931,7 +929,7 @@ export async function command(tx, actor, input, bank, now, hmacDigest) {
         t.stage = 'ELIMINATED';
         t.eliminationReason = `Eliminated at Checkpoint ${n} cutoff.`;
       } else if (n === 1) {
-        if (t.completed.length >= 10 || t.stage === 'CP1_WAIT') {
+        if (t.completed.length >= 13 || t.stage === 'CP1_WAIT') {
           t.stage = 'OPEN';
         }
       } else {

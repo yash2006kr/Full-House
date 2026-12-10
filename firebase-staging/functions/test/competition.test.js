@@ -176,12 +176,20 @@ test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independen
       await h.player(i, 'answer', { task: q.id, answer: q.answers[0] });
     }
     await h.player(i, 'unlock', { answer: set.map((q) => q.char).join('') });
-    // Cannot skip ahead to T11 while T01..T10 incomplete
+    // Cannot skip ahead to T11 while T01..T10 incomplete, and cannot unlock F01 before CP1
     await assert.rejects(h.player(i, 'answer', { task: 'T11', answer: '20' }));
+    await assert.rejects(h.player(i, 'qr', { task: 'F01' }), /Physical task unavailable/);
 
-    for (const t of bank.tasks.slice(0, 10)) {
+    for (const t of bank.tasks.slice(0, 13)) {
       assert.equal((await h.player(i, 'answer', { task: t.id, answer: 'incorrect' })).correct, false);
-      const validAns = i === 0 && t.id === 'T04' ? '15' : i === 0 && t.id === 'T09' ? '13 km southeast' : t.answers[0];
+      const validAns =
+        i === 0 && t.id === 'T04'
+          ? '15'
+          : i === 0 && t.id === 'T09'
+            ? '13 km southeast'
+            : t.id === 'T12'
+              ? 'i\ni\ni\ni\n'
+              : t.answers[0];
       assert.equal((await h.player(i, 'answer', { task: t.id, answer: validAns })).correct, true);
     }
     assert.equal(h.team(i).stage, 'CP1_WAIT');
@@ -194,41 +202,20 @@ test('30-team competition: 13 PDF/C tasks, Checkpoint 1, Checkpoint 2 independen
     assert.equal(p.rows.filter((r) => !r.qualified).length, 5);
   }
   await confirm(1);
-  // Verify CP2 tasks blocked from finishing before host starts CP2
-  await h.call('host', 'startCP2');
+  // After CP1, all 12 fun tasks (F01..F12) unlock simultaneously in any order, and all 25/25 finish without waiting for startCP2
   let firstStop;
   for (let i = 0; i < 25; i++) {
-    // 1. Technical T11..T13 in any order
-    const techOpen = bank.tasks.slice(10, 13);
-    if (i % 2) techOpen.reverse();
-    for (const t of techOpen) {
-      assert.equal((await h.player(i, 'answer', { task: t.id, answer: 'wrong' })).correct, false);
-      const ans = t.id === 'T12' ? 'i\ni\ni\ni\n' : t.answers[0];
-      assert.ok((await h.player(i, 'answer', { task: t.id, answer: ans })).correct);
-    }
-    // 2. Physical F01..F12 in team-specific consecutive stationOrder
-    const route = h.team(i).stationOrder;
-    assert.equal(route.length, 6);
-    if (i === 0) {
-      // Out-of-order station task must be rejected
-      const laterStation = route[1];
-      const laterTask = bank.tasks.find((x) => x.station === laterStation);
-      await assert.rejects(h.player(0, 'qr', { task: laterTask.id }), /Physical task unavailable/);
-    }
-    for (const stationId of route) {
-      const blockTasks = bank.tasks
-        .filter((x) => x.station === stationId)
-        .sort((a, b) => (a.stationOrder || 0) - (b.stationOrder || 0));
-      for (const t of blockTasks) {
-        const { token } = await h.player(i, 'qr', { task: t.id });
-        assert.match(token, /^FH1:[A-Z0-9]{8}\.[A-Z2-9]{16}$/);
-        if (t.station === 'Sports' && i === 0) {
-          // Wrong station volunteer gets UNAUTHORIZED without consuming QR
-          assert.equal((await h.call('volLibrary', 'scan', { token })).outcome, 'UNAUTHORIZED');
-        }
-        assert.equal((await h.call('helper', 'scan', { token })).outcome, 'APPROVED');
-        assert.equal((await h.call('helper', 'scan', { token })).outcome, 'ALREADY_APPROVED');
+    const funTasks = bank.tasks.slice(13);
+    if (i % 2) funTasks.reverse();
+    for (const t of funTasks) {
+      const { token } = await h.player(i, 'qr', { task: t.id });
+      assert.match(token, /^FH1:[A-Z0-9]{8}\.[A-Z2-9]{16}$/);
+      if (t.station === 'Sports' && i === 0) {
+        // Wrong station volunteer gets UNAUTHORIZED without consuming QR
+        assert.equal((await h.call('volLibrary', 'scan', { token })).outcome, 'UNAUTHORIZED');
       }
+      assert.equal((await h.call('helper', 'scan', { token })).outcome, 'APPROVED');
+      assert.equal((await h.call('helper', 'scan', { token })).outcome, 'ALREADY_APPROVED');
     }
     assert.equal(h.team(i).stage, 'CHECKPOINT_2_COMPLETE');
     assert.equal(h.team(i).completed.length, 25);
