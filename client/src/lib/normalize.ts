@@ -1,251 +1,142 @@
-import type { BrandingConfig, Checkpoint2Policy, LeaderboardPayload, PenaltyPolicyConfig, TeamFullState } from '../types';
+import type { BrandConfig, PublicEventCurrent, StandingEntry, TeamWorkspace } from '../types';
 
-export const DEFAULT_BRANDING: BrandingConfig = {
-  title: 'FULL HOUSE',
+export const DEFAULT_BRAND: BrandConfig = {
+  name: 'FULL HOUSE',
   tagline: 'FILL EVERY BOX TO CLAIM THE HOUSE!',
-  supportingTagline: 'Three rounds. One mystery poster.',
-  subtitle: 'Christmas Fest 2026',
-  institution: 'Don Bosco Institute of Technology',
-  department: 'Department of Computer Science and Engineering',
-  association: 'AWS Student Builder Group',
-  eventDate: 'Thursday, 10 December 2026',
-  startTime: '10:00 AM IST',
-  scheduleSummary: '9:30 AM – 2:00 PM',
-  venue: 'SH001',
-  workingVenueNote: 'Keep this portal open on your primary device. Do not switch tabs during active rounds.',
-  coordinator: 'Department Event Committee',
-  incidentBriefing:
-    'Solve Round 1 riddles to unlock the 5×5 Bingo board, complete technical & station tasks, and reassemble the 16-fragment poster!',
-  rulesSummary: [],
-  timezone: 'Asia/Kolkata',
-  schedule: [],
+  supportingTagline: 'THREE ROUNDS. ONE MYSTERY POSTER.',
+  subtitle: 'Carnival 2026',
+  venue: 'Seminar Hall A-001',
+  schedule: '10 December 2026 | 10:00 AM – 01:00 PM IST',
+  institution: 'DON BOSCO INSTITUTE OF TECHNOLOGY',
+  department: 'DEPARTMENT OF COMPUTER SCIENCE & ENGINEERING',
+  host: 'AWS STUDENT BUILDERS GROUP',
 };
 
-export interface PublicInfo {
-  serverTime: string;
-  event: {
-    id: string;
-    name: string;
-    status: string;
-    displayStatus?: string;
-    countdownToStartMs?: number;
-    checkpointStatus: string;
-    checkpoint2Status: string;
-    startedAt: string | null;
-    pausedAt?: string | null;
-    totalPausedMs?: number;
-    elapsedMs?: number;
-    remainingMs: number;
-    winnerTeamId: string | null;
-    teamCount: number;
-    penalties?: PenaltyPolicyConfig;
-    branding: BrandingConfig;
-    timers: {
-      totalDurationMinutes: number;
-      checkpointDeadlineMinutes: number;
-      round1LabelDurationMin: number;
-      round2LabelDurationMin: number;
-      round3LabelDurationMin: number;
-      scheduledStartAt: string | null;
-    };
-  };
+function asObj(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-function asRecord(val: unknown): Record<string, unknown> | null {
-  return val && typeof val === 'object' && !Array.isArray(val) ? (val as Record<string, unknown>) : null;
+function strOr(v: unknown, fallback: string): string {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : fallback;
 }
 
-function pickStr(val: unknown, fallback: string): string {
-  return typeof val === 'string' && val.trim().length > 0 ? val : fallback;
-}
-
-export function normalizeBranding(raw: unknown): BrandingConfig {
-  const rec = asRecord(raw) || {};
-  return {
-    title: pickStr(rec.title, DEFAULT_BRANDING.title),
-    tagline: pickStr(rec.tagline, DEFAULT_BRANDING.tagline),
-    supportingTagline: pickStr(rec.supportingTagline, DEFAULT_BRANDING.supportingTagline),
-    subtitle: pickStr(rec.subtitle, DEFAULT_BRANDING.subtitle),
-    institution: pickStr(rec.institution, DEFAULT_BRANDING.institution),
-    department: pickStr(rec.department, DEFAULT_BRANDING.department),
-    association: pickStr(rec.association, DEFAULT_BRANDING.association),
-    eventDate: pickStr(rec.eventDate, DEFAULT_BRANDING.eventDate),
-    startTime: pickStr(rec.startTime, DEFAULT_BRANDING.startTime),
-    scheduleSummary: pickStr(rec.scheduleSummary, DEFAULT_BRANDING.scheduleSummary),
-    venue: pickStr(rec.venue, DEFAULT_BRANDING.venue),
-    workingVenueNote: pickStr(rec.workingVenueNote, DEFAULT_BRANDING.workingVenueNote),
-    coordinator: pickStr(rec.coordinator, DEFAULT_BRANDING.coordinator),
-    incidentBriefing: pickStr(rec.incidentBriefing, DEFAULT_BRANDING.incidentBriefing),
-    rulesSummary: Array.isArray(rec.rulesSummary)
-      ? rec.rulesSummary.filter((r): r is string => typeof r === 'string')
-      : DEFAULT_BRANDING.rulesSummary,
-    timezone: pickStr(rec.timezone, DEFAULT_BRANDING.timezone),
-    schedule: Array.isArray(rec.schedule)
-      ? rec.schedule
-          .map((s) => asRecord(s))
-          .filter((s): s is Record<string, unknown> => Boolean(s))
-          .map((s) => ({
-            time: typeof s.time === 'string' ? s.time : '',
-            activity: typeof s.activity === 'string' ? s.activity : '',
-            notes: typeof s.notes === 'string' ? s.notes : '',
-          }))
-      : DEFAULT_BRANDING.schedule,
-  };
-}
-
-export function resolveEventBranding(
-  primary?: { event?: { branding?: unknown } | null } | null,
-  secondary?: { event?: { branding?: unknown } | null } | null
-): BrandingConfig {
-  const rawPrimary = primary?.event ? primary.event.branding : undefined;
-  const rawSecondary = secondary?.event ? secondary.event.branding : undefined;
-  return normalizeBranding(rawPrimary ?? rawSecondary);
-}
-
-export function validatePublicInfo(raw: unknown): PublicInfo | null {
-  const root = asRecord(raw);
-  if (!root) return null;
-  const evRaw = root.event;
-  const ev = Array.isArray(evRaw) ? asRecord(evRaw[0]) : asRecord(evRaw);
-  if (!ev || typeof ev.id !== 'string' || typeof ev.status !== 'string') {
-    return null;
+export function toMillis(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (v && typeof v === 'object') {
+    const rec = v as { toMillis?: () => number; seconds?: number; nanoseconds?: number };
+    if (typeof rec.toMillis === 'function') {
+      const n = rec.toMillis();
+      return Number.isFinite(n) ? n : null;
+    }
+    if (typeof rec.seconds === 'number') {
+      return rec.seconds * 1000 + Math.floor((rec.nanoseconds || 0) / 1e6);
+    }
   }
+  return null;
+}
 
-  const timersRaw = asRecord(ev.timers) || {};
+export function normalizeBrand(raw: unknown): BrandConfig {
+  const r = asObj(raw) || {};
   return {
-    serverTime: typeof root.serverTime === 'string' ? root.serverTime : new Date().toISOString(),
-    event: {
-      id: ev.id,
-      name: pickStr(ev.name, 'FULL HOUSE'),
-      status: ev.status,
-      displayStatus: typeof ev.displayStatus === 'string' ? ev.displayStatus : undefined,
-      countdownToStartMs: typeof ev.countdownToStartMs === 'number' ? ev.countdownToStartMs : undefined,
-      checkpointStatus: typeof ev.checkpointStatus === 'string' ? ev.checkpointStatus : 'OPEN',
-      checkpoint2Status: typeof ev.checkpoint2Status === 'string' ? ev.checkpoint2Status : 'OPEN',
-      startedAt: typeof ev.startedAt === 'string' ? ev.startedAt : null,
-      pausedAt: typeof ev.pausedAt === 'string' ? ev.pausedAt : null,
-      totalPausedMs: typeof ev.totalPausedMs === 'number' ? ev.totalPausedMs : 0,
-      elapsedMs: typeof ev.elapsedMs === 'number' ? ev.elapsedMs : 0,
-      remainingMs: typeof ev.remainingMs === 'number' ? ev.remainingMs : 0,
-      winnerTeamId: typeof ev.winnerTeamId === 'string' ? ev.winnerTeamId : null,
-      teamCount: typeof ev.teamCount === 'number' ? ev.teamCount : 0,
-      penalties: (asRecord(ev.penalties) as unknown as PenaltyPolicyConfig) || undefined,
-      branding: normalizeBranding(ev.branding),
-      timers: {
-        totalDurationMinutes: Number(timersRaw.totalDurationMinutes || 180),
-        checkpointDeadlineMinutes: Number(timersRaw.checkpointDeadlineMinutes || 90),
-        round1LabelDurationMin: Number(timersRaw.round1LabelDurationMin || 30),
-        round2LabelDurationMin: Number(timersRaw.round2LabelDurationMin || 120),
-        round3LabelDurationMin: Number(timersRaw.round3LabelDurationMin || 30),
-        scheduledStartAt: typeof timersRaw.scheduledStartAt === 'string' ? timersRaw.scheduledStartAt : null,
-      },
-    },
+    name: strOr(r.name, DEFAULT_BRAND.name),
+    tagline: strOr(r.tagline, DEFAULT_BRAND.tagline),
+    supportingTagline: strOr(r.supportingTagline, DEFAULT_BRAND.supportingTagline),
+    subtitle: strOr(r.subtitle, DEFAULT_BRAND.subtitle),
+    venue: strOr(r.venue, DEFAULT_BRAND.venue),
+    schedule: strOr(r.schedule, DEFAULT_BRAND.schedule),
+    institution: strOr(r.institution, DEFAULT_BRAND.institution),
+    department: strOr(r.department, DEFAULT_BRAND.department),
+    host: strOr(r.host, DEFAULT_BRAND.host),
   };
 }
 
-export function validateTeamFullState(raw: unknown): TeamFullState | null {
-  const root = asRecord(raw);
-  if (!root) return null;
-  const evRaw = root.event;
-  const ev = Array.isArray(evRaw) ? asRecord(evRaw[0]) : asRecord(evRaw);
-  const team = asRecord(root.team);
-  const round1 = asRecord(root.round1);
-  const round2 = asRecord(root.round2);
-  const round3 = asRecord(root.round3);
+export function normalizePublicEvent(raw: unknown): PublicEventCurrent | null {
+  const r = asObj(raw);
+  if (!r || typeof r.runId !== 'string' || !r.runId) return null;
+  const pol = asObj(r.policySummary) || {};
+  return {
+    runId: r.runId,
+    shortCode: typeof r.shortCode === 'string' ? r.shortCode : r.runId.slice(0, 8).toUpperCase(),
+    status: (typeof r.status === 'string' ? r.status : 'PREPARED') as PublicEventCurrent['status'],
+    event: normalizeBrand(r.event),
+    startedAt: typeof r.startedAt === 'number' ? r.startedAt : null,
+    pausedAt: typeof r.pausedAt === 'number' ? r.pausedAt : null,
+    pausedMs: typeof r.pausedMs === 'number' ? r.pausedMs : 0,
+    cp1: Boolean(r.cp1),
+    cp2: Boolean(r.cp2),
+    cp2Started: typeof r.cp2Started === 'number' ? r.cp2Started : null,
+    cp2StartedAt: typeof r.cp2StartedAt === 'number' ? r.cp2StartedAt : null,
+    posterVersion: typeof r.posterVersion === 'string' ? r.posterVersion : null,
+    awards: Array.isArray(r.awards) ? (r.awards as PublicEventCurrent['awards']) : [],
+    policySummary: {
+      cp1ElimCount: Number(pol.cp1ElimCount ?? 5),
+      cp2ElimCount: Number(pol.cp2ElimCount ?? 5),
+      tabSwitchPenaltyPoints: Number(pol.tabSwitchPenaltyPoints ?? 2),
+      maxTabWarnings: Number(pol.maxTabWarnings ?? 3),
+      qrMs: Number(pol.qrMs ?? 180000),
+      showPublicLeaderboard: pol.showPublicLeaderboard !== false,
+    },
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : undefined,
+  };
+}
 
+export function validateTeamWorkspace(raw: unknown, expectedRunId?: string | null): TeamWorkspace | null {
+  const r = asObj(raw);
   if (
-    !ev ||
-    typeof ev.id !== 'string' ||
-    typeof ev.status !== 'string' ||
-    !team ||
-    typeof team.id !== 'string' ||
-    typeof team.state !== 'string' ||
-    !round1 ||
-    !Array.isArray(round1.dossiers) ||
-    !round2 ||
-    !Array.isArray(round2.tasks) ||
-    !round3 ||
-    !Array.isArray(round3.fragments) ||
-    !Array.isArray(round3.placements)
+    !r ||
+    typeof r.id !== 'string' ||
+    typeof r.runId !== 'string' ||
+    typeof r.stage !== 'string' ||
+    !Array.isArray(r.round1Dossiers) ||
+    !Array.isArray(r.grid)
   ) {
     return null;
   }
-
-  const base = root as unknown as TeamFullState;
-  const timersRaw = asRecord(ev.timers) || {};
-  const gameplayRaw = asRecord(ev.gameplay) || {};
-  const feedbackRaw = asRecord(ev.feedbackConfig) || {};
-
+  if (expectedRunId && r.runId !== expectedRunId) {
+    return null;
+  }
   return {
-    ...base,
-    serverTime: typeof root.serverTime === 'string' ? root.serverTime : new Date().toISOString(),
-    event: {
-      ...base.event,
-      branding: normalizeBranding(ev.branding),
-      timers: {
-        totalDurationMinutes: Number(timersRaw.totalDurationMinutes || 180),
-        checkpointDeadlineMinutes: Number(timersRaw.checkpointDeadlineMinutes || 90),
-        round1LabelDurationMin: Number(timersRaw.round1LabelDurationMin || 30),
-        round2LabelDurationMin: Number(timersRaw.round2LabelDurationMin || 120),
-        round3LabelDurationMin: Number(timersRaw.round3LabelDurationMin || 30),
-        scheduledStartAt: typeof timersRaw.scheduledStartAt === 'string' ? timersRaw.scheduledStartAt : null,
-      },
-      gameplay: {
-        allowFragmentRotation: Boolean(gameplayRaw.allowFragmentRotation),
-        stopSubmissionsAfterWinner: gameplayRaw.stopSubmissionsAfterWinner !== false,
-        eliminationCount: Number(gameplayRaw.eliminationCount ?? 5),
-        winnerPolicyMode:
-          gameplayRaw.winnerPolicyMode === 'HOST_CONFIRMED_VERBAL'
-            ? 'HOST_CONFIRMED_VERBAL'
-            : 'DIGITAL_FIRST_VALID',
-        checkpoint2: (asRecord(gameplayRaw.checkpoint2) as unknown as Checkpoint2Policy) || {
-          enabled: false,
-          triggerMode: 'ON_25_COMPLETE',
-          rankingRule: 'ELAPSED_TIME_25',
-          eliminationCount: 5,
-          approvedByOrganizer: false,
-        },
-        penalties: (asRecord(gameplayRaw.penalties) as unknown as PenaltyPolicyConfig) || undefined,
-      },
-      feedbackConfig: {
-        enabled: Boolean(feedbackRaw.enabled),
-        mandatory: Boolean(feedbackRaw.mandatory),
-        title: typeof feedbackRaw.title === 'string' ? feedbackRaw.title : 'Event Feedback',
-        questions: Array.isArray(feedbackRaw.questions)
-          ? (feedbackRaw.questions as TeamFullState['event']['feedbackConfig']['questions'])
-          : [],
-      },
-    },
+    ...(r as unknown as TeamWorkspace),
+    solved: Array.isArray(r.solved) ? (r.solved as string[]) : [],
+    completed: Array.isArray(r.completed) ? (r.completed as string[]) : [],
+    fragments: Array.isArray(r.fragments) ? (r.fragments as string[]) : [],
+    board: Array.isArray(r.board) ? (r.board as string[]) : [],
+    score: typeof r.score === 'number' ? r.score : 0,
+    warnings: typeof r.warnings === 'number' ? r.warnings : 0,
+    retries: typeof r.retries === 'number' ? r.retries : 0,
+    boardRevision: typeof r.boardRevision === 'number' ? r.boardRevision : 0,
   };
 }
 
-export function validateLeaderboardPayload(raw: unknown): LeaderboardPayload | null {
-  const root = asRecord(raw);
-  if (!root || !Array.isArray(root.teams)) return null;
-  const evRaw = root.event;
-  const ev = Array.isArray(evRaw) ? asRecord(evRaw[0]) : asRecord(evRaw);
-  if (!ev || typeof ev.id !== 'string' || typeof ev.status !== 'string') {
-    return null;
-  }
-
-  const base = root as unknown as LeaderboardPayload;
-  const b = normalizeBranding(ev.branding);
+export function normalizeStanding(raw: unknown): StandingEntry | null {
+  const r = asObj(raw);
+  if (!r || typeof r.id !== 'string' || typeof r.name !== 'string') return null;
   return {
-    ...base,
-    serverTime: typeof root.serverTime === 'string' ? root.serverTime : new Date().toISOString(),
-    event: {
-      ...base.event,
-      branding: {
-        title: b.title,
-        tagline: b.tagline,
-        supportingTagline: b.supportingTagline,
-        subtitle: b.subtitle,
-        department: b.department,
-        association: b.association,
-        venue: b.venue,
-      },
-    },
-    recentQrScans: Array.isArray(root.recentQrScans) ? (root.recentQrScans as LeaderboardPayload['recentQrScans']) : [],
-    recentActivity: Array.isArray(root.recentActivity) ? (root.recentActivity as LeaderboardPayload['recentActivity']) : [],
+    id: r.id,
+    name: r.name,
+    set: typeof r.set === 'string' ? r.set : undefined,
+    stage: (typeof r.stage === 'string' ? r.stage : 'UNLOCK') as StandingEntry['stage'],
+    ready: Boolean(r.ready),
+    score: typeof r.score === 'number' ? r.score : 0,
+    warnings: typeof r.warnings === 'number' ? r.warnings : 0,
+    retries: typeof r.retries === 'number' ? r.retries : 0,
+    place: typeof r.place === 'number' ? r.place : null,
+    cp1At: typeof r.cp1At === 'number' ? r.cp1At : null,
+    cp1Elapsed: typeof r.cp1Elapsed === 'number' ? r.cp1Elapsed : null,
+    cp2At: typeof r.cp2At === 'number' ? r.cp2At : null,
+    cp2Elapsed: typeof r.cp2Elapsed === 'number' ? r.cp2Elapsed : null,
+    finishedAt: typeof r.finishedAt === 'number' ? r.finishedAt : null,
+    lastActivity: typeof r.lastActivity === 'number' ? r.lastActivity : null,
+    count: typeof r.count === 'number' ? r.count : 0,
+    fragmentsCount: typeof r.fragmentsCount === 'number' ? r.fragmentsCount : 0,
+    solvedCount: typeof r.solvedCount === 'number' ? r.solvedCount : 0,
   };
+}
+
+export function computeRunElapsedMs(ev: Pick<PublicEventCurrent, 'status' | 'startedAt' | 'pausedAt' | 'pausedMs'> | null, nowMs: number): number {
+  if (!ev || !ev.startedAt) return 0;
+  if (ev.status === 'PAUSED' && ev.pausedAt !== null) {
+    return Math.max(0, ev.pausedAt - ev.startedAt - (ev.pausedMs || 0));
+  }
+  return Math.max(0, nowMs - ev.startedAt - (ev.pausedMs || 0));
 }

@@ -1,134 +1,88 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  Activity,
-  Award,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Clock,
-  EyeOff,
-  Home,
-  MapPin,
-  Medal,
-  Puzzle,
-  QrCode,
-  Trophy,
-  Users,
-} from 'lucide-react';
-import type { LeaderboardPayload } from '../types';
-import { apiRequest } from '../lib/api';
-import { computeAuthoritativeClock, formatDurationMs, formatIstTime, formatLocalTime } from '../lib/time';
-import { useRealtime } from '../lib/useRealtime';
-import { normalizeBranding, validateLeaderboardPayload } from '../lib/normalize';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, doc, getDoc, onSnapshot } from 'firebase/firestore';
+import { Award, Clock, Home, Lock, MapPin, Trophy, Users } from 'lucide-react';
+import { getFirebaseAuth, getFirestoreDb } from '../lib/firebase';
+import { useFirestoreEvent } from '../lib/useFirestoreEvent';
+import { computeRunElapsedMs, normalizeBrand, normalizeStanding } from '../lib/normalize';
+import { formatDurationMs } from '../lib/time';
 import { ConnectivityBadge } from '../components/ConnectivityBadge';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { CandyCaneStripe, InstitutionalLogos, SnowflakeIcon } from '../components/FestiveArt';
+import type { StandingEntry } from '../types';
 
 export function PublicLeaderboard() {
-  const [data, setData] = useState<LeaderboardPayload | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const { publicEvent, loadingEvent, eventError, connState } = useFirestoreEvent();
+  const [standings, setStandings] = useState<StandingEntry[]>([]);
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [serverOffsetMs, setServerOffsetMs] = useState(0);
-  const [expandedTeamIds, setExpandedTeamIds] = useState<Record<string, boolean>>({});
+  const [isAdminViewer, setIsAdminViewer] = useState(false);
 
-  const loadLeaderboard = useCallback(async () => {
-    try {
-      const res = await apiRequest<unknown>('/api/leaderboard');
-      const valid = validateLeaderboardPayload(res);
-      if (!valid) {
-        throw new Error('Incomplete leaderboard response received from server.');
-      }
-      setData(valid);
-      setLoadError(null);
-      if (valid.serverTime) {
-        setServerOffsetMs(Date.now() - new Date(valid.serverTime).getTime());
-      }
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to load leaderboard.');
-    }
-  }, []);
+  const showPublicLeaderboard = Boolean(publicEvent?.policySummary?.showPublicLeaderboard);
+  const canViewStandings = showPublicLeaderboard || isAdminViewer;
 
   useEffect(() => {
-    void loadLeaderboard();
-  }, [loadLeaderboard]);
+    const auth = getFirebaseAuth();
+    const db = getFirestoreDb();
+    if (!auth || !db) return;
+    return onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setIsAdminViewer(false);
+        return;
+      }
+      try {
+        const snap = await getDoc(doc(db, 'staff', user.uid));
+        setIsAdminViewer(snap.exists() && snap.data()?.role === 'admin');
+      } catch {
+        setIsAdminViewer(false);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
 
-  const connState = useRealtime(
-    null,
-    useCallback((type, payload) => {
-      if (type === 'leaderboard:update' && payload) {
-        const valid = validateLeaderboardPayload(payload);
-        if (valid) {
-          setData(valid);
-          setLoadError(null);
-          if (valid.serverTime) {
-            setServerOffsetMs(Date.now() - new Date(valid.serverTime).getTime());
-          }
-          return;
+  useEffect(() => {
+    if (!publicEvent?.runId || !canViewStandings) {
+      setStandings([]);
+      return;
+    }
+    const db = getFirestoreDb();
+    if (!db) return;
+
+    const unsub = onSnapshot(collection(db, 'runs', publicEvent.runId, 'standings'), (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeStanding(d.data()))
+        .filter((s): s is StandingEntry => Boolean(s));
+
+      list.sort((a, b) => {
+        if ((a.place ?? 99) !== (b.place ?? 99)) return (a.place ?? 99) - (b.place ?? 99);
+        if (a.stage === 'ELIMINATED' && b.stage !== 'ELIMINATED') return 1;
+        if (b.stage === 'ELIMINATED' && a.stage !== 'ELIMINATED') return -1;
+        if (b.count !== a.count) return b.count - a.count;
+        if (b.score !== a.score) return b.score - a.score;
+        if ((a.cp1Elapsed ?? Infinity) !== (b.cp1Elapsed ?? Infinity)) {
+          return (a.cp1Elapsed ?? Infinity) - (b.cp1Elapsed ?? Infinity);
         }
-        void loadLeaderboard();
-      } else if (type === 'event:status' || type === 'checkpoint:finalized' || type === 'team:state' || type === 'winner:declared') {
-        void loadLeaderboard();
-      }
-    }, [loadLeaderboard]),
-    loadLeaderboard
-  );
-
-  const authClock = useMemo(() => {
-    if (!data) return { hasStarted: false, elapsedMs: 0, remainingMs: 0 };
-    return computeAuthoritativeClock({
-      status: data.event.status,
-      startedAt: data.event.startedAt,
-      pausedAt: data.event.pausedAt,
-      totalPausedMs: data.event.totalPausedMs,
-      totalDurationMinutes: data.event.totalDurationMinutes,
-      elapsedMsFallback: data.event.elapsedMs,
-      remainingMsFallback: data.event.remainingMs,
-      serverOffsetMs,
+        return a.name.localeCompare(b.name);
+      });
+      setStandings(list);
     });
-  }, [data, nowTick, serverOffsetMs]);
 
-  function toggleExpand(teamId: string) {
-    setExpandedTeamIds((prev) => ({ ...prev, [teamId]: !prev[teamId] }));
-  }
+    return () => unsub();
+  }, [publicEvent?.runId, canViewStandings]);
 
-  if (!data) {
-    return (
-      <div className="min-h-screen bg-[#FFF4DF] flex items-center justify-center p-6">
-        <div className="fh-card p-6 bg-white text-center space-y-3 max-w-sm w-full">
-          <div className="text-sm font-semibold text-[#004B59]">
-            {loadError ? 'Unable to load Live Leaderboard' : 'Loading FULL HOUSE Live Leaderboard...'}
-          </div>
-          {loadError && (
-            <>
-              <p className="text-xs text-[#5A6E7E]">{loadError}</p>
-              <button
-                type="button"
-                onClick={() => void loadLeaderboard()}
-                className="px-4 py-2 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-bold cursor-pointer"
-              >
-                Retry Connection
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-    );
-  }
+  const brand = useMemo(() => normalizeBrand(publicEvent?.event), [publicEvent?.event]);
+  const liveElapsedMs = useMemo(() => computeRunElapsedMs(publicEvent, nowTick), [publicEvent, nowTick]);
 
-  const branding = normalizeBranding(data.event?.branding);
-  const showPoints = data.event.scoringMode === 'POINTS_BASED';
-  const revealFinalists = data.teams.filter((t) => t.state === 'REVEAL_ACTIVE').length;
-  const activeCount = data.teams.filter((t) => !['ELIMINATED', 'EXPIRED', 'REGISTERED'].includes(t.state)).length;
+  const winner = publicEvent?.awards?.find((a) => a.rank === 1) || null;
+  const runnerUp = publicEvent?.awards?.find((a) => a.rank === 2) || null;
+  const activeCount = standings.filter((s) => s.stage !== 'ELIMINATED' && s.stage !== 'EXPIRED').length;
 
   return (
     <div className="min-h-screen bg-[#FFF4DF] text-[#17364C] flex flex-col">
-      {/* Projector & Mobile Friendly Header — ZERO Admin/Volunteer links */}
       <header className="bg-[#003A48] text-[#FFF4DF] border-b-2 border-[#D9AE39] relative overflow-hidden">
         <SnowflakeIcon className="w-6 h-6 text-[#D9AE39]/25 absolute top-3 right-6 pointer-events-none" />
         <div className="max-w-7xl mx-auto px-3 sm:px-4 py-3 sm:py-4 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
@@ -136,44 +90,27 @@ export function PublicLeaderboard() {
             <InstitutionalLogos variant="light" />
             <div className="min-w-0">
               <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#D9AE39] break-words">
-                {branding.department} &bull; {branding.association}
+                {brand.institution} &bull; {brand.department}
               </div>
-              <h1 className="text-lg sm:text-2xl font-extrabold tracking-tight text-white flex items-center gap-2 break-words">
-                {branding.title} — Live Standings
+              <h1 className="text-lg sm:text-2xl font-extrabold tracking-tight text-white break-words">
+                {brand.name} — {canViewStandings ? 'Live Standings' : 'Results'} ({brand.host})
               </h1>
               <div className="text-xs text-[#FFF4DF]/80 inline-flex items-center gap-1.5 mt-0.5 break-words">
-                <MapPin className="w-3.5 h-3.5 text-[#D9AE39] shrink-0" /> {branding.venue}
+                <MapPin className="w-3.5 h-3.5 text-[#D9AE39] shrink-0" /> {brand.venue} &bull; {brand.schedule}
               </div>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
-            {authClock.hasStarted ? (
-              <div
-                data-testid="leaderboard-authoritative-clock"
-                className="px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-xl bg-[#002D38] border border-[#D9AE39]/50 text-xs sm:text-sm text-white tabular-nums flex flex-wrap items-center gap-2 sm:gap-3 max-w-full"
-              >
-                <span className="inline-flex items-center gap-1.5 font-mono font-extrabold text-base sm:text-lg">
-                  <Clock className="w-4 h-4 text-[#D9AE39]" />
-                  {formatDurationMs(authClock.remainingMs)}
-                </span>
-                <span className="text-[11px] text-[#FFF4DF]/80 font-mono">
-                  Elapsed {formatDurationMs(authClock.elapsedMs)} &bull; Started {formatIstTime(data.event.startedAt)}
-                </span>
-              </div>
-            ) : (
-              <div
-                data-testid="leaderboard-not-started"
-                className="px-4 py-2 rounded-xl bg-[#002D38] border border-[#D9AE39]/60 text-xs sm:text-sm font-extrabold uppercase tracking-wider text-[#D9AE39] inline-flex items-center gap-2"
-              >
-                <Clock className="w-4 h-4" /> EVENT NOT STARTED
-              </div>
-            )}
-            <StatusBadge value={authClock.hasStarted ? data.event.status : 'EVENT NOT STARTED'} tone={!authClock.hasStarted ? 'warning' : undefined} />
+            <div className="px-3 py-1.5 rounded-xl bg-[#002D38] border border-[#D9AE39]/50 text-xs sm:text-sm text-white tabular-nums inline-flex items-center gap-1.5 font-mono font-extrabold">
+              <Clock className="w-4 h-4 text-[#D9AE39]" />
+              {publicEvent?.startedAt ? formatDurationMs(liveElapsedMs) : 'PREPARED'}
+            </div>
+            <StatusBadge value={publicEvent?.status || 'PREPARED'} />
             <ConnectivityBadge state={connState} />
             <Link
               to="/"
-              className="px-3.5 py-2 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 transition-colors"
+              className="px-3.5 py-2 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5"
             >
               <Home className="w-3.5 h-3.5" /> Portal
             </Link>
@@ -182,350 +119,182 @@ export function PublicLeaderboard() {
         <CandyCaneStripe className="h-1 w-full rounded-none" />
       </header>
 
-      <main className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-6 space-y-6 flex-1">
-        {/* Official Winner Spotlight */}
-        {data.winner && (
-          <div className="rounded-2xl border-2 border-[#D9AE39] bg-gradient-to-r from-[#004B59] via-[#003A48] to-[#004B59] p-5 sm:p-6 text-[#FFF4DF] shadow-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-[#D9AE39] text-[#002D38] flex items-center justify-center shrink-0 shadow-md">
-                <Trophy className="w-7 h-7" />
-              </div>
-              <div>
-                <div className="text-xs font-extrabold uppercase tracking-[0.16em] text-[#D9AE39]">
-                  {data.winner.confirmedByHost ? 'OFFICIAL FULL HOUSE CHAMPION' : 'FIRST VALID POSTER RECONSTRUCTION — CALL BINGO!'}
+      <main className="max-w-7xl mx-auto w-full px-3 sm:px-6 py-5 sm:py-6 space-y-5 flex-1">
+        {eventError && (
+          <div className="rounded-xl bg-[#FEECEC] border border-[#B4232C]/35 p-3.5 text-xs font-semibold text-[#B4232C]">
+            {eventError}
+          </div>
+        )}
+
+        {!loadingEvent && !canViewStandings ? (
+          <div className="fh-card bg-white p-8 sm:p-10 text-center space-y-4 max-w-xl mx-auto">
+            <div className="w-14 h-14 rounded-2xl bg-[#FFF6DB] border border-[#D9AE39] text-[#8F6510] flex items-center justify-center mx-auto">
+              <Lock className="w-7 h-7" />
+            </div>
+            <h2 className="text-xl font-extrabold text-[#17364C]">Official Results Announcement Pending</h2>
+            <p className="text-sm text-[#4E6272]">
+              Live standings are hidden for participants and visitors. Official winners will be declared live by the organizers at {brand.venue}.
+            </p>
+            <Link
+              to="/"
+              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wide"
+            >
+              <Home className="w-3.5 h-3.5" /> Back to Competition Portal
+            </Link>
+          </div>
+        ) : (
+          <>
+            {/* Winner & Runner-Up Cards */}
+        {(winner || runnerUp) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {winner && (
+              <div className="rounded-2xl border-2 border-[#D9AE39] bg-gradient-to-r from-[#004B59] to-[#003A48] p-5 text-[#FFF4DF] shadow-xl flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-[#D9AE39] text-[#002D38] flex items-center justify-center shrink-0">
+                  <Trophy className="w-7 h-7" />
                 </div>
-                <div className="text-2xl sm:text-3xl font-extrabold text-white">{data.winner.teamName}</div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold uppercase tracking-[0.15em] text-[#D9AE39]">
+                    1ST — OFFICIAL WINNER
+                  </div>
+                  <div className="text-2xl font-extrabold text-white truncate">{winner.name}</div>
+                </div>
               </div>
-            </div>
-            <div className="text-left sm:text-right font-mono text-xs text-[#FFF4DF]/85">
-              <div>Elapsed: {formatDurationMs(data.winner.elapsedMs)}</div>
-              <div>Won at {formatLocalTime(data.winner.wonAt)}</div>
-            </div>
+            )}
+            {runnerUp && (
+              <div className="rounded-2xl border-2 border-[#2E6F5E] bg-white p-5 text-[#17364C] shadow-lg flex items-center gap-4">
+                <div className="w-12 h-12 rounded-2xl bg-[#E8F5EF] border border-[#2E6F5E] text-[#1D5B4B] flex items-center justify-center shrink-0">
+                  <Award className="w-7 h-7" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold uppercase tracking-[0.15em] text-[#1D5B4B]">
+                    2ND — RUNNER-UP
+                  </div>
+                  <div className="text-2xl font-extrabold text-[#17364C] truncate">{runnerUp.name}</div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* KPI Bar */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="fh-card p-4 bg-white">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Competing Teams</div>
-            <div className="text-2xl font-extrabold text-[#004B59] tabular-nums mt-0.5 flex items-center gap-2">
-              <Users className="w-5 h-5 text-[#D9AE39]" /> {activeCount} / {data.teams.length}
+          <div className="fh-card p-3.5 sm:p-4 bg-white">
+            <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Active / Total</div>
+            <div className="text-xl sm:text-2xl font-extrabold text-[#004B59] tabular-nums mt-0.5 flex items-center gap-2">
+              <Users className="w-5 h-5 text-[#D9AE39]" /> {activeCount} / {standings.length}
             </div>
           </div>
-          <div className="fh-card p-4 bg-white">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Checkpoint 1</div>
+          <div className="fh-card p-3.5 sm:p-4 bg-white">
+            <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Checkpoint 1</div>
             <div className="mt-1.5">
-              <StatusBadge value={data.event.checkpointStatus} />
+              <StatusBadge value={publicEvent?.cp1 ? 'FINALIZED' : 'OPEN'} />
             </div>
           </div>
-          <div className="fh-card p-4 bg-white">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">In Final Reveal</div>
-            <div className="text-2xl font-extrabold text-[#004B59] tabular-nums mt-0.5 flex items-center gap-2">
-              <Puzzle className="w-5 h-5 text-[#2E6F5E]" /> {revealFinalists}
+          <div className="fh-card p-3.5 sm:p-4 bg-white">
+            <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Checkpoint 2</div>
+            <div className="mt-1.5">
+              <StatusBadge
+                value={publicEvent?.cp2 ? 'FINALIZED' : publicEvent?.cp2Started !== null ? 'ACTIVE' : 'PENDING'}
+              />
             </div>
           </div>
-          <div className="fh-card p-4 bg-white">
-            <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">QR Scans Verified</div>
-            <div className="text-2xl font-extrabold text-[#004B59] tabular-nums mt-0.5 flex items-center gap-2">
-              <QrCode className="w-5 h-5 text-[#D9AE39]" /> {data.recentQrScans.length}
-            </div>
+          <div className="fh-card p-3.5 sm:p-4 bg-white">
+            <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Venue</div>
+            <div className="text-sm font-extrabold text-[#17364C] mt-1">{brand.venue}</div>
           </div>
         </div>
 
-        {!data.visible ? (
-          <div className="fh-card p-10 bg-white text-center space-y-2">
-            <EyeOff className="w-8 h-8 text-[#8F6510] mx-auto" />
-            <h2 className="text-lg font-bold text-[#17364C]">Leaderboard Paused for Final Reveal Suspense</h2>
-            <p className="text-xs text-[#5A6E7E]">
-              Organizers have temporarily hidden live standings during finale judging.
-            </p>
+        {/* Loading or Empty */}
+        {loadingEvent && standings.length === 0 ? (
+          <div className="fh-card p-8 bg-white text-center text-sm font-semibold text-[#004B59]">
+            Synchronizing Cloud Firestore Standings...
+          </div>
+        ) : standings.length === 0 ? (
+          <div className="fh-card p-8 bg-white text-center text-sm text-[#5A6E7E]">
+            No standings recorded yet for this event run.
           </div>
         ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-            {/* STANDINGS TABLE (Desktop) + CARDS (Mobile) */}
-            <div className="xl:col-span-8 space-y-3">
-              {/* Mobile Cards */}
-              <div className="md:hidden space-y-3">
-                {data.teams.map((t) => {
-                  const isExpanded = Boolean(expandedTeamIds[t.teamId]);
-                  return (
-                    <div
-                      key={t.teamId}
-                      className={`fh-card p-4 space-y-3 ${
-                        t.isWinner
-                          ? 'bg-[#FFF9EE] border-2 border-[#D9AE39]'
-                          : t.state === 'ELIMINATED'
-                            ? 'bg-[#FFF5F5] opacity-75'
-                            : 'bg-white'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="w-8 h-8 rounded-lg bg-[#004B59] text-[#FFF4DF] font-mono text-xs font-extrabold flex items-center justify-center shrink-0">
-                            #{t.rank}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="font-extrabold text-sm text-[#17364C] truncate">{t.teamName}</div>
-                            <div className="text-[11px] font-semibold text-[#5A6E7E]">{t.currentRound}</div>
-                          </div>
-                        </div>
-                        <StatusBadge value={t.state} />
-                      </div>
-
-                      <div className="grid grid-cols-4 gap-2 text-center bg-[#FFF9EE] rounded-xl p-2 border border-[#E8DCC0] text-[11px]">
-                        <div>
-                          <div className="text-[#5A6E7E]">Tech</div>
-                          <div className="font-mono font-bold text-[#004B59]">{t.techCompleted}/13</div>
-                        </div>
-                        <div>
-                          <div className="text-[#5A6E7E]">Fun</div>
-                          <div className="font-mono font-bold text-[#8F6510]">{t.funCompleted}/12</div>
-                        </div>
-                        <div>
-                          <div className="text-[#5A6E7E]">Pieces</div>
-                          <div className="font-mono font-bold text-[#2E6F5E]">{t.fragmentsCount}/16</div>
-                        </div>
-                        <div>
-                          <div className="text-[#5A6E7E]">Puzzle</div>
-                          <div className="font-bold text-[#17364C]">{t.puzzleStatus}</div>
+          <>
+            {/* Mobile Cards */}
+            <div className="md:hidden space-y-2.5">
+              {standings.map((t, i) => (
+                <div
+                  key={t.id}
+                  className={`fh-card p-4 space-y-2 ${
+                    t.place === 1
+                      ? 'bg-[#FFF9EE] border-2 border-[#D9AE39]'
+                      : t.stage === 'ELIMINATED'
+                        ? 'bg-[#FFF5F5] opacity-80'
+                        : 'bg-white'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-8 h-8 rounded-lg bg-[#004B59] text-[#FFF4DF] font-mono text-xs font-extrabold flex items-center justify-center shrink-0">
+                        #{i + 1}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="font-extrabold text-sm text-[#17364C] truncate">{t.name}</div>
+                        <div className="text-[11px] font-semibold text-[#5A6E7E]">
+                          {t.place === 1 ? '1st Winner' : t.place === 2 ? '2nd Runner-Up' : t.stage}
                         </div>
                       </div>
-
-                      <div className="flex items-center justify-between text-xs">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusBadge value={`CP1: ${t.qualificationStatus}`} tone={t.qualificationStatus === 'ELIMINATED' ? 'error' : t.qualificationStatus === 'QUALIFIED' ? 'success' : 'neutral'} />
-                          {t.eliminationReason === 'TAB_SWITCH_LIMIT_REACHED' && (
-                            <StatusBadge value="TAB LIMIT" tone="error" />
-                          )}
-                          {data.event.publicShowWarningCount && typeof t.tabWarningCount === 'number' && (
-                            <StatusBadge
-                              value={`WARN ${t.tabWarningCount}/3`}
-                              tone={t.tabWarningCount >= 3 ? 'error' : t.tabWarningCount >= 1 ? 'warning' : 'neutral'}
-                            />
-                          )}
-                          {showPoints && (
-                            <span className="font-mono font-bold text-[#8F6510] inline-flex items-center gap-1">
-                              <Award className="w-3.5 h-3.5" /> {t.points}
-                            </span>
-                          )}
-                        </div>
-                        {t.approvalHistory.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => toggleExpand(t.teamId)}
-                            className="text-xs font-bold text-[#004B59] inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            {t.approvalHistory.length} Approvals {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                          </button>
-                        )}
-                      </div>
-
-                      {isExpanded && t.approvalHistory.length > 0 && (
-                        <div className="border-t border-[#EFE7D6] pt-2 space-y-1 text-[11px]">
-                          {t.approvalHistory.map((h, i) => (
-                            <div key={i} className="flex justify-between gap-2 text-[#4E6272]">
-                              <span>
-                                <strong className="text-[#004B59]">{h.taskCode}</strong> {h.taskTitle}
-                                {h.stationName ? ` @ ${h.stationName}` : ''}
-                              </span>
-                              <span className="tabular-nums shrink-0">{formatLocalTime(h.approvedAt)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      )}
                     </div>
-                  );
-                })}
-              </div>
-
-              {/* Desktop Standings Table */}
-              <div className="hidden md:block fh-card bg-white overflow-hidden">
-                <div className="px-5 py-3.5 bg-[#004B59] text-[#FFF4DF] flex items-center justify-between">
-                  <span className="text-xs font-extrabold uppercase tracking-[0.14em]">
-                    Live Competition Standings ({data.teams.length} Teams)
-                  </span>
-                  <span className="text-[11px] text-[#D9AE39] font-semibold">
-                    Tap any team with QR approvals to expand verification log
-                  </span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-[#FFF9EE] text-[#5A6E7E] border-b border-[#E3DCCB]">
-                      <tr>
-                        <th className="py-2.5 px-3 font-bold">Rank</th>
-                        <th className="py-2.5 px-3 font-bold">Team</th>
-                        <th className="py-2.5 px-3 font-bold">Round / Stage</th>
-                        <th className="py-2.5 px-3 font-bold">Tech</th>
-                        <th className="py-2.5 px-3 font-bold">Fun</th>
-                        <th className="py-2.5 px-3 font-bold">Fragments</th>
-                        <th className="py-2.5 px-3 font-bold">Checkpoints</th>
-                        <th className="py-2.5 px-3 font-bold">Puzzle</th>
-                        {data.event.publicShowWarningCount && <th className="py-2.5 px-3 font-bold">Warnings</th>}
-                        {showPoints && <th className="py-2.5 px-3 font-bold">Pts</th>}
-                        <th className="py-2.5 px-3 font-bold">Log</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#EFE7D6]">
-                      {data.teams.map((t) => {
-                        const isExpanded = Boolean(expandedTeamIds[t.teamId]);
-                        const colSpanTotal = 9 + (showPoints ? 1 : 0) + (data.event.publicShowWarningCount ? 1 : 0);
-                        return (
-                          <>
-                            <tr
-                              key={t.teamId}
-                              className={`${
-                                t.isWinner
-                                  ? 'bg-[#FFF6DB]/75'
-                                  : t.state === 'ELIMINATED'
-                                    ? 'bg-[#FEECEC]/40 opacity-75'
-                                    : 'hover:bg-[#FFFDF8]'
-                              }`}
-                            >
-                              <td className="py-3 px-3 font-mono font-extrabold text-sm text-[#004B59] tabular-nums">
-                                <span className="inline-flex items-center gap-1">
-                                  {t.rank === 1 && <Medal className="w-4 h-4 text-[#D9AE39]" />}#{t.rank}
-                                </span>
-                              </td>
-                              <td className="py-3 px-3">
-                                <div className="font-extrabold text-[#17364C]">{t.teamName}</div>
-                                <div className="w-28 h-1.5 rounded-full bg-[#EFE7D6] mt-1 overflow-hidden">
-                                  <div className="h-full bg-[#004B59]" style={{ width: `${t.progressPct}%` }} />
-                                </div>
-                              </td>
-                              <td className="py-3 px-3 space-y-1">
-                                <StatusBadge value={t.state} />
-                                {t.eliminationReason === 'TAB_SWITCH_LIMIT_REACHED' && (
-                                  <div className="text-[10px] font-bold text-[#B4232C]">Tab-Switch Eliminated</div>
-                                )}
-                              </td>
-                              <td className="py-3 px-3 font-mono font-bold tabular-nums text-[#004B59]">{t.techCompleted}/13</td>
-                              <td className="py-3 px-3 font-mono font-bold tabular-nums text-[#8F6510]">{t.funCompleted}/12</td>
-                              <td className="py-3 px-3 font-mono font-bold tabular-nums text-[#2E6F5E]">{t.fragmentsCount}/16</td>
-                              <td className="py-3 px-3 space-y-1">
-                                <div className="text-[11px] font-semibold">
-                                  CP1: <span className={t.qualificationStatus === 'ELIMINATED' ? 'text-[#B4232C]' : 'text-[#1D5B4B]'}>{t.qualificationStatus}</span>
-                                  {t.checkpointElapsedMs !== null && (
-                                    <span className="ml-1 font-mono text-[#5A6E7E]">({formatDurationMs(t.checkpointElapsedMs)})</span>
-                                  )}
-                                </div>
-                                {data.event.checkpoint2Enabled && (
-                                  <div className="text-[11px] text-[#5A6E7E]">CP2: {t.checkpoint2Status}</div>
-                                )}
-                              </td>
-                              <td className="py-3 px-3">
-                                <StatusBadge value={t.puzzleStatus} />
-                              </td>
-                              {data.event.publicShowWarningCount && (
-                                <td className="py-3 px-3 tabular-nums">
-                                  <StatusBadge
-                                    value={`${t.tabWarningCount ?? 0}/3`}
-                                    tone={
-                                      (t.tabWarningCount ?? 0) >= 3
-                                        ? 'error'
-                                        : (t.tabWarningCount ?? 0) >= 1
-                                          ? 'warning'
-                                          : 'neutral'
-                                    }
-                                  />
-                                </td>
-                              )}
-                              {showPoints && (
-                                <td className="py-3 px-3 font-mono font-bold text-[#8F6510] tabular-nums">{t.points}</td>
-                              )}
-                              <td className="py-3 px-3">
-                                {t.approvalHistory.length > 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => toggleExpand(t.teamId)}
-                                    className="px-2 py-1 rounded bg-[#FFF9EE] border border-[#D7C9AA] text-[11px] font-bold text-[#004B59] inline-flex items-center gap-1 cursor-pointer"
-                                  >
-                                    {t.approvalHistory.length} {isExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-                                  </button>
-                                ) : (
-                                  <span className="text-[#9BA8B4]">—</span>
-                                )}
-                              </td>
-                            </tr>
-                            {isExpanded && t.approvalHistory.length > 0 && (
-                              <tr key={`${t.teamId}-hist`} className="bg-[#FFF9EE]/80">
-                                <td colSpan={colSpanTotal} className="px-4 py-3">
-                                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#004B59] mb-1.5">
-                                    Verified Physical Task Approvals ({t.teamName})
-                                  </div>
-                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                                    {t.approvalHistory.map((h, i) => (
-                                      <div key={i} className="px-2.5 py-1.5 rounded-lg bg-white border border-[#E3DCCB] flex items-center justify-between gap-2 text-[11px]">
-                                        <span className="truncate">
-                                          <CheckCircle2 className="w-3 h-3 text-[#2E6F5E] inline mr-1" />
-                                          <strong>{h.taskCode}</strong> {h.taskTitle}
-                                        </span>
-                                        <span className="font-mono text-[#5A6E7E] shrink-0">{formatLocalTime(h.approvedAt)}</span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                </td>
-                              </tr>
-                            )}
-                          </>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-
-            {/* RIGHT SIDEBAR: QR Verification Activity Feed + Milestone Ticker */}
-            <div className="xl:col-span-4 space-y-5">
-              {/* Real-Time QR Verification Feed */}
-              <div className="fh-card p-5 bg-white space-y-3">
-                <div className="flex items-center justify-between border-b border-[#EFE7D6] pb-2.5">
-                  <h2 className="text-sm font-extrabold text-[#17364C] inline-flex items-center gap-2">
-                    <QrCode className="w-4 h-4 text-[#004B59]" /> Live QR Verification Feed
-                  </h2>
-                  <span className="text-[11px] font-bold text-[#2E6F5E]">Auto-Live</span>
-                </div>
-                {data.recentQrScans.length === 0 ? (
-                  <p className="text-xs text-[#5A6E7E] py-4 text-center">
-                    No QR-verified fun tasks completed yet.
-                  </p>
-                ) : (
-                  <div className="space-y-2 max-h-72 overflow-y-auto">
-                    {data.recentQrScans.map((scan) => (
-                      <div key={scan.id} className="p-2.5 rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] text-xs flex items-start justify-between gap-2">
-                        <div>
-                          <div className="font-bold text-[#17364C]">{scan.teamName}</div>
-                          <div className="text-[#4E6272]">
-                            Completed <strong className="text-[#004B59]">{scan.taskCode}</strong> ({scan.taskTitle})
-                            {scan.stationName ? ` @ ${scan.stationName}` : ''}
-                          </div>
-                        </div>
-                        <span className="font-mono text-[10px] text-[#5A6E7E] shrink-0">{formatLocalTime(scan.scannedAt)}</span>
-                      </div>
-                    ))}
+                    <span className="font-mono text-xs font-bold text-[#004B59] shrink-0">{t.score} pts</span>
                   </div>
-                )}
-              </div>
-
-              {/* Event Milestone Ticker */}
-              <div className="fh-card p-5 bg-white space-y-3">
-                <h2 className="text-sm font-extrabold text-[#17364C] inline-flex items-center gap-2 border-b border-[#EFE7D6] pb-2.5 w-full">
-                  <Activity className="w-4 h-4 text-[#D9AE39]" /> Competition Milestones
-                </h2>
-                <div className="space-y-2 max-h-72 overflow-y-auto">
-                  {data.recentActivity.map((act) => (
-                    <div key={act.id} className="p-2.5 rounded-xl bg-[#FFFDF8] border border-[#EFE7D6] text-xs space-y-0.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[10px] font-bold text-[#004B59]">{act.eventType}</span>
-                        <span className="text-[10px] text-[#5A6E7E] tabular-nums">{formatLocalTime(act.createdAt)}</span>
-                      </div>
-                      <div className="text-[#344B5E]">{act.summary}</div>
-                    </div>
-                  ))}
+                  <div className="grid grid-cols-3 gap-2 text-[11px] pt-1 border-t border-[#EFE7D6]">
+                    <div>Tasks: <strong>{t.count}/25</strong></div>
+                    <div>Frags: <strong>{t.fragmentsCount}/16</strong></div>
+                    <div>CP1: <strong>{t.cp1Elapsed !== null ? formatDurationMs(t.cp1Elapsed) : '—'}</strong></div>
+                  </div>
                 </div>
-              </div>
+              ))}
             </div>
-          </div>
+
+            {/* Desktop Table */}
+            <div className="hidden md:block fh-card bg-white overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#003A48] text-[#FFF4DF] uppercase text-[10px] tracking-wider">
+                  <tr>
+                    <th className="px-4 py-3">Rank</th>
+                    <th className="px-4 py-3">Team</th>
+                    <th className="px-4 py-3">Stage</th>
+                    <th className="px-4 py-3">R1</th>
+                    <th className="px-4 py-3">Tasks</th>
+                    <th className="px-4 py-3">Frags</th>
+                    <th className="px-4 py-3">CP1 Time</th>
+                    <th className="px-4 py-3">CP2 Time</th>
+                    <th className="px-4 py-3">Score</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFE7D6]">
+                  {standings.map((t, i) => (
+                    <tr key={t.id} className={t.stage === 'ELIMINATED' ? 'bg-[#FFF5F5]/60 opacity-75' : 'hover:bg-[#FFF9EE]'}>
+                      <td className="px-4 py-3 font-mono font-bold text-[#004B59]">#{i + 1}</td>
+                      <td className="px-4 py-3 font-bold text-[#17364C]">
+                        {t.name}
+                        {t.place === 1 && (
+                          <span className="ml-2 px-2 py-0.5 rounded bg-[#D9AE39] text-[#002D38] text-[10px] font-extrabold">WINNER</span>
+                        )}
+                        {t.place === 2 && (
+                          <span className="ml-2 px-2 py-0.5 rounded bg-[#E8F5EF] text-[#1D5B4B] text-[10px] font-extrabold">RUNNER-UP</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3"><StatusBadge value={t.stage} /></td>
+                      <td className="px-4 py-3 font-mono">{t.solvedCount}/5</td>
+                      <td className="px-4 py-3 font-mono font-bold">{t.count}/25</td>
+                      <td className="px-4 py-3 font-mono">{t.fragmentsCount}/16</td>
+                      <td className="px-4 py-3 font-mono">{t.cp1Elapsed !== null ? formatDurationMs(t.cp1Elapsed) : '—'}</td>
+                      <td className="px-4 py-3 font-mono">{t.cp2Elapsed !== null ? formatDurationMs(t.cp2Elapsed) : '—'}</td>
+                      <td className="px-4 py-3 font-mono font-bold text-[#004B59]">{t.score}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+          </>
         )}
       </main>
     </div>

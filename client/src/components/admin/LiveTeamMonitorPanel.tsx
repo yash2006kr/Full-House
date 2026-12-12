@@ -1,596 +1,430 @@
 import { useMemo, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
   CheckCircle2,
   Clock,
   LogIn,
-  Play,
   RefreshCw,
+  RotateCcw,
   Search,
-  Shuffle,
-  Users,
+  ShieldAlert,
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import type { LiveTeamMonitorEntry, LiveTeamMonitorPayload } from '../../types';
-import { ApiError, apiRequest } from '../../lib/api';
-import { formatLocalTime } from '../../lib/time';
+import type { RosterTeamRow, StandingEntry } from '../../types';
+import { callCommand, FunctionCallError } from '../../lib/firebase';
+import { formatDurationMs, formatLocalTime } from '../../lib/time';
 import { StatusBadge } from '../ui/StatusBadge';
-import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { useToast } from '../ui/ToastProvider';
 
-function presenceTone(p: LiveTeamMonitorEntry['presence']): 'success' | 'warning' | 'error' {
-  if (p === 'ONLINE') return 'success';
-  if (p === 'RECONNECTING') return 'warning';
-  return 'error';
-}
-
-function readinessTone(r: string): 'success' | 'warning' | 'error' | 'accent' | 'neutral' {
-  if (r === 'READY' || r === 'FINISHED') return 'success';
-  if (r === 'WAITING AT CHECKPOINT' || r === 'NOT READY') return 'warning';
-  if (r === 'ELIMINATED') return 'error';
-  if (r === 'ACTIVE') return 'accent';
-  return 'neutral';
+export interface CombinedTeamRow {
+  id: string;
+  name: string;
+  email: string;
+  set: string;
+  standing: StandingEntry | null;
+  lease: { uid: string; until: number; lastSeen: number } | null;
 }
 
 export function LiveTeamMonitorPanel({
-  monitor,
-  onRefresh,
-  onStartEvent,
+  runId,
+  eventStatus,
+  roster,
+  standings,
+  leases,
+  nowMs,
   onInspectTeam,
+  onStartRound1,
+  onRebalanceSets,
 }: {
-  monitor: LiveTeamMonitorPayload | null;
-  onRefresh: () => Promise<void>;
-  onStartEvent: (forceOverride?: boolean) => Promise<void>;
-  onInspectTeam: (teamId: string) => Promise<void>;
+  runId: string | null;
+  eventStatus?: string | null;
+  roster: RosterTeamRow[];
+  standings: Map<string, StandingEntry>;
+  leases: Map<string, { uid: string; until: number; lastSeen: number }>;
+  nowMs: number;
+  onInspectTeam?: (teamId: string) => void;
+  onStartRound1?: () => void;
+  onRebalanceSets?: () => void;
 }) {
   const { pushToast } = useToast();
-  const [subTab, setSubTab] = useState<'roster' | 'readiness'>('roster');
   const [search, setSearch] = useState('');
   const [loginFilter, setLoginFilter] = useState<'ALL' | 'LOGGED_IN' | 'NOT_LOGGED_IN'>('ALL');
-  const [presenceFilter, setPresenceFilter] = useState<'ALL' | 'ONLINE' | 'RECONNECTING' | 'OFFLINE'>('ALL');
+  const [presenceFilter, setPresenceFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE'>('ALL');
+  const [readinessFilter, setReadinessFilter] = useState<'ALL' | 'READY' | 'NOT_READY'>('ALL');
   const [stageFilter, setStageFilter] = useState('ALL');
-  const [readinessFilter, setReadinessFilter] = useState('ALL');
-  const [sortBy, setSortBy] = useState<'activity' | 'progress' | 'name'>('activity');
-  const [confirmStartOpen, setConfirmStartOpen] = useState(false);
-  const [setBusyTeamId, setSetBusyTeamId] = useState<string | null>(null);
-  const [rebalancing, setRebalancing] = useState(false);
+  const [sortBy, setSortBy] = useState<'activity' | 'progress' | 'score' | 'name'>('activity');
+  const [busyTeam, setBusyTeam] = useState<string | null>(null);
 
-  const teams = monitor?.teams || [];
-  const summary = monitor?.summary || {
-    totalRegistered: 0,
-    loggedIn: 0,
-    online: 0,
-    reconnecting: 0,
-    ready: 0,
-    offline: 0,
-    notLoggedIn: 0,
-  };
-  const eventFrozen = monitor?.event.status === 'RUNNING' || monitor?.event.status === 'PAUSED' || monitor?.event.status === 'ENDED';
+  const combined = useMemo<CombinedTeamRow[]>(() => {
+    return roster.map((r) => ({
+      id: r.id,
+      name: r.name,
+      email: r.email,
+      set: r.set,
+      standing: standings.get(r.id) || null,
+      lease: leases.get(r.id) || null,
+    }));
+  }, [roster, standings, leases]);
 
-  const filteredTeams = useMemo(() => {
+  const kpis = useMemo(() => {
+    let loggedIn = 0;
+    let online = 0;
+    let ready = 0;
+    for (const row of combined) {
+      const hasLease = Boolean(row.lease && row.lease.until > nowMs);
+      if (hasLease) loggedIn++;
+      if (row.lease && nowMs - row.lease.lastSeen <= 90_000) online++;
+      if (row.standing?.ready) ready++;
+    }
+    return { total: combined.length, loggedIn, online, ready };
+  }, [combined, nowMs]);
+
+  const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = teams.filter((t) => {
-      if (
-        q &&
-        !t.name.toLowerCase().includes(q) &&
-        !t.teamCode.toLowerCase().includes(q) &&
-        !(t.leaderEmail || '').toLowerCase().includes(q)
-      ) {
+    const list = combined.filter((row) => {
+      if (q && !row.name.toLowerCase().includes(q) && !row.email.toLowerCase().includes(q) && !row.id.toLowerCase().includes(q)) {
         return false;
       }
-      if (loginFilter === 'LOGGED_IN' && !t.hasLoggedIn) return false;
-      if (loginFilter === 'NOT_LOGGED_IN' && t.hasLoggedIn) return false;
-      if (presenceFilter !== 'ALL' && t.presence !== presenceFilter) return false;
-      if (stageFilter !== 'ALL' && t.state !== stageFilter) return false;
-      if (readinessFilter !== 'ALL' && t.readinessStatus !== readinessFilter) return false;
+      const hasLease = Boolean(row.lease && row.lease.until > nowMs);
+      const isOnline = Boolean(row.lease && nowMs - row.lease.lastSeen <= 90_000);
+      if (loginFilter === 'LOGGED_IN' && !hasLease) return false;
+      if (loginFilter === 'NOT_LOGGED_IN' && hasLease) return false;
+      if (presenceFilter === 'ONLINE' && !isOnline) return false;
+      if (presenceFilter === 'OFFLINE' && isOnline) return false;
+      if (readinessFilter === 'READY' && !row.standing?.ready) return false;
+      if (readinessFilter === 'NOT_READY' && row.standing?.ready) return false;
+      if (stageFilter !== 'ALL' && (row.standing?.stage || 'UNLOCK') !== stageFilter) return false;
       return true;
     });
 
     list.sort((a, b) => {
       if (sortBy === 'progress') {
-        if (b.totalProgressPct !== a.totalProgressPct) return b.totalProgressPct - a.totalProgressPct;
+        const ca = a.standing?.count ?? 0;
+        const cb = b.standing?.count ?? 0;
+        if (cb !== ca) return cb - ca;
+      } else if (sortBy === 'score') {
+        const sa = a.standing?.score ?? 0;
+        const sb = b.standing?.score ?? 0;
+        if (sb !== sa) return sb - sa;
+      } else if (sortBy === 'name') {
         return a.name.localeCompare(b.name);
+      } else {
+        const aa = a.standing?.lastActivity ?? 0;
+        const ab = b.standing?.lastActivity ?? 0;
+        if (ab !== aa) return ab - aa;
       }
-      if (sortBy === 'name') {
-        return a.name.localeCompare(b.name);
-      }
-      // activity descending
-      const aa = a.lastActivityAt ? new Date(a.lastActivityAt).getTime() : 0;
-      const ab = b.lastActivityAt ? new Date(b.lastActivityAt).getTime() : 0;
-      if (ab !== aa) return ab - aa;
       return a.name.localeCompare(b.name);
     });
-
     return list;
-  }, [teams, search, loginFilter, presenceFilter, stageFilter, readinessFilter, sortBy]);
+  }, [combined, search, loginFilter, presenceFilter, readinessFilter, stageFilter, sortBy, nowMs]);
 
-  async function handleChangeUnlockSet(teamId: string, setNumber: number) {
-    setSetBusyTeamId(teamId);
+  async function runTeamAdminAction(teamId: string, action: 'revoke' | 'reinstate' | 'adjustScore', extra: Record<string, unknown> = {}) {
+    if (!runId) return;
+    setBusyTeam(teamId);
     try {
-      await apiRequest(`/api/admin/teams/${teamId}/unlock-set`, {
-        method: 'PUT',
-        authKind: 'staff',
-        body: { setNumber },
-      });
-      pushToast('success', `Updated team riddle assignment to Set ${setNumber}.`);
-      await onRefresh();
+      await callCommand({ action, runId, team: teamId, ...extra });
+      pushToast('success', `Executed ${action} for ${teamId}`);
     } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Unable to change set assignment');
+      pushToast('error', err instanceof FunctionCallError ? err.message : `Failed ${action}`);
     } finally {
-      setSetBusyTeamId(null);
+      setBusyTeam(null);
     }
   }
-
-  async function handleRebalanceSets() {
-    setRebalancing(true);
-    try {
-      const res = await apiRequest<{ distribution: { set1: number; set2: number; set3: number } }>(
-        '/api/admin/teams/rebalance-sets',
-        { method: 'POST', authKind: 'staff' }
-      );
-      pushToast(
-        'success',
-        `Balanced riddle sets allocated: Set 1 (${res.distribution.set1}), Set 2 (${res.distribution.set2}), Set 3 (${res.distribution.set3}).`
-      );
-      await onRefresh();
-    } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Unable to rebalance riddle sets');
-    } finally {
-      setRebalancing(false);
-    }
-  }
-
-  if (!monitor) {
-    return <div className="saas-card p-6 text-sm text-[#5A6E7E]">Loading live team telemetry...</div>;
-  }
-
-  // Round 1 Lobby groupings
-  const readyLogged = teams.filter((t) => t.hasLoggedIn && t.round1Ready);
-  const notReadyLogged = teams.filter((t) => t.hasLoggedIn && !t.round1Ready);
-  const notLoggedInTeams = teams.filter((t) => !t.hasLoggedIn);
-  const disconnectedTeams = teams.filter((t) => t.hasLoggedIn && t.presence === 'OFFLINE');
 
   return (
-    <div className="space-y-5">
-      {/* Top 6 KPI Summary Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
-        <div className="saas-card p-4 border-l-4 border-l-[#004B59]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Registered</div>
-          <div className="text-2xl font-extrabold text-[#17364C] tabular-nums mt-1 flex items-center gap-2">
-            <Users className="w-5 h-5 text-[#004B59]" /> {summary.totalRegistered}
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <div className="saas-card p-3.5 border-l-4 border-l-[#004B59]">
+          <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Registered Roster</div>
+          <div className="text-xl font-extrabold text-[#17364C] mt-1">{kpis.total}</div>
+        </div>
+        <div className="saas-card p-3.5 border-l-4 border-l-[#2E6F5E]">
+          <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Active Leases</div>
+          <div className="text-xl font-extrabold text-[#2E6F5E] mt-1 flex items-center gap-1.5">
+            <LogIn className="w-4 h-4" /> {kpis.loggedIn}
           </div>
         </div>
-        <div className="saas-card p-4 border-l-4 border-l-[#004B59]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Logged In</div>
-          <div className="text-2xl font-extrabold text-[#004B59] tabular-nums mt-1 flex items-center gap-2">
-            <LogIn className="w-5 h-5 text-[#004B59]" /> {summary.loggedIn}
+        <div className="saas-card p-3.5 border-l-4 border-l-[#004B59]">
+          <div className="text-[11px] font-bold uppercase text-[#5A6E7E]">Online (&le;90s)</div>
+          <div className="text-xl font-extrabold text-[#004B59] mt-1 flex items-center gap-1.5">
+            <Wifi className="w-4 h-4" /> {kpis.online}
           </div>
         </div>
-        <div className="saas-card p-4 border-l-4 border-l-[#2E6F5E]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Online Now</div>
-          <div className="text-2xl font-extrabold text-[#1D5B4B] tabular-nums mt-1 flex items-center gap-2">
-            <Wifi className="w-5 h-5 text-[#2E6F5E]" /> {summary.online}
-          </div>
-        </div>
-        <div className="saas-card p-4 border-l-4 border-l-[#D9AE39] bg-[#FFF9EE]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#8F6510]">Ready (Round 1)</div>
-          <div className="text-2xl font-extrabold text-[#8F6510] tabular-nums mt-1 flex items-center gap-2">
-            <CheckCircle2 className="w-5 h-5 text-[#D9AE39]" /> {summary.ready}
-          </div>
-        </div>
-        <div className="saas-card p-4 border-l-4 border-l-[#B4232C]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Offline (Logged)</div>
-          <div className="text-2xl font-extrabold text-[#B4232C] tabular-nums mt-1 flex items-center gap-2">
-            <WifiOff className="w-5 h-5 text-[#B4232C]" /> {summary.offline}
-          </div>
-        </div>
-        <div className="saas-card p-4 border-l-4 border-l-[#9BA8B4]">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#5A6E7E]">Yet to Log In</div>
-          <div className="text-2xl font-extrabold text-[#4E6272] tabular-nums mt-1 flex items-center gap-2">
-            <Clock className="w-5 h-5 text-[#7B8B98]" /> {summary.notLoggedIn}
+        <div className="saas-card p-3.5 border-l-4 border-l-[#D9AE39]">
+          <div className="text-[11px] font-bold uppercase text-[#8F6510]">R1 Ready</div>
+          <div className="text-xl font-extrabold text-[#8F6510] mt-1 flex items-center gap-1.5">
+            <CheckCircle2 className="w-4 h-4" /> {kpis.ready}
           </div>
         </div>
       </div>
 
-      {/* Sub-view Switcher & Global Actions */}
-      <div className="saas-card p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white">
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSubTab('roster')}
-            className={`px-4 py-2 rounded-lg text-xs font-bold cursor-pointer border transition-colors ${
-              subTab === 'roster'
-                ? 'bg-[#004B59] text-[#FFF4DF] border-[#004B59]'
-                : 'bg-[#FFF9EE] text-[#17364C] border-[#E3DCCB] hover:border-[#D9AE39]'
-            }`}
-          >
-            Persistent 30-Team Roster ({teams.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('readiness')}
-            className={`px-4 py-2 rounded-lg text-xs font-bold cursor-pointer border transition-colors ${
-              subTab === 'readiness'
-                ? 'bg-[#004B59] text-[#FFF4DF] border-[#004B59]'
-                : 'bg-[#FFF9EE] text-[#17364C] border-[#E3DCCB] hover:border-[#D9AE39]'
-            }`}
-          >
-            Round 1 Waiting Room ({summary.ready}/{summary.totalRegistered} Ready)
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {!eventFrozen && (
-            <>
-              <button
-                type="button"
-                disabled={rebalancing}
-                onClick={() => void handleRebalanceSets()}
-                className="px-3 py-2 rounded-lg bg-[#FFF9EE] hover:bg-[#FFF0CC] border border-[#D9AE39]/50 text-[#8F6510] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Shuffle className="w-3.5 h-3.5" /> {rebalancing ? 'Allocating...' : 'Balance Riddle Sets'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmStartOpen(true)}
-                className="px-4 py-2 rounded-lg bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold uppercase tracking-wide inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
-              >
-                <Play className="w-3.5 h-3.5" /> Start Round 1
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => void onRefresh()}
-            className="px-3 py-2 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-xs font-semibold text-[#17364C] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> Sync
-          </button>
-        </div>
-      </div>
-
-      {subTab === 'roster' ? (
-        <div className="saas-card p-5 space-y-4">
-          {/* Search & Multi-Facet Filters */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs">
-            <div className="relative lg:col-span-2">
-              <Search className="w-3.5 h-3.5 text-[#5A6E7E] absolute left-3 top-2.5" />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search team name, leader email, or ID..."
-                className="w-full pl-8 pr-3 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C] focus:border-[#004B59] focus:outline-none"
-              />
-            </div>
-
-            <select
-              value={loginFilter}
-              onChange={(e) => setLoginFilter(e.target.value as typeof loginFilter)}
-              className="px-2.5 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
-              aria-label="Filter by login status"
-            >
-              <option value="ALL">Login: All</option>
-              <option value="LOGGED_IN">Logged In Only</option>
-              <option value="NOT_LOGGED_IN">Not Logged In Only</option>
-            </select>
-
-            <select
-              value={presenceFilter}
-              onChange={(e) => setPresenceFilter(e.target.value as typeof presenceFilter)}
-              className="px-2.5 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
-              aria-label="Filter by presence"
-            >
-              <option value="ALL">Presence: All</option>
-              <option value="ONLINE">Online</option>
-              <option value="RECONNECTING">Reconnecting</option>
-              <option value="OFFLINE">Offline</option>
-            </select>
-
-            <select
-              value={readinessFilter}
-              onChange={(e) => setReadinessFilter(e.target.value)}
-              className="px-2.5 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
-              aria-label="Filter by readiness"
-            >
-              <option value="ALL">Readiness: All</option>
-              {['NOT LOGGED IN', 'NOT READY', 'READY', 'ACTIVE', 'WAITING AT CHECKPOINT', 'ELIMINATED', 'FINISHED'].map((r) => (
-                <option key={r} value={r}>{r}</option>
-              ))}
-            </select>
-
-            <div className="flex gap-1.5">
-              <select
-                value={stageFilter}
-                onChange={(e) => setStageFilter(e.target.value)}
-                className="flex-1 px-2.5 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
-                aria-label="Filter by round"
-              >
-                <option value="ALL">Round: All</option>
-                {['REGISTERED', 'UNLOCK_ACTIVE', 'BINGO_SEQUENTIAL', 'CHECKPOINT_WAIT', 'BINGO_OPEN', 'CHECKPOINT_2_WAIT', 'REVEAL_ACTIVE', 'FINISHED', 'ELIMINATED'].map((st) => (
-                  <option key={st} value={st}>{st}</option>
-                ))}
-              </select>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-                className="px-2.5 py-2 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
-                aria-label="Sort teams"
-              >
-                <option value="activity">Sort: Activity</option>
-                <option value="progress">Sort: Progress</option>
-                <option value="name">Sort: Name</option>
-              </select>
-            </div>
+      <div className="saas-card p-4 sm:p-5 space-y-4">
+        {/* Round 1 Waiting Room & Persistent Roster Bar */}
+        <div className="rounded-xl border border-[#E8DCC0] bg-[#FFFDF8] p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-extrabold text-[#17364C]">
+              Persistent Roster ({roster.length} teams)
+            </span>
+            <span className="text-[#5A6E7E]">
+              • Round 1 Waiting Room: <strong>{kpis.ready}</strong> ready • <strong>{kpis.loggedIn}</strong> logged in
+            </span>
           </div>
-
-          {/* Mobile Cards */}
-          <div className="md:hidden space-y-2.5">
-            {filteredTeams.map((t) => (
-              <div key={t.teamId} className="p-3.5 rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] space-y-2 text-xs">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-extrabold text-sm text-[#17364C] truncate">{t.name}</div>
-                    <div className="text-[11px] text-[#5A6E7E] truncate">{t.leaderEmail || 'No email'} &bull; {t.teamCode}</div>
-                  </div>
-                  <StatusBadge value={t.presence} tone={presenceTone(t.presence)} />
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <StatusBadge value={t.hasLoggedIn ? 'LOGGED IN' : 'NOT LOGGED IN'} tone={t.hasLoggedIn ? 'accent' : 'neutral'} />
-                  <StatusBadge value={t.readinessStatus} tone={readinessTone(t.readinessStatus)} />
-                </div>
-                <div className="flex justify-between text-[11px] text-[#4E6272] tabular-nums">
-                  <span>{t.currentRound}</span>
-                  <span>{t.tasksCompletedCount}/25 ({t.totalProgressPct}%)</span>
-                </div>
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  <select
-                    disabled={eventFrozen || setBusyTeamId === t.teamId}
-                    value={t.unlockSetNumber}
-                    onChange={(e) => void handleChangeUnlockSet(t.teamId, Number(e.target.value))}
-                    className="px-2 py-1 rounded bg-white border border-[#D7C9AA] text-[11px] disabled:opacity-60"
-                  >
-                    <option value={1}>Set 1 (FISH9)</option>
-                    <option value={2}>Set 2 (BEAR2)</option>
-                    <option value={3}>Set 3 (KITE5)</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => void onInspectTeam(t.teamId)}
-                    className="px-3 py-1 rounded bg-[#004B59] text-[#FFF4DF] text-[11px] font-bold cursor-pointer"
-                  >
-                    Inspect
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Desktop Live Team Monitor Table */}
-          <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-[#FFF9EE] text-[#5A6E7E] border-b border-[#E3DCCB]">
-                <tr>
-                  <th className="py-2.5 px-3 font-bold">Team &amp; ID</th>
-                  <th className="py-2.5 px-3 font-bold">Login</th>
-                  <th className="py-2.5 px-3 font-bold">Presence</th>
-                  <th className="py-2.5 px-3 font-bold">Current Stage</th>
-                  <th className="py-2.5 px-3 font-bold">Progress</th>
-                  <th className="py-2.5 px-3 font-bold">Readiness</th>
-                  <th className="py-2.5 px-3 font-bold">R1 Set</th>
-                  <th className="py-2.5 px-3 font-bold">Last Activity</th>
-                  <th className="py-2.5 px-3 font-bold">Profile</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#EFE7D6]">
-                {filteredTeams.map((t) => (
-                  <tr
-                    key={t.teamId}
-                    className={
-                      t.state === 'ELIMINATED'
-                        ? 'bg-[#FEECEC]/35 opacity-85'
-                        : t.presence === 'ONLINE'
-                          ? 'hover:bg-[#FFFDF8]'
-                          : 'bg-[#F8F5EC]/60'
-                    }
-                  >
-                    <td className="py-3 px-3">
-                      <div className="font-bold text-[#17364C]">{t.name}</div>
-                      <div className="text-[11px] text-[#5A6E7E]">{t.leaderEmail || '—'}</div>
-                      <div className="font-mono text-[10px] text-[#004B59]">{t.teamCode}</div>
-                    </td>
-                    <td className="py-3 px-3">
-                      <StatusBadge value={t.hasLoggedIn ? 'LOGGED IN' : 'NOT LOGGED IN'} tone={t.hasLoggedIn ? 'accent' : 'neutral'} />
-                    </td>
-                    <td className="py-3 px-3">
-                      <StatusBadge value={t.presence} tone={presenceTone(t.presence)} />
-                      {t.activeSessionCount > 1 && (
-                        <div className="text-[10px] text-[#8F6510] mt-0.5">{t.activeSessionCount} sessions</div>
-                      )}
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="font-semibold text-[#17364C]">{t.currentRound}</div>
-                      <div className="text-[10px] font-mono text-[#5A6E7E]">{t.state}</div>
-                    </td>
-                    <td className="py-3 px-3 tabular-nums">
-                      <div className="font-bold text-[#004B59]">
-                        {t.tasksCompletedCount}/25 tasks ({t.totalProgressPct}%)
-                      </div>
-                      <div className="w-24 h-1.5 rounded-full bg-[#EFE7D6] mt-1 overflow-hidden">
-                        <div className="h-full bg-[#004B59]" style={{ width: `${t.totalProgressPct}%` }} />
-                      </div>
-                    </td>
-                    <td className="py-3 px-3">
-                      <StatusBadge value={t.readinessStatus} tone={readinessTone(t.readinessStatus)} />
-                    </td>
-                    <td className="py-3 px-3">
-                      <select
-                        disabled={eventFrozen || setBusyTeamId === t.teamId}
-                        value={t.unlockSetNumber}
-                        onChange={(e) => void handleChangeUnlockSet(t.teamId, Number(e.target.value))}
-                        className="px-2 py-1 rounded bg-white border border-[#D7C9AA] text-[11px] font-semibold disabled:opacity-65"
-                      >
-                        <option value={1}>Set 1</option>
-                        <option value={2}>Set 2</option>
-                        <option value={3}>Set 3</option>
-                      </select>
-                    </td>
-                    <td className="py-3 px-3 font-mono text-[11px] text-[#5A6E7E] tabular-nums">
-                      {t.lastActivityAt ? formatLocalTime(t.lastActivityAt) : '—'}
-                    </td>
-                    <td className="py-3 px-3">
-                      <button
-                        type="button"
-                        onClick={() => void onInspectTeam(t.teamId)}
-                        className="px-2.5 py-1 rounded bg-white border border-[#D7C9AA] hover:border-[#004B59] text-[11px] font-bold text-[#17364C] cursor-pointer"
-                      >
-                        Inspect
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : (
-        /* ROUND 1 WAITING ROOM READINESS GROUPED SCREEN */
-        <div className="space-y-4">
-          <div className="saas-card p-5 bg-[#003A48] text-[#FFF4DF] flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-2 border-[#D9AE39]">
-            <div>
-              <div className="text-[11px] font-extrabold uppercase tracking-[0.16em] text-[#D9AE39]">
-                Round 1 Pre-Start Lobby Monitor
-              </div>
-              <h2 className="text-2xl font-extrabold text-white mt-0.5 tabular-nums">
-                {summary.ready} / {summary.totalRegistered} TEAMS READY
-              </h2>
-              <p className="text-xs text-[#FFF4DF]/80 mt-0.5">
-                {eventFrozen
-                  ? 'Round 1 readiness snapshot is frozen because competition has launched.'
-                  : 'Event never auto-starts. Review missing/not-ready teams below, then click Start Round 1 when ready.'}
-              </p>
-            </div>
-            {!eventFrozen && (
-              <button
-                type="button"
-                onClick={() => setConfirmStartOpen(true)}
-                className="px-5 py-3 rounded-xl bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] text-xs font-extrabold uppercase tracking-wider inline-flex items-center gap-2 cursor-pointer shrink-0"
-              >
-                <Play className="w-4 h-4" /> Start Round 1 Now
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Group 1: Logged in and ready */}
-            <ReadinessBucketCard
-              title={`1. Logged In & Ready (${readyLogged.length})`}
-              tone="success"
-              emptyText="No teams have pressed WE ARE READY yet."
-              teams={readyLogged}
-              onInspect={onInspectTeam}
-            />
-            {/* Group 2: Logged in but not ready */}
-            <ReadinessBucketCard
-              title={`2. Logged In — Not Ready Yet (${notReadyLogged.length})`}
-              tone="warning"
-              emptyText="All logged-in teams are marked Ready!"
-              teams={notReadyLogged}
-              onInspect={onInspectTeam}
-            />
-            {/* Group 3: Not logged in */}
-            <ReadinessBucketCard
-              title={`3. Not Logged In (${notLoggedInTeams.length})`}
-              tone="neutral"
-              emptyText="Every registered team has logged in."
-              teams={notLoggedInTeams}
-              onInspect={onInspectTeam}
-            />
-            {/* Group 4: Disconnected (was logged in, now offline) */}
-            <ReadinessBucketCard
-              title={`4. Disconnected (${disconnectedTeams.length})`}
-              tone="error"
-              emptyText="Zero logged-in teams are disconnected."
-              teams={disconnectedTeams}
-              onInspect={onInspectTeam}
-            />
-          </div>
-        </div>
-      )}
-
-      <ConfirmDialog
-        open={confirmStartOpen}
-        title="Start Round 1 Competition?"
-        description={`Current Lobby Readiness: ${summary.ready} / ${summary.totalRegistered} teams Ready (${notReadyLogged.length} logged in not ready, ${notLoggedInTeams.length} yet to log in). Starting freezes Round 1 riddle set assignments and begins the live clock.`}
-        confirmLabel="Confirm & Start Event"
-        variant="warning"
-        onConfirm={async () => {
-          setConfirmStartOpen(false);
-          await onStartEvent();
-        }}
-        onCancel={() => setConfirmStartOpen(false)}
-      />
-    </div>
-  );
-}
-
-function ReadinessBucketCard({
-  title,
-  tone,
-  emptyText,
-  teams,
-  onInspect,
-}: {
-  title: string;
-  tone: 'success' | 'warning' | 'error' | 'neutral';
-  emptyText: string;
-  teams: LiveTeamMonitorEntry[];
-  onInspect: (teamId: string) => Promise<void>;
-}) {
-  const borderCls =
-    tone === 'success'
-      ? 'border-t-4 border-t-[#2E6F5E]'
-      : tone === 'warning'
-        ? 'border-t-4 border-t-[#D9AE39]'
-        : tone === 'error'
-          ? 'border-t-4 border-t-[#B4232C]'
-          : 'border-t-4 border-t-[#7B8B98]';
-
-  return (
-    <div className={`saas-card p-4 space-y-3 ${borderCls}`}>
-      <h3 className="text-sm font-extrabold text-[#17364C]">{title}</h3>
-      {teams.length === 0 ? (
-        <div className="rounded-lg bg-[#FFFDF8] border border-[#EFE7D6] p-4 text-xs text-[#5A6E7E]">
-          {emptyText}
-        </div>
-      ) : (
-        <div className="space-y-2 max-h-72 overflow-y-auto">
-          {teams.map((t) => (
-            <div
-              key={t.teamId}
-              className="p-2.5 rounded-lg bg-[#FFFDF8] border border-[#E3DCCB] flex items-center justify-between gap-2 text-xs"
-            >
-              <div className="min-w-0">
-                <div className="font-bold text-[#17364C] truncate">{t.name}</div>
-                <div className="text-[11px] text-[#5A6E7E] truncate">
-                  {t.leaderEmail || t.teamCode} &bull; Set {t.unlockSetNumber}
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <StatusBadge value={t.presence} tone={presenceTone(t.presence)} />
+          {eventStatus === 'PREPARED' && (
+            <div className="flex flex-wrap gap-2">
+              {onRebalanceSets && (
                 <button
                   type="button"
-                  onClick={() => void onInspect(t.teamId)}
-                  className="px-2 py-1 rounded bg-white border border-[#D7C9AA] text-[11px] font-semibold cursor-pointer"
+                  onClick={onRebalanceSets}
+                  className="px-3 py-1.5 rounded-lg bg-white border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] font-bold cursor-pointer"
                 >
-                  Inspect
+                  Balance Riddle Sets
                 </button>
-              </div>
+              )}
+              {onStartRound1 && (
+                <button
+                  type="button"
+                  onClick={onStartRound1}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#D9AE39] hover:bg-[#e5be4f] text-[#002D38] font-extrabold cursor-pointer"
+                >
+                  START ROUND 1
+                </button>
+              )}
             </div>
-          ))}
+          )}
         </div>
-      )}
+
+        {/* Clean Aligned Filter Toolbar (Zero Sort-By Clipping) */}
+        <div
+          data-testid="admin-monitor-toolbar"
+          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5 text-xs items-center"
+        >
+          <div className="relative sm:col-span-2 lg:col-span-3 xl:col-span-2">
+            <Search className="w-3.5 h-3.5 text-[#5A6E7E] absolute left-3 top-2.5 pointer-events-none" />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search team name, email, or ID..."
+              className="w-full h-9 pl-8 pr-3 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C] focus:border-[#004B59] focus:outline-none"
+            />
+          </div>
+
+          <select
+            value={loginFilter}
+            onChange={(e) => setLoginFilter(e.target.value as typeof loginFilter)}
+            aria-label="Filter by login state"
+            className="w-full h-9 px-2.5 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
+          >
+            <option value="ALL">Login: All</option>
+            <option value="LOGGED_IN">Logged In Only</option>
+            <option value="NOT_LOGGED_IN">Not Logged In</option>
+          </select>
+
+          <select
+            value={presenceFilter}
+            onChange={(e) => setPresenceFilter(e.target.value as typeof presenceFilter)}
+            aria-label="Filter by presence"
+            className="w-full h-9 px-2.5 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
+          >
+            <option value="ALL">Presence: All</option>
+            <option value="ONLINE">Online</option>
+            <option value="OFFLINE">Offline</option>
+          </select>
+
+          <select
+            value={readinessFilter}
+            onChange={(e) => setReadinessFilter(e.target.value as typeof readinessFilter)}
+            aria-label="Filter by readiness"
+            className="w-full h-9 px-2.5 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
+          >
+            <option value="ALL">Ready: All</option>
+            <option value="READY">Ready</option>
+            <option value="NOT_READY">Not Ready</option>
+          </select>
+
+          <select
+            value={stageFilter}
+            onChange={(e) => setStageFilter(e.target.value)}
+            aria-label="Filter by stage"
+            className="w-full h-9 px-2.5 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] text-[#17364C]"
+          >
+            <option value="ALL">Round: All</option>
+            {['UNLOCK', 'SEQUENTIAL', 'CP1_WAIT', 'OPEN', 'CHECKPOINT_2_COMPLETE', 'REVEAL', 'FINISHED', 'ELIMINATED'].map((st) => (
+              <option key={st} value={st}>{st}</option>
+            ))}
+          </select>
+
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+            aria-label="Sort teams by"
+            data-testid="admin-sort-by"
+            className="w-full h-9 px-2.5 rounded-lg bg-[#FFFDF8] border border-[#D7C9AA] font-semibold text-[#17364C]"
+          >
+            <option value="activity">Sort By: Recent Activity</option>
+            <option value="progress">Sort By: Tasks Progress</option>
+            <option value="score">Sort By: Score</option>
+            <option value="name">Sort By: Team Name</option>
+          </select>
+        </div>
+
+        {/* Mobile Cards */}
+        <div className="md:hidden space-y-2.5">
+          {filtered.map((row) => {
+            const st = row.standing;
+            const hasLease = Boolean(row.lease && row.lease.until > nowMs);
+            const isOnline = Boolean(row.lease && nowMs - row.lease.lastSeen <= 90_000);
+            return (
+              <div key={row.id} className="p-3.5 rounded-xl bg-[#FFFDF8] border border-[#E3DCCB] space-y-2 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-sm text-[#17364C] truncate">{row.name}</div>
+                    <div className="text-[11px] text-[#5A6E7E] truncate">{row.email} &bull; Set #{row.set}</div>
+                  </div>
+                  <StatusBadge value={st?.stage || 'UNLOCK'} />
+                </div>
+                <div className="flex flex-wrap gap-2 text-[11px] text-[#4E6272]">
+                  <span>Session: <strong>{hasLease ? (isOnline ? 'Online' : 'Idle Lease') : 'Signed Out'}</strong></span>
+                  <span>Tasks: <strong>{st?.count ?? 0}/25</strong></span>
+                  <span>Score: <strong>{st?.score ?? 0}</strong></span>
+                  <span>Warns: <strong>{st?.warnings ?? 0}</strong></span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {hasLease && (
+                    <button
+                      type="button"
+                      disabled={busyTeam === row.id}
+                      onClick={() => void runTeamAdminAction(row.id, 'revoke')}
+                      className="px-2.5 py-1 rounded bg-[#FEECEC] text-[#B4232C] font-bold text-[11px] cursor-pointer"
+                    >
+                      Revoke Session
+                    </button>
+                  )}
+                  {st?.stage === 'ELIMINATED' && (
+                    <button
+                      type="button"
+                      disabled={busyTeam === row.id}
+                      onClick={() => void runTeamAdminAction(row.id, 'reinstate', { reason: 'Monitor reinstate' })}
+                      className="px-2.5 py-1 rounded bg-[#E8F5EF] text-[#1D5B4B] font-bold text-[11px] cursor-pointer"
+                    >
+                      Reinstate
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#003A48] text-[#FFF4DF] uppercase text-[10px] tracking-wider">
+              <tr>
+                <th className="px-3 py-2.5">Team</th>
+                <th className="px-3 py-2.5">Session / Presence</th>
+                <th className="px-3 py-2.5">Stage</th>
+                <th className="px-3 py-2.5">R1 / R2</th>
+                <th className="px-3 py-2.5">CP1 / CP2</th>
+                <th className="px-3 py-2.5">Warn / Score</th>
+                <th className="px-3 py-2.5 text-right">Recovery</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#EFE7D6]">
+              {filtered.map((row) => {
+                const st = row.standing;
+                const hasLease = Boolean(row.lease && row.lease.until > nowMs);
+                const isOnline = Boolean(row.lease && nowMs - row.lease.lastSeen <= 90_000);
+                return (
+                  <tr key={row.id} className="hover:bg-[#FFF9EE]">
+                    <td className="px-3 py-2.5">
+                      <div className="font-bold text-[#17364C]">{row.name}</div>
+                      <div className="text-[11px] text-[#5A6E7E]">
+                        {row.id} &bull; {row.email} &bull; Set #{row.set}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {hasLease ? (
+                          <span className={`inline-flex items-center gap-1 font-bold ${isOnline ? 'text-[#2E6F5E]' : 'text-[#8F6510]'}`}>
+                            {isOnline ? <Activity className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                            {isOnline ? 'Online' : 'Leased'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[#7B8B98]">
+                            <WifiOff className="w-3.5 h-3.5" /> Not Active
+                          </span>
+                        )}
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${st?.ready ? 'bg-[#E8F5EF] text-[#1D5B4B]' : 'bg-[#FFF6DB] text-[#8F6510]'}`}>
+                          {st?.ready ? 'R1 Ready' : 'Waiting'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-[#7B8B98] mt-0.5">
+                        {st?.lastActivity ? `Act: ${formatLocalTime(new Date(st.lastActivity).toISOString())}` : 'No activity'}
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5"><StatusBadge value={st?.stage || 'UNLOCK'} /></td>
+                    <td className="px-3 py-2.5 font-mono">
+                      R1 {st?.solvedCount ?? 0}/5 &bull; {st?.count ?? 0}/25
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[11px]">
+                      {st?.cp1Elapsed !== null && st?.cp1Elapsed !== undefined ? formatDurationMs(st.cp1Elapsed) : '—'}
+                      {' / '}
+                      {st?.cp2Elapsed !== null && st?.cp2Elapsed !== undefined ? formatDurationMs(st.cp2Elapsed) : '—'}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono">
+                      <span className={(st?.warnings ?? 0) > 0 ? 'text-[#B4232C] font-bold' : ''}>
+                        {st?.warnings ?? 0}W
+                      </span>
+                      {' • '}
+                      <strong className="text-[#004B59]">{st?.score ?? 0}pt</strong>
+                    </td>
+                    <td className="px-3 py-2.5 text-right space-x-1">
+                      {hasLease && (
+                        <button
+                          type="button"
+                          disabled={busyTeam === row.id}
+                          onClick={() => void runTeamAdminAction(row.id, 'revoke')}
+                          className="px-2 py-1 rounded bg-[#FEECEC] hover:bg-[#fbd5d5] text-[#B4232C] font-bold text-[10px] cursor-pointer"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                      {st?.stage === 'ELIMINATED' && (
+                        <button
+                          type="button"
+                          disabled={busyTeam === row.id}
+                          onClick={() => void runTeamAdminAction(row.id, 'reinstate', { reason: 'Admin restore' })}
+                          className="px-2 py-1 rounded bg-[#E8F5EF] text-[#1D5B4B] font-bold text-[10px] cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Reinstate
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busyTeam === row.id}
+                        onClick={() => void runTeamAdminAction(row.id, 'adjustScore', { delta: 5, reason: 'Manual bonus' })}
+                        className="px-2 py-1 rounded bg-[#FFF6DB] text-[#8F6510] font-bold text-[10px] cursor-pointer"
+                      >
+                        +5pt
+                      </button>
+                      {onInspectTeam && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectTeam(row.id)}
+                          className="px-2 py-1 rounded bg-[#FFFDF8] border border-[#D7C9AA] hover:border-[#004B59] text-[#17364C] font-bold text-[10px] cursor-pointer"
+                        >
+                          Profile
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 }

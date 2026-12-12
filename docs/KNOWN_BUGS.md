@@ -1,0 +1,16 @@
+# Reported issues and diagnostic evidence
+
+These are inspection findings. No live incident trace was available. The reported symptom and the code path that could explain it are distinguished below.
+
+| Symptom | Evidence in this revision | Verification on an isolated run |
+|---|---|---|
+| Incomplete workspace / Retry Connection on refresh | ParticipantPortal rejects /team/state when normalize.validateTeamFullState cannot find the required event, team or round fields. teamState reads many independent queries, often destructuring only data. A failed request and a rejected response shape need separate diagnostics. | Refresh the authorized tab before and after unlock, after pause and on reconnect. Capture status, missing field names and run version without tokens or answers. |
+| Stale Round 2 or missed updates | useRealtime triggers refetches from broadcasts, Postgres events and reconnect. A snapshot combines independently read data. In-place reset reuses identity. | Compare two ordered snapshots around unlock/CP1 and old-tab reconnect after reset. Record run ID, revision and server time. |
+| Second device admitted | auth team login inserts a new team_sessions row; updating team_presence does not revoke or reject it. | Concurrent sign-in and same-device refresh should have different outcomes. |
+| QR detected but subsequent approval fails | VolunteerPortal pauses camera during request and suppresses rapid repeats. Edge consumes a token before separate completion/ledger/log writes. Some writes ignore returned database errors. Camera detection alone cannot identify the failing step. | Scan multiple distinct codes consecutively, repeat a verified code and interrupt connectivity after acceptance. Compare response, completion, score, scan log and both devices. |
+| Incorrect or repeated fragments | admin poster/upload changes master path only. seed-fragments separately uploads 16 entries. FragmentImage caches by role and opaque ID without poster version, and swallows fetch errors. | Compare all 16 actual tile hashes, crop coordinates and source version on admin and two team devices after publishing a different master. |
+| Incomplete checkpoints | participant answer at 25 sets REVEAL_ACTIVE; volunteer completePhysicalTask lacks the 25/25 transition; admin finalization separately updates teams. CP2 preview shares CP1 elapsed field. | Run technical-last and QR-last teams, freeze each time independently, reload at the gate, and finalize once under concurrent admin actions. |
+| Layout needs zoom-out | index.css clips horizontal overflow. The existing readiness report documents earlier narrow-screen fixes. Clipping may hide content, and source cannot identify the affected viewport. | At 320, 360, 390 and 430 CSS px test long code/questions, keyboard, camera, dialogs and occupied-slot swaps with default zoom. |
+| Reset retains state | admin event reset reuses the event row and clears selected records. It does not archive a run or invalidate all previous sessions/tokens. | Complete two isolated runs with the same roster. Require fresh progress and scores, inaccessible old actions and intact first-run history. |
+
+Other confirmed differences include the existing fragment tray, lack of second-place assignment in the submit handler and volunteer manual-operation routes. See CURRENT_STATE_AUDIT.md.

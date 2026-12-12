@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
-  ExternalLink,
   Flag,
   Lock,
   Maximize2,
@@ -16,125 +15,124 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import type { GridTaskItem, TeamFullState } from '../../types';
-import { ApiError, apiRequest, newIdempotencyKey } from '../../lib/api';
+import type { GridTaskState, PublicEventCurrent, TeamWorkspace } from '../../types';
+import { callCommand, FunctionCallError } from '../../lib/firebase';
+import { computeRunElapsedMs } from '../../lib/normalize';
 import { formatDurationMs, formatLocalTime } from '../../lib/time';
-import { normalizeBranding } from '../../lib/normalize';
 import { useToast } from '../ui/ToastProvider';
 import { FragmentImage } from '../FragmentImage';
 
 interface GeneratedQrState {
   taskId: string;
-  taskCode: string;
   taskTitle: string;
-  qrToken: string;
+  station: string | null;
+  token: string;
   qrSvg: string;
-  expiresAtMs: number;
-  station: { code: string; name: string; location: string } | null;
+  until: number;
 }
 
 export function Round2Bingo({
-  state,
-  onRefresh,
-  onEnterReveal,
+  team,
+  event,
+  nowTick,
 }: {
-  state: TeamFullState;
-  onRefresh: () => Promise<void>;
-  onEnterReveal?: () => void;
+  team: TeamWorkspace;
+  event: PublicEventCurrent;
+  nowTick: number;
 }) {
   const { pushToast } = useToast();
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [answerInput, setAnswerInput] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // Physical QR modal state
   const [qrState, setQrState] = useState<GeneratedQrState | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
   const [enlargeQr, setEnlargeQr] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // 3D Flip-card fragment reveal modal state
-  const [revealedFragment, setRevealedFragment] = useState<{ opaqueId: string; taskCode?: string | null; isFinal?: boolean } | null>(null);
+  const [revealedTileId, setRevealedTileId] = useState<string | null>(null);
   const [cardFlipped, setCardFlipped] = useState(false);
-  const initialFragments = Array.isArray(state.round3?.fragments) ? state.round3.fragments : [];
-  const prevFragIdsRef = useRef<Set<string>>(new Set(initialFragments.map((f) => f.opaqueId)));
+  const prevFragsRef = useRef<Set<string>>(new Set(team.fragments));
 
-  const tasks = Array.isArray(state.round2?.tasks) ? state.round2.tasks : [];
+  const tasks = Array.isArray(team.grid) ? team.grid : [];
   const selectedTask = useMemo(() => tasks.find((t) => t.id === selectedTaskId) || null, [tasks, selectedTaskId]);
 
-  const isRunning = state.event.status === 'RUNNING';
-  const isWaitingCp = state.team.state === 'CHECKPOINT_WAIT' || state.team.state === 'CHECKPOINT_2_WAIT';
-  const all25Complete = state.team.completedTasksCount >= 25;
+  const isRunning = event.status === 'RUNNING';
+  const isWaitingCp1 = team.stage === 'CP1_WAIT';
+  const isCp2Complete = team.stage === 'CHECKPOINT_2_COMPLETE';
+  const all25Complete = team.completed.length >= 25;
 
-  // Detect newly unlocked fragments (including from volunteer QR scan over WebSocket!)
   useEffect(() => {
-    const prev = prevFragIdsRef.current;
-    const current = Array.isArray(state.round3?.fragments) ? state.round3.fragments : [];
-    if (current.length > prev.size) {
-      const newlyAdded = current.find((f) => !prev.has(f.opaqueId)) || current[current.length - 1];
-      if (newlyAdded) {
-        triggerFragmentFlipModal(newlyAdded.opaqueId, newlyAdded.taskCode, newlyAdded.isFinalSealed);
-        setQrState(null); // dismiss QR modal if volunteer just scanned it!
-        setEnlargeQr(false);
-      }
+    if (team.completed.length === 0) {
+      setSelectedTaskId(null);
+      setAnswerInput('');
+      setQrState(null);
+      setEnlargeQr(false);
+      setRevealedTileId(null);
     }
-    prevFragIdsRef.current = new Set(current.map((f) => f.opaqueId));
-  }, [state.round3.fragments]);
+  }, [team.completed.length]);
 
-  // Countdown tick for active QR modal
   useEffect(() => {
-    if (!qrState) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 500);
-    return () => clearInterval(id);
-  }, [qrState]);
+    const prev = prevFragsRef.current;
+    const newlyAdded = team.fragments.find((fid) => !prev.has(fid));
+    if (newlyAdded) {
+      setCardFlipped(false);
+      setRevealedTileId(newlyAdded);
+      setQrState(null);
+      setEnlargeQr(false);
+      window.setTimeout(() => setCardFlipped(true), 120);
+    }
+    prevFragsRef.current = new Set(team.fragments);
+  }, [team.fragments]);
 
-  function triggerFragmentFlipModal(opaqueId: string, taskCode?: string | null, isFinal?: boolean) {
-    setCardFlipped(false);
-    setRevealedFragment({ opaqueId, taskCode, isFinal });
-    window.setTimeout(() => setCardFlipped(true), 120);
-  }
+  const cp2TimerMs = useMemo(() => {
+    if (team.cp2Elapsed !== null) return team.cp2Elapsed;
+    if (event.cp2Started === null) return null;
+    const totalRunElapsed = computeRunElapsedMs(event, nowTick);
+    return Math.max(0, totalRunElapsed - event.cp2Started);
+  }, [event, team.cp2Elapsed, nowTick]);
 
-  function openTask(task: GridTaskItem) {
+  const qrRemainingMs = qrState ? Math.max(0, qrState.until - nowTick) : 0;
+
+  function openTask(task: GridTaskState) {
     setSelectedTaskId(task.id);
     setAnswerInput('');
     setQrState(null);
     setEnlargeQr(false);
   }
 
-  async function handleRequestQr(task: GridTaskItem) {
+  async function handleRequestQr(task: GridTaskState) {
     setQrBusy(true);
     try {
-      const res = await apiRequest<{
-        qrToken: string;
-        expiresAt: string;
-        ttlSeconds: number;
-        taskCode: string;
-        taskTitle: string;
-        station: { code: string; name: string; location: string } | null;
-      }>(`/api/tasks/${task.id}/qr-token`, {
-        method: 'POST',
-        authKind: 'team',
+      const res = await callCommand<{
+        token: string;
+        until: number;
+        task: string;
+        taskTitle?: string;
+        station?: string | null;
+      }>({
+        action: 'qr',
+        runId: team.runId,
+        team: team.id,
+        task: task.id,
       });
 
-      const qrSvg = await QRCode.toString(res.qrToken, {
+      const qrSvg = await QRCode.toString(res.token, {
         type: 'svg',
         errorCorrectionLevel: 'Q',
         margin: 4,
         color: { dark: '#000000', light: '#FFFFFF' },
       });
 
-      setNowMs(Date.now());
       setQrState({
         taskId: task.id,
-        taskCode: res.taskCode,
-        taskTitle: res.taskTitle,
-        qrToken: res.qrToken,
+        taskTitle: res.taskTitle || task.title,
+        station: res.station || task.station,
+        token: res.token,
         qrSvg,
-        expiresAtMs: new Date(res.expiresAt).getTime(),
-        station: res.station,
+        until: res.until,
       });
     } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Unable to generate verification QR');
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Unable to generate verification QR');
     } finally {
       setQrBusy(false);
     }
@@ -142,355 +140,225 @@ export function Round2Bingo({
 
   async function handleSubmitTask(e: React.FormEvent) {
     e.preventDefault();
-    if (!selectedTask) return;
-    if (!answerInput.trim()) {
-      pushToast('error', 'Select or enter an answer first.');
+    if (!selectedTask || busy) return;
+    const cleaned = selectedTask.multiline ? answerInput.replace(/\r\n/g, '\n').trim() : answerInput.trim();
+    if (!cleaned) {
+      pushToast('error', 'Enter an answer before submitting.');
       return;
     }
     setBusy(true);
     try {
-      const res = await apiRequest<{
-        correct: boolean;
-        attemptsUsed?: number;
-        maxRetries?: number;
-        isRetryPenalty?: boolean;
-        penaltyApplied?: number;
-        newScore?: number;
-        message?: string;
-        sideEffects?: { releasedFragmentOpaqueId?: string | null };
-      }>(`/api/tasks/${selectedTask.id}/answer`, {
-        method: 'POST',
-        authKind: 'team',
-        body: { answer: answerInput.trim(), idempotencyKey: newIdempotencyKey() },
+      const res = await callCommand<{ correct: boolean }>({
+        action: 'answer',
+        runId: team.runId,
+        team: team.id,
+        task: selectedTask.id,
+        answer: cleaned,
       });
-      pushToast(
-        res.correct ? 'success' : 'error',
-        res.correct
-          ? `Task ${selectedTask.code} completed!${res.sideEffects?.releasedFragmentOpaqueId ? ' Poster fragment unlocked!' : ''}`
-          : res.message ||
-              (res.isRetryPenalty && res.penaltyApplied
-                ? `Incorrect answer for ${selectedTask.code} — -${res.penaltyApplied} pt retry penalty (Score: ${res.newScore ?? ''}).`
-                : `Incorrect answer for ${selectedTask.code}. Attempts used: ${res.attemptsUsed ?? ''}/${res.maxRetries ?? ''}`)
-      );
-      setAnswerInput('');
       if (res.correct) {
-        if (res.sideEffects?.releasedFragmentOpaqueId) {
-          triggerFragmentFlipModal(res.sideEffects.releasedFragmentOpaqueId, selectedTask.code, false);
-        }
+        pushToast('success', `Task ${selectedTask.id} completed!`);
+        setAnswerInput('');
         setSelectedTaskId(null);
+      } else {
+        pushToast('error', `Incorrect answer for ${selectedTask.id}. Review carefully and try again.`);
       }
-      await onRefresh();
     } catch (err) {
-      pushToast('error', err instanceof ApiError ? err.message : 'Task submission failed');
+      pushToast('error', err instanceof FunctionCallError ? err.message : 'Task submission failed');
     } finally {
       setBusy(false);
     }
   }
 
-  const checkpointRankDisplay = state.team.checkpointRank ?? state.team.provisionalRank;
-  const qrRemainingMs = qrState ? Math.max(0, qrState.expiresAtMs - nowMs) : 0;
-
   return (
     <div className="space-y-4 sm:space-y-5">
-      {/* 25/25 Celebration Banner */}
-      {all25Complete && (
-        <div className="rounded-2xl border-2 border-[#D9AE39] bg-gradient-to-r from-[#004B59] via-[#003A48] to-[#004B59] p-5 text-[#FFF4DF] shadow-lg">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#D9AE39] text-[#002D38] text-[11px] font-extrabold uppercase tracking-wider">
-                <Sparkles className="w-3.5 h-3.5" /> 25 / 25 Grid Milestone
-              </div>
-              <h3 className="text-base sm:text-lg font-extrabold text-white">
-                ALL 25 BOXES COMPLETE! THE FINAL PIECE HAS BEEN UNLOCKED.
-              </h3>
-              <p className="text-xs sm:text-sm text-[#FFF4DF]/80">
-                All 16 mystery poster fragments are now in your collection.
-              </p>
-            </div>
-            {state.round3.unlocked && onEnterReveal && (
-              <button
-                type="button"
-                onClick={onEnterReveal}
-                className="px-5 py-3 rounded-xl bg-[#D9AE39] hover:bg-[#e8be4c] text-[#002D38] text-sm font-extrabold uppercase tracking-wider cursor-pointer shrink-0 transition-colors"
-              >
-                Open Round 3 Reveal
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Stage Banner: Sequential / Checkpoint 1 / Checkpoint 2 / Open Grid */}
+      {/* Stage & Progress Header + Per-Team Independent CP2 Timer */}
       <div className="fh-card p-4 sm:p-5 bg-white">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1">
+          <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#004B59]">
                 Round 2 — BINGO MAYHEM (5×5 Grid)
               </span>
-              {state.team.state === 'BINGO_SEQUENTIAL' && (
+              {team.stage === 'SEQUENTIAL' && (
                 <span className="px-2.5 py-0.5 rounded-full bg-[#FFF6DB] border border-[#D9AE39]/50 text-[#8F6510] text-[11px] font-bold">
-                  Phase 1: Sequential 10 Technical
+                  Phase 1: Sequential T01–T13
                 </span>
               )}
-              {state.team.state === 'BINGO_OPEN' && (
+              {team.stage === 'OPEN' && (
                 <span className="px-2.5 py-0.5 rounded-full bg-[#E8F5EF] border border-[#2E6F5E]/30 text-[#1D5B4B] text-[11px] font-bold">
-                  Phase 2: All Remaining 15 Tasks Open
+                  Phase 2: All 12 Fun Tasks Open
                 </span>
               )}
             </div>
             <h2 className="text-base sm:text-lg font-bold text-[#17364C]">
-              {state.team.state === 'BINGO_SEQUENTIAL'
-                ? 'Complete T01 to T10 in order to reach Checkpoint 1'
-                : state.team.state === 'CHECKPOINT_WAIT'
+              {team.stage === 'SEQUENTIAL'
+                ? 'Complete T01 to T13 in order to reach Checkpoint 1'
+                : isWaitingCp1
                   ? 'Checkpoint 1 reached — waiting for organizer qualification decision'
-                  : state.team.state === 'CHECKPOINT_2_WAIT'
-                    ? 'Checkpoint 2 reached — waiting for Round 3 clearance'
-                    : 'Complete the remaining tasks & collect all 16 mystery poster pieces'}
+                  : isCp2Complete
+                    ? 'Checkpoint 2 Complete — Awaiting Round 3 clearance from organizer'
+                    : 'All 12 QR-verified fun tasks are unlocked in any order'}
             </h2>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {cp2TimerMs !== null && (
+              <div
+                data-testid="team-cp2-timer"
+                className={`px-3 py-2 rounded-xl border text-center ${
+                  isCp2Complete
+                    ? 'bg-[#E8F5EF] border-[#2E6F5E] text-[#1D5B4B]'
+                    : 'bg-[#FFF6DB] border-[#D9AE39] text-[#8F6510]'
+                }`}
+              >
+                <div className="text-[10px] font-bold uppercase">
+                  {isCp2Complete ? 'Your CP2 Stopped Time' : 'Your CP2 Timer'}
+                </div>
+                <div className="font-mono text-base font-extrabold tabular-nums">
+                  {formatDurationMs(cp2TimerMs)}
+                </div>
+              </div>
+            )}
             <div className="px-3 py-2 rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] text-center">
-              <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Completed</div>
+              <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Tasks</div>
               <div className="font-mono text-base font-extrabold text-[#004B59] tabular-nums">
-                {state.team.completedTasksCount}/25
+                {team.completed.length}/25
               </div>
             </div>
             <div className="px-3 py-2 rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] text-center">
               <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Fragments</div>
               <div className="font-mono text-base font-extrabold text-[#8F6510] tabular-nums">
-                {state.team.fragmentsCount}/16
+                {team.fragments.length}/16
               </div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Checkpoint 1 Waiting Room Card */}
-      {state.team.state === 'CHECKPOINT_WAIT' && (
-        <div className="rounded-2xl border-2 border-[#D9AE39] bg-[#FFF9EE] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#FFF6DB] border border-[#D9AE39]/50 text-[#8F6510] flex items-center justify-center shrink-0">
-              <Flag className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-[#17364C]">
-                Checkpoint 1 Reached!
-              </h3>
-              <p className="text-xs sm:text-sm text-[#4E6272] mt-0.5 leading-relaxed">
-                All 10 sequential technical tasks are complete. The remaining 15 grid boxes unlock automatically as soon as the organizer finalizes Checkpoint 1.
-              </p>
-            </div>
+      {/* Checkpoint 1 Waiting Room */}
+      {isWaitingCp1 && (
+        <div
+          data-testid="checkpoint1-wait-banner"
+          className="rounded-2xl border-2 border-[#D9AE39] bg-[#FFF9EE] p-4 sm:p-5 flex items-start gap-3"
+        >
+          <div className="w-10 h-10 rounded-xl bg-[#FFF6DB] border border-[#D9AE39]/50 text-[#8F6510] flex items-center justify-center shrink-0">
+            <Flag className="w-5 h-5" />
           </div>
-          <div className="px-4 py-2.5 rounded-xl bg-white border border-[#D9AE39]/40 text-center shrink-0">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Provisional Rank</div>
-            <div className="font-mono text-xl font-extrabold text-[#004B59]">
-              #{checkpointRankDisplay ?? '—'}
-            </div>
+          <div>
+            <h3 className="text-base font-bold text-[#17364C]">Checkpoint 1 Reached!</h3>
+            <p className="text-xs sm:text-sm text-[#4E6272] mt-0.5 leading-relaxed">
+              Your T13 completion time is recorded ({formatDurationMs(team.cp1Elapsed)}). All 12 physical fun tasks unlock automatically when the organizer confirms Checkpoint 1.
+            </p>
           </div>
         </div>
       )}
 
-      {/* Checkpoint 1 Qualified Celebration Banner */}
-      {state.team.state === 'BINGO_OPEN' && state.team.qualificationStatus === 'QUALIFIED' && !all25Complete && (
+      {/* Checkpoint 1 Qualified Banner */}
+      {event.cp1 && team.stage === 'OPEN' && !all25Complete && (
         <div
           data-testid="checkpoint1-qualified-banner"
+          className="rounded-2xl border-2 border-[#2E6F5E] bg-[#E8F5EF] p-4 sm:p-5 flex items-start gap-3"
+        >
+          <div className="w-10 h-10 rounded-xl bg-white border border-[#2E6F5E]/40 text-[#1D5B4B] flex items-center justify-center shrink-0">
+            <CheckCircle2 className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-base font-extrabold text-[#1D5B4B]">Checkpoint 1 Qualified — Phase 2 Open!</h3>
+            <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
+              All 12 QR-verified physical fun tasks (F01–F12) are unlocked at once in any order. Complete each activity with its station volunteer and finish all 25/25 tasks to reach Checkpoint 2!
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Checkpoint 2 Complete (Team timer frozen independently!) */}
+      {isCp2Complete && (
+        <div
+          data-testid="checkpoint2-complete-banner"
           className="rounded-2xl border-2 border-[#2E6F5E] bg-[#E8F5EF] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
         >
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-white border border-[#2E6F5E]/40 text-[#1D5B4B] flex items-center justify-center shrink-0">
-              <CheckCircle2 className="w-5 h-5" />
+              <Sparkles className="w-5 h-5" />
             </div>
             <div>
               <h3 className="text-base font-extrabold text-[#1D5B4B]">
-                Checkpoint 1 Qualified — Phase 2 Open!
+                ROUND 2 COMPLETED — CHECKPOINT 2 RESULTS PENDING
               </h3>
               <p className="text-xs sm:text-sm text-[#24594B] mt-0.5 leading-relaxed">
-                Your team cleared Checkpoint 1. All remaining 15 technical &amp; volunteer-verified station tasks on the 5×5 board are now unlocked!
+                All 16 mystery poster fragments are collected and your independent Checkpoint 2 timer is locked at{' '}
+                <strong className="font-mono">{formatDurationMs(team.cp2Elapsed)}</strong>. Round 3 qualification updates automatically once Admin confirms Checkpoint 2.
               </p>
-            </div>
-          </div>
-          {checkpointRankDisplay !== null && (
-            <div className="px-4 py-2 rounded-xl bg-white border border-[#2E6F5E]/35 text-center shrink-0">
-              <div className="text-[10px] font-bold uppercase text-[#4E6272]">CP1 Rank</div>
-              <div className="font-mono text-lg font-extrabold text-[#1D5B4B]">#{checkpointRankDisplay}</div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Checkpoint 2 Waiting Room Card */}
-      {state.team.state === 'CHECKPOINT_2_WAIT' && (
-        <div className="rounded-2xl border-2 border-[#D9AE39] bg-[#FFF9EE] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-[#FFF6DB] border border-[#D9AE39]/50 text-[#8F6510] flex items-center justify-center shrink-0">
-              <Flag className="w-5 h-5" />
-            </div>
-            <div>
-              <h3 className="text-base font-bold text-[#17364C]">
-                Checkpoint 2 — Waiting Room
-              </h3>
-              <p className="text-xs sm:text-sm text-[#4E6272] mt-0.5 leading-relaxed">
-                You completed all 25 tasks! Round 3 Poster Reconstruction will unlock automatically as soon as the organizer finalizes Checkpoint 2.
-              </p>
-            </div>
-          </div>
-          <div className="px-4 py-2.5 rounded-xl bg-white border border-[#D9AE39]/40 text-center shrink-0">
-            <div className="text-[10px] font-bold uppercase text-[#5A6E7E]">Checkpoint 2 Rank</div>
-            <div className="font-mono text-xl font-extrabold text-[#004B59]">
-              #{state.team.checkpoint2Rank ?? state.team.provisionalCp2Rank ?? '—'}
             </div>
           </div>
         </div>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 sm:gap-5 items-start">
-        {/* 5×5 BINGO GRID */}
-        <div className="xl:col-span-8 fh-card p-2.5 sm:p-5 bg-white">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <span className="text-xs font-bold uppercase tracking-wider text-[#17364C]">
-              5×5 Competition Grid
-            </span>
-            <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 text-[11px] font-medium text-[#4E6272]">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-sm bg-[#004B59]" /> Available
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-sm bg-[#D9AE39]" /> QR / Verification
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-sm bg-[#2E6F5E]" /> Completed
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-sm bg-[#E5DEC9]" /> Locked
-              </span>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-5 gap-1 sm:gap-2.5">
-            {tasks.map((task) => {
-              const isCompleted = task.status === 'COMPLETED';
-              const isPendingVol = task.status === 'PENDING_VERIFICATION';
-              const isAvailable = task.status === 'AVAILABLE';
-              const isLocked = task.status === 'LOCKED';
-              const isFun = task.category === 'FUN';
-
-              let cardClasses = 'bg-[#F5F0E3] border-[#E3DCCB] text-[#8E9CA8]';
-              if (isCompleted) {
-                cardClasses = 'bg-[#E8F5EF] border-[#2E6F5E]/40 text-[#1D5B4B] hover:border-[#2E6F5E]';
-              } else if (isPendingVol) {
-                cardClasses = 'bg-[#FFF6DB] border-[#D9AE39] text-[#7D570B] hover:bg-[#FFF0C2] shadow-xs';
-              } else if (isAvailable) {
-                cardClasses = 'bg-white border-2 border-[#004B59] text-[#17364C] hover:bg-[#FFF9EE] shadow-sm';
-              }
-
-              return (
-                <button
-                  key={task.id}
-                  type="button"
-                  onClick={() => openTask(task)}
-                  className={`relative rounded-lg sm:rounded-xl border p-1.5 sm:p-3 text-left transition-all cursor-pointer flex flex-col justify-between min-h-[66px] sm:min-h-[96px] min-w-0 overflow-hidden ${cardClasses}`}
-                  aria-label={`Task ${task.code}: ${task.title}, status ${task.status}`}
-                >
-                  <div className="flex items-center justify-between gap-0.5 sm:gap-1 min-w-0">
-                    <span className="font-mono text-[9px] sm:text-xs font-extrabold truncate">{task.code}</span>
-                    {isCompleted ? (
-                      <CheckCircle2 className="w-3 h-3 sm:w-4 sm:h-4 text-[#2E6F5E] shrink-0" />
-                    ) : isPendingVol ? (
-                      <QrCode className="w-3 h-3 sm:w-4 sm:h-4 text-[#B88B1E] shrink-0" />
-                    ) : isLocked ? (
-                      <Lock className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-[#9AA8B5] shrink-0" />
-                    ) : isFun ? (
-                      <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#D9AE39] shrink-0" />
-                    ) : (
-                      <Cpu className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#004B59] shrink-0" />
-                    )}
-                  </div>
-
-                  <div className="mt-0.5 sm:mt-1 min-w-0">
-                    <div className="text-[9px] sm:text-xs font-semibold leading-tight line-clamp-2 break-words">
-                      {isLocked ? (task.sequentialOrder ? `#${task.sequentialOrder}` : 'Locked') : task.title}
-                    </div>
-                  </div>
-
-                  <div className="mt-0.5 sm:mt-1 flex items-center justify-between gap-0.5 text-[8px] sm:text-[9px] font-bold uppercase tracking-tight">
-                    <span className="truncate">
-                      {isCompleted
-                        ? 'Done'
-                        : isPendingVol
-                          ? 'QR'
-                          : isAvailable
-                            ? task.inProgress
-                              ? 'Prog'
-                              : 'Open'
-                            : 'Lock'}
-                    </span>
-                    {task.hasFragment && (
-                      <Puzzle
-                        className={`w-2.5 h-2.5 sm:w-3 sm:h-3 shrink-0 ${
-                          task.fragmentState === 'UNLOCKED'
-                            ? 'text-[#2E6F5E]'
-                            : task.fragmentState === 'SEALED'
-                              ? 'text-[#B88B1E]'
-                              : 'text-[#9AA8B5]'
-                        }`}
-                      />
-                    )}
-                  </div>
-                </button>
-              );
-            })}
+      {/* 5×5 BINGO GRID */}
+      <div className="fh-card p-2.5 sm:p-5 bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <span className="text-xs font-bold uppercase tracking-wider text-[#17364C]">5×5 Competition Grid</span>
+          <div className="flex flex-wrap items-center gap-2.5 text-[11px] font-medium text-[#4E6272]">
+            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-[#004B59]" /> Open</span>
+            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-[#D9AE39]" /> QR Task</span>
+            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-[#2E6F5E]" /> Done</span>
+            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm bg-[#E5DEC9]" /> Locked</span>
           </div>
         </div>
 
-        {/* Collected Fragments Strip */}
-        <div className="xl:col-span-4 fh-card p-4 sm:p-5 bg-white space-y-3">
-          <div className="flex items-center justify-between border-b border-[#EFE7D6] pb-3">
-            <div>
-              <h3 className="text-sm font-bold text-[#17364C]">Poster Fragments</h3>
-              <p className="text-xs text-[#5A6E7E]">Tap any piece to inspect with 3D reveal</p>
-            </div>
-            <span className="font-mono text-xs font-extrabold px-2.5 py-1 rounded-lg bg-[#FFF6DB] border border-[#D9AE39]/45 text-[#8F6510]">
-              {state.team.fragmentsCount} / 16
-            </span>
-          </div>
+        <div className="grid grid-cols-5 gap-1 sm:gap-2.5">
+          {tasks.map((task) => {
+            const isCompleted = task.status === 'COMPLETED';
+            const isAvailable = task.status === 'AVAILABLE';
+            const isLocked = task.status === 'LOCKED';
+            const isFun = task.category === 'FUN';
 
-          <div className="grid grid-cols-4 gap-2">
-            {Array.from({ length: 16 }).map((_, idx) => {
-              const frag = state.round3.fragments[idx];
-              if (!frag) {
-                return (
-                  <div
-                    key={idx}
-                    className="aspect-square rounded-lg border border-dashed border-[#D8CEB6] bg-[#FFFDF8] flex items-center justify-center text-[10px] font-mono text-[#9BA8B4]"
-                  >
-                    #{idx + 1}
+            let cardClasses = 'bg-[#F5F0E3] border-[#E3DCCB] text-[#8E9CA8]';
+            if (isCompleted) {
+              cardClasses = 'bg-[#E8F5EF] border-[#2E6F5E]/40 text-[#1D5B4B] hover:border-[#2E6F5E]';
+            } else if (isAvailable && isFun) {
+              cardClasses = 'bg-[#FFF9EE] border-2 border-[#D9AE39] text-[#7D570B] hover:bg-[#FFF3D1] shadow-xs';
+            } else if (isAvailable) {
+              cardClasses = 'bg-white border-2 border-[#004B59] text-[#17364C] hover:bg-[#FFF9EE] shadow-sm';
+            }
+
+            return (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => openTask(task)}
+                className={`relative rounded-lg sm:rounded-xl border p-1.5 sm:p-3 text-left transition-all cursor-pointer flex flex-col justify-between min-h-[66px] sm:min-h-[94px] min-w-0 overflow-hidden ${cardClasses}`}
+                aria-label={`Task ${task.id}: ${task.title}, status ${task.status}`}
+              >
+                <div className="flex items-center justify-between gap-0.5 min-w-0">
+                  <span className="font-mono text-[9px] sm:text-xs font-extrabold truncate">{task.id}</span>
+                  {isCompleted ? (
+                    <CheckCircle2 className="w-3 h-3 sm:w-4 sm:h-4 text-[#2E6F5E] shrink-0" />
+                  ) : isLocked ? (
+                    <Lock className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 text-[#9AA8B5] shrink-0" />
+                  ) : isFun ? (
+                    <QrCode className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#B88B1E] shrink-0" />
+                  ) : (
+                    <Cpu className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#004B59] shrink-0" />
+                  )}
+                </div>
+
+                <div className="mt-0.5 sm:mt-1 min-w-0">
+                  <div className="text-[9px] sm:text-xs font-semibold leading-tight line-clamp-2 break-words">
+                    {isLocked ? (task.sequentialOrder ? `#${task.sequentialOrder}` : 'Locked') : task.title}
                   </div>
-                );
-              }
-              return (
-                <button
-                  key={frag.opaqueId}
-                  type="button"
-                  onClick={() => triggerFragmentFlipModal(frag.opaqueId, frag.taskCode, frag.isFinalSealed)}
-                  className="aspect-square rounded-lg border-2 border-[#D9AE39]/60 overflow-hidden bg-white hover:scale-105 transition-transform cursor-pointer relative shadow-xs"
-                  title={`Inspect fragment unlocked by ${frag.taskCode || 'grid'}`}
-                >
-                  <FragmentImage opaqueId={frag.opaqueId} className="w-full h-full object-cover" />
-                </button>
-              );
-            })}
-          </div>
+                </div>
 
-          <div className="rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] p-3 text-xs text-[#4E6272] leading-relaxed">
-            15 fragments unlock directly from tasks. The 16th final sealed piece unlocks automatically upon reaching{' '}
-            <strong className="text-[#004B59]">25/25</strong> completed tasks!
-          </div>
+                <div className="mt-0.5 sm:mt-1 flex items-center justify-between text-[8px] sm:text-[9px] font-bold uppercase tracking-tight">
+                  <span>{isCompleted ? 'Done' : isAvailable ? (isFun ? 'QR' : 'Open') : 'Lock'}</span>
+                </div>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Task Detail Modal */}
+      {/* Task Detail & QR Modal */}
       {selectedTask && (
         <div className="fixed inset-0 z-50 bg-[#002D38]/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div
@@ -499,10 +367,10 @@ export function Round2Bingo({
             className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl border border-[#D9AE39]/45 shadow-2xl p-4 sm:p-6 space-y-4 max-h-[90dvh] overflow-y-auto"
           >
             <div className="flex items-start justify-between gap-3 border-b border-[#EFE7D6] pb-3">
-              <div>
-                <div className="flex items-center gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-xs font-extrabold px-2.5 py-0.5 rounded-md bg-[#004B59] text-[#FFF4DF]">
-                    {selectedTask.code}
+                    {selectedTask.id}
                   </span>
                   <span className="text-xs font-bold uppercase tracking-wider text-[#8F6510]">
                     {selectedTask.category}
@@ -513,7 +381,7 @@ export function Round2Bingo({
                     </span>
                   )}
                 </div>
-                <h3 className="text-lg font-bold text-[#17364C] mt-1.5">{selectedTask.title}</h3>
+                <h3 className="text-lg font-bold text-[#17364C] mt-1.5 break-words">{selectedTask.title}</h3>
               </div>
               <button
                 type="button"
@@ -534,39 +402,30 @@ export function Round2Bingo({
                 <span>
                   {selectedTask.sequentialOrder
                     ? `This task is Sequential #${selectedTask.sequentialOrder}. Complete earlier sequential tasks first.`
-                    : isWaitingCp
-                      ? 'Currently paused at Checkpoint waiting room until organizer releases next stage.'
-                      : 'Complete Checkpoint 1 (all 10 sequential technical tasks) to unlock open grid boxes.'}
+                    : isWaitingCp1
+                      ? 'Waiting at Checkpoint 1 until the organizer confirms qualification.'
+                      : 'Unlocked after Checkpoint 1 qualifies your team.'}
                 </span>
               </div>
             ) : (
               <>
                 {selectedTask.prompt && (
-                  <p className="text-base sm:text-sm text-[#344B5E] leading-relaxed whitespace-pre-wrap break-words">{selectedTask.prompt}</p>
+                  <p className="text-base sm:text-sm text-[#17364C] leading-relaxed whitespace-pre-wrap break-words">
+                    {selectedTask.prompt}
+                  </p>
                 )}
 
-                {selectedTask.codeSnippet && (
+                {selectedTask.code && (
                   <pre className="max-w-full p-3.5 rounded-xl bg-[#002D38] text-[#FFF4DF] text-xs font-mono overflow-x-auto border border-[#004B59]">
-                    {selectedTask.codeSnippet}
+                    {selectedTask.code}
                   </pre>
-                )}
-
-                {selectedTask.imageUrl && (
-                  <a
-                    href={selectedTask.imageUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#004B59] underline"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" /> Open Task Reference
-                  </a>
                 )}
 
                 {selectedTask.station && (
                   <div className="rounded-xl bg-[#FFF9EE] border border-[#E8DCC0] px-3.5 py-2.5 text-xs text-[#344B5E] flex items-center gap-2">
                     <UserCheck className="w-4 h-4 text-[#004B59] shrink-0" />
                     <span>
-                      Station: <strong className="text-[#17364C]">{selectedTask.station.name}</strong> ({selectedTask.station.location})
+                      Assigned Station: <strong className="text-[#17364C]">{selectedTask.station}</strong>
                     </span>
                   </div>
                 )}
@@ -574,38 +433,37 @@ export function Round2Bingo({
                 {selectedTask.status === 'COMPLETED' ? (
                   <div className="rounded-xl bg-[#E8F5EF] border border-[#2E6F5E]/35 p-4 flex items-center gap-3 text-sm text-[#1D5B4B] font-semibold">
                     <CheckCircle2 className="w-5 h-5 shrink-0" />
-                    <div>
-                      Completed at {formatLocalTime(selectedTask.completedAt, normalizeBranding(state.event?.branding).timezone)}
-                      {selectedTask.fragmentOpaqueId && ' — Poster fragment unlocked!'}
-                    </div>
+                    <span>
+                      Completed
+                      {selectedTask.completedAt ? ` at ${formatLocalTime(new Date(selectedTask.completedAt).toISOString())}` : ''}.
+                    </span>
                   </div>
                 ) : selectedTask.validationType === 'PHYSICAL' ? (
                   <div className="space-y-4">
                     <div className="rounded-xl bg-[#FFF9EE] border border-[#D9AE39]/45 p-4 space-y-3">
                       <p className="text-xs text-[#4E6272] leading-relaxed">
-                        Complete this physical/fun challenge at the assigned station, then click{' '}
-                        <strong className="text-[#17364C]">Request Verification QR</strong> and let a station volunteer scan your screen.
+                        Complete the fun activity at station <strong>{selectedTask.station}</strong>, then tap{' '}
+                        <strong className="text-[#17364C]">Request Verification QR</strong> and show it to the volunteer.
                       </p>
 
                       {!qrState || qrState.taskId !== selectedTask.id ? (
                         <button
                           type="button"
                           disabled={!isRunning || qrBusy}
-                          onClick={() => handleRequestQr(selectedTask)}
+                          onClick={() => void handleRequestQr(selectedTask)}
                           className="w-full py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors"
                         >
                           <QrCode className="w-4 h-4 text-[#D9AE39]" />
-                          {qrBusy ? 'Generating Secure QR...' : 'Request Verification QR'}
+                          {qrBusy ? 'Generating Verification QR...' : 'Request Verification QR'}
                         </button>
                       ) : (
-                        <div className="bg-white rounded-2xl border-2 border-[#004B59] p-4 sm:p-5 flex flex-col items-center text-center space-y-3">
+                        <div className="bg-white rounded-2xl border-2 border-[#004B59] p-4 flex flex-col items-center text-center space-y-3">
                           <div className="text-xs sm:text-sm font-extrabold text-[#003A48]">
                             Show this QR code to the volunteer.
                           </div>
                           <div
                             data-testid="participant-qr-svg"
-                            aria-label={`Verification QR for ${qrState.taskCode}`}
-                            className="w-[min(300px,74vw)] aspect-square bg-white rounded-xl border border-[#E8DCC0] p-2 mx-auto [&>svg]:w-full [&>svg]:h-full [&>svg]:block"
+                            className="w-[min(320px,76vw)] aspect-square bg-white rounded-xl border border-[#E8DCC0] p-2 mx-auto [&>svg]:w-full [&>svg]:h-full [&>svg]:block"
                             dangerouslySetInnerHTML={{ __html: qrState.qrSvg }}
                           />
                           <div className="flex items-center gap-2 text-xs font-mono font-bold">
@@ -616,10 +474,6 @@ export function Round2Bingo({
                               <span className="text-[#B4232C]">QR Expired — generate a fresh code</span>
                             )}
                           </div>
-                          <p className="text-[11px] text-[#5A6E7E]">
-                            Single-use verification QR bound to <strong>{state.team.name}</strong> &bull; Task{' '}
-                            <strong>{qrState.taskCode}</strong>.
-                          </p>
                           <div className="flex flex-wrap items-center justify-center gap-2 w-full">
                             <button
                               type="button"
@@ -630,7 +484,7 @@ export function Round2Bingo({
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleRequestQr(selectedTask)}
+                              onClick={() => void handleRequestQr(selectedTask)}
                               disabled={!isRunning || qrBusy}
                               className="px-4 py-2.5 rounded-xl bg-[#FFF4DF] hover:bg-[#f6e5c3] border border-[#D9AE39]/50 text-[#003A48] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                             >
@@ -644,53 +498,33 @@ export function Round2Bingo({
                   </div>
                 ) : (
                   <form onSubmit={handleSubmitTask} className="space-y-3">
-                    {selectedTask.validationType === 'MCQ' && selectedTask.options.length > 0 ? (
-                      <div className="space-y-2">
-                        {selectedTask.options.map((opt) => (
-                          <label
-                            key={opt}
-                            className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
-                              answerInput === opt
-                                ? 'bg-[#FFF9EE] border-[#004B59] text-[#17364C] font-semibold'
-                                : 'bg-white border-[#E3DCCB] hover:border-[#D9AE39] text-[#344B5E]'
-                            }`}
-                          >
-                            <input
-                              type="radio"
-                              name="task_mcq"
-                              value={opt}
-                              checked={answerInput === opt}
-                              onChange={(e) => setAnswerInput(e.target.value)}
-                              className="accent-[#004B59]"
-                            />
-                            <span className="text-sm">{opt}</span>
-                          </label>
-                        ))}
-                      </div>
+                    {selectedTask.multiline ? (
+                      <textarea
+                        rows={4}
+                        value={answerInput}
+                        onChange={(e) => setAnswerInput(e.target.value)}
+                        placeholder="Enter exact multiline output..."
+                        disabled={!isRunning || busy}
+                        className="w-full px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] font-mono text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
+                      />
                     ) : (
                       <input
                         type="text"
                         value={answerInput}
                         onChange={(e) => setAnswerInput(e.target.value)}
-                        placeholder={selectedTask.validationType === 'NUMERIC' ? 'Enter numeric answer...' : 'Enter exact answer...'}
-                        disabled={!isRunning || busy || selectedTask.attemptsUsed >= selectedTask.maxRetries}
+                        placeholder="Enter your answer..."
+                        disabled={!isRunning || busy}
                         className="w-full px-4 py-3 rounded-xl bg-[#FFFDF8] border border-[#D7C9AA] text-base sm:text-sm text-[#17364C] focus:border-[#004B59] focus:bg-white focus:outline-none"
                       />
                     )}
-
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
-                      <span className="text-xs text-[#5A6E7E] font-medium">
-                        Attempts: {selectedTask.attemptsUsed}/{selectedTask.maxRetries}
-                      </span>
-                      <button
-                        type="submit"
-                        disabled={!isRunning || busy || !answerInput.trim() || selectedTask.attemptsUsed >= selectedTask.maxRetries}
-                        className="w-full sm:w-auto px-5 py-3 sm:py-2.5 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors"
-                      >
-                        <Send className="w-4 h-4" />
-                        {busy ? 'Submitting...' : 'Submit Answer'}
-                      </button>
-                    </div>
+                    <button
+                      type="submit"
+                      disabled={!isRunning || busy || !answerInput.trim()}
+                      className="w-full py-3 rounded-xl bg-[#004B59] hover:bg-[#003A48] text-[#FFF4DF] text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-45 transition-colors"
+                    >
+                      <Send className="w-4 h-4" />
+                      {busy ? 'Verifying...' : 'Submit Answer'}
+                    </button>
                   </form>
                 )}
               </>
@@ -699,7 +533,7 @@ export function Round2Bingo({
         </div>
       )}
 
-      {/* Enlarged Distraction-Free White QR Modal for Easy Scanning */}
+      {/* Enlarged Fullscreen Pure White QR Modal */}
       {enlargeQr && qrState && (
         <div
           data-testid="enlarged-qr-modal"
@@ -707,14 +541,10 @@ export function Round2Bingo({
         >
           <div className="max-w-md w-full space-y-3">
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#004B59] text-[#FFF4DF] text-xs font-extrabold uppercase tracking-wider">
-              {qrState.taskCode} &bull; {state.team.name}
+              {qrState.taskId} &bull; {team.name}
             </div>
             <h3 className="text-lg font-extrabold text-[#17364C]">{qrState.taskTitle}</h3>
-            {qrState.station && (
-              <p className="text-xs font-semibold text-[#5A6E7E]">
-                Station: {qrState.station.name} ({qrState.station.location})
-              </p>
-            )}
+            {qrState.station && <p className="text-xs font-semibold text-[#5A6E7E]">Station: {qrState.station}</p>}
             <p className="text-sm font-bold text-[#003A48]">Show this QR code to the volunteer.</p>
             <div
               className="w-[min(360px,88vw)] aspect-square bg-white rounded-2xl border-2 border-[#17364C]/15 p-3 mx-auto [&>svg]:w-full [&>svg]:h-full [&>svg]:block shadow-sm"
@@ -725,7 +555,7 @@ export function Round2Bingo({
               {qrRemainingMs > 0 ? (
                 <span className="text-[#004B59]">Expires in {formatDurationMs(qrRemainingMs)}</span>
               ) : (
-                <span className="text-[#B4232C]">QR Expired — generate a new QR</span>
+                <span className="text-[#B4232C]">QR Expired — generate a fresh QR</span>
               )}
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -733,7 +563,7 @@ export function Round2Bingo({
                 <button
                   type="button"
                   disabled={!isRunning || qrBusy}
-                  onClick={() => handleRequestQr(selectedTask)}
+                  onClick={() => void handleRequestQr(selectedTask)}
                   className="px-4 py-2.5 rounded-xl bg-[#FFF4DF] border border-[#D9AE39] text-[#003A48] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${qrBusy ? 'animate-spin' : ''}`} /> Refresh QR
@@ -751,33 +581,29 @@ export function Round2Bingo({
         </div>
       )}
 
-      {/* 3D Flip-Card Fragment Reveal Modal */}
-      {revealedFragment && (
+      {/* 3D Flip-Card Fragment Unlocked Modal */}
+      {revealedTileId && team.posterVersion && (
         <div className="fixed inset-0 z-[60] bg-[#002D38]/75 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm text-center space-y-4">
             <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#D9AE39] text-[#002D38] text-xs font-extrabold uppercase tracking-wider shadow">
-              <Sparkles className="w-3.5 h-3.5" />
-              {revealedFragment.isFinal ? 'Final Sealed Piece Unlocked!' : 'Poster Fragment Unlocked!'}
+              <Sparkles className="w-3.5 h-3.5" /> Poster Fragment Unlocked! ({team.fragments.length}/16)
             </div>
 
-            <div className={`flip-card w-64 h-64 mx-auto ${cardFlipped ? 'flipped' : ''}`}>
+            <div className={`flip-card w-60 h-60 mx-auto ${cardFlipped ? 'flipped' : ''}`}>
               <div className="flip-card-inner rounded-2xl">
-                {/* Front Face (Sealed Gold Envelope/Card Back) */}
                 <div className="flip-card-face rounded-2xl bg-gradient-to-br from-[#004B59] to-[#002D38] border-4 border-[#D9AE39] flex flex-col items-center justify-center p-6 text-[#FFF4DF] shadow-2xl">
                   <Puzzle className="w-14 h-14 text-[#D9AE39] mb-2" />
                   <div className="text-xs font-extrabold uppercase tracking-[0.18em]">FULL HOUSE</div>
-                  <div className="text-[11px] text-[#FFF4DF]/75 mt-1">Revealing Piece...</div>
                 </div>
-
-                {/* Back Face (Revealed Poster Piece) */}
                 <div className="flip-card-face flip-card-back rounded-2xl bg-white border-4 border-[#D9AE39] p-2 shadow-2xl flex flex-col">
                   <div className="flex-1 rounded-xl overflow-hidden border border-[#E8DCC0]">
-                    <FragmentImage opaqueId={revealedFragment.opaqueId} className="w-full h-full object-cover" />
-                  </div>
-                  <div className="pt-2 pb-1 text-xs font-bold text-[#004B59]">
-                    {revealedFragment.isFinal
-                      ? 'Final 16th Piece Unsealed!'
-                      : `Unlocked${revealedFragment.taskCode ? ` from ${revealedFragment.taskCode}` : ''}`}
+                    <FragmentImage
+                      version={team.posterVersion}
+                      tileId={revealedTileId}
+                      runId={team.runId}
+                      teamId={team.id}
+                      className="w-full h-full object-cover"
+                    />
                   </div>
                 </div>
               </div>
@@ -785,10 +611,10 @@ export function Round2Bingo({
 
             <button
               type="button"
-              onClick={() => setRevealedFragment(null)}
+              onClick={() => setRevealedTileId(null)}
               className="px-6 py-2.5 rounded-xl bg-[#FFF4DF] hover:bg-white text-[#003A48] text-sm font-extrabold cursor-pointer shadow-lg transition-colors"
             >
-              Add to Collection
+              Continue
             </button>
           </div>
         </div>

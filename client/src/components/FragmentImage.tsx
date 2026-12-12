@@ -1,59 +1,89 @@
 import { useEffect, useState } from 'react';
-import { getStoredToken, prepareApiFetch } from '../lib/api';
+import { RefreshCw } from 'lucide-react';
+import { callPosterImage } from '../lib/firebase';
 
-const blobUrlCache = new Map<string, string>();
+const dataUrlCache = new Map<string, string>();
+
+export function clearPosterFragmentCache() {
+  dataUrlCache.clear();
+}
 
 export function FragmentImage({
-  opaqueId,
-  authKind = 'team',
+  version,
+  tileId,
+  runId,
+  teamId,
   className = '',
   alt = 'Poster fragment',
   style,
 }: {
-  opaqueId: string;
-  authKind?: 'team' | 'staff';
+  version: string | null | undefined;
+  tileId: string;
+  runId?: string;
+  teamId?: string;
   className?: string;
   alt?: string;
   style?: React.CSSProperties;
 }) {
-  const cacheKey = `${authKind}:${opaqueId}`;
-  const [src, setSrc] = useState<string | null>(() => blobUrlCache.get(cacheKey) || null);
+  const cacheKey = version ? `${version}:${tileId}` : '';
+  const [src, setSrc] = useState<string | null>(() => (cacheKey ? dataUrlCache.get(cacheKey) || null : null));
+  const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    if (blobUrlCache.has(cacheKey)) {
-      setSrc(blobUrlCache.get(cacheKey)!);
+    if (!version || !tileId) {
+      setSrc(null);
       return;
     }
+    const cached = dataUrlCache.get(cacheKey);
+    if (cached) {
+      setSrc(cached);
+      setFailed(false);
+      return;
+    }
+    setFailed(false);
+    setSrc(null);
 
-    const token = getStoredToken(authKind);
-    if (!token) return;
-
-    const reqInit = prepareApiFetch(`/api/fragments/${encodeURIComponent(opaqueId)}/image`, {
-      authKind,
-      tokenOverride: token,
-    });
-    fetch(reqInit.url, { headers: reqInit.headers })
+    callPosterImage({ version, tile: tileId, runId, team: teamId })
       .then((res) => {
-        if (!res.ok) throw new Error('Failed');
-        return res.blob();
-      })
-      .then((blob) => {
         if (cancelled) return;
-        const url = URL.createObjectURL(blob);
-        blobUrlCache.set(cacheKey, url);
+        if (!res.image) throw new Error('Empty image payload');
+        const url = `data:image/png;base64,${res.image}`;
+        dataUrlCache.set(cacheKey, url);
         setSrc(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
 
     return () => {
       cancelled = true;
     };
-  }, [cacheKey, opaqueId, authKind]);
+  }, [cacheKey, version, tileId, runId, teamId, retryTick]);
+
+  if (failed) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setRetryTick((t) => t + 1);
+        }}
+        className={`bg-[#FEECEC] text-[#B4232C] flex flex-col items-center justify-center gap-1 p-1 text-[10px] font-bold cursor-pointer ${className}`}
+        title="Tap to reload poster tile"
+      >
+        <RefreshCw className="w-3.5 h-3.5" />
+        <span>Retry</span>
+      </button>
+    );
+  }
 
   if (!src) {
     return (
-      <div className={`bg-[#FFF4DF] flex items-center justify-center text-[11px] font-medium text-[#004B59] ${className}`}>
+      <div
+        className={`bg-[#FFF4DF] flex items-center justify-center text-[10px] font-semibold text-[#004B59] ${className}`}
+      >
         Loading...
       </div>
     );

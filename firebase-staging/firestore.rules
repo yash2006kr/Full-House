@@ -1,0 +1,186 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: event / Document: current
+//   Public event-run pointer and non-sensitive status/brand summary:
+//   - runId: string, status: string, brand: map, startedAt: number|null,
+//     pausedAt: number|null, pausedMs: number, cp1: bool, cp2: bool,
+//     cp2Started: number|null, awards: list, posterVersion: string|null
+//
+// Collection: staff/{uid}
+//   - role: 'admin' | 'volunteer' | 'disabled'
+//   - station: string ('*' for roaming or station code 'F01'..'F12')
+//   - displayName: string, email: string
+//
+// Collection: teamAccounts/{uid}
+//   - Individual Team Email/Password Auth 1-to-1 mapping (self or admin get only)
+//   - teamId: string, teamName: string, email: string, set: string
+//
+// Collection: private/{docId} (roster, config)
+//   - Admin-only operational roster & policy configuration.
+//
+// Collection: posters/{version}
+//   - Admin-only poster slice manifest & row/col/task mappings.
+//
+// Collection: runs/{runId}
+//   Active/archived competition runs. Subcollections:
+//   - teams/{teamId}: sanitized per-team workspace (admin or lease owner)
+//   - standings/{teamId}: public competition standing projection
+//   - leases/{teamId}: { uid, until, lastSeen, teamName }
+//   - scans/{scanId}: volunteer scan audit records (uid matches volunteer)
+//   - audit/{auditId}, warnings/{warnId}, attempts/{attId}, submissions/{teamId}
+//   - private/**, tokens/**, issued/**, commands/**, loginLimits/**, identities/** (Admin SDK only)
+//
+// ALL WRITES occur exclusively inside trusted Firebase Cloud Functions (Admin SDK).
+// Client SDK writes are unconditionally denied across every path.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/staff/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isVolunteer() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/staff/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/staff/$(request.auth.uid)).data.role == 'volunteer';
+    }
+
+    function isActiveRun(runId) {
+      return exists(/databases/$(database)/documents/event/current) &&
+        get(/databases/$(database)/documents/event/current).data.runId == runId;
+    }
+
+    function isLeaseOwner(runId, teamId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/runs/$(runId)/leases/$(teamId)) &&
+        get(/databases/$(database)/documents/runs/$(runId)/leases/$(teamId)).data.uid == request.auth.uid &&
+        get(/databases/$(database)/documents/runs/$(runId)/leases/$(teamId)).data.until > request.time.toMillis();
+    }
+
+    // Public active event pointer (read-only status/branding summary)
+    match /event/current {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Staff directory (self read + admin management view)
+    match /staff/{uid} {
+      allow get: if isAuthenticated() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // Individual team Email/Password account mappings (self or admin read-only)
+    match /teamAccounts/{uid} {
+      allow get: if isAuthenticated() && (request.auth.uid == uid || isAdmin());
+      allow list, write: if false;
+    }
+
+    // Canonical poster manifests (admin-only; never expose slot mapping to participants)
+    match /posters/{version} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Private configuration & master roster (admin-only on roster/config)
+    match /private/{docId} {
+      allow get: if isAdmin() && docId in ['roster', 'config'];
+      allow list, write: if false;
+    }
+    match /private/{docId}/{sub=**} {
+      allow read, write: if false;
+    }
+
+    // Admin audit stream (root config mutations)
+    match /adminAudit/{auditId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Versioned competition runs
+    match /runs/{runId} {
+      allow get: if isActiveRun(runId) || isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+
+      match /teams/{teamId} {
+        allow get: if isAdmin() || (isActiveRun(runId) && isLeaseOwner(runId, teamId));
+        allow list: if isAdmin();
+        allow write: if false;
+      }
+
+      match /standings/{teamId} {
+        allow read: if isActiveRun(runId) || isAdmin();
+        allow write: if false;
+      }
+
+      match /leases/{teamId} {
+        allow get: if isAdmin() || (isActiveRun(runId) && isLeaseOwner(runId, teamId));
+        allow list: if isAdmin();
+        allow write: if false;
+      }
+
+      match /scans/{scanId} {
+        allow read: if isAdmin() || (isVolunteer() && isActiveRun(runId) && resource != null && 'uid' in resource.data && resource.data.uid == request.auth.uid);
+        allow write: if false;
+      }
+
+      match /audit/{auditId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+
+      match /warnings/{warnId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+
+      match /attempts/{attemptId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+
+      match /submissions/{submissionId} {
+        allow read: if isAdmin();
+        allow write: if false;
+      }
+
+      // Explicitly block client access to private run collections (tokens, answers, leases internals)
+      match /private/{sub=**} {
+        allow read, write: if false;
+      }
+      match /tokens/{tokenId} {
+        allow read, write: if false;
+      }
+      match /issued/{issuedId} {
+        allow read, write: if false;
+      }
+      match /commands/{commandId} {
+        allow read, write: if false;
+      }
+      match /loginLimits/{limitId} {
+        allow read, write: if false;
+      }
+      match /identities/{identityId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
